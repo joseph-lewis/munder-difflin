@@ -629,7 +629,9 @@ const api = {
       strategy: 'squash' | 'merge' | 'rebase';
       deleteBranch?: boolean;
     }): Promise<{ ok: boolean; merged?: boolean; error?: string }> =>
-      ipcRenderer.invoke('git:prMerge', args)
+      ipcRenderer.invoke('git:prMerge', args),
+    prReady: (args: { projectId: string; number: number }): Promise<{ ok: boolean; error?: string }> =>
+      ipcRenderer.invoke('git:prReady', args)
   },
 
   // ─── Terminal.app ────────────────────────────────────────────────────────

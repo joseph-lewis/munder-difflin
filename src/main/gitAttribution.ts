@@ -15,8 +15,11 @@
 // This module handles (a) and the banner; the broker owns (b)/(c).
 
 /** Reserved HTML comment markers the agent body may never contain (they delimit
- *  broker-authored regions + the HMAC marker). */
-const RESERVED_MARKERS = [/<!--\s*md-broker[\s\S]*?-->/gi];
+ *  broker-authored regions + the HMAC marker). NO `g` flag — a global regex is
+ *  stateful (`lastIndex` persists between `.test()` calls) and can be tricked
+ *  into skipping a marker on a later, shorter body (finding #7). We also match
+ *  any HTML comment mentioning the broker prefix defensively. */
+const RESERVED_MARKERS = [/<!--[\s\S]*?md-broker[\s\S]*?-->/i, /<!--[\s\S]*?md-broker/i];
 
 /** Map an orgRole to a fixed, human label. */
 export function roleLabel(orgRole?: string): string {
@@ -54,8 +57,36 @@ export function signatureLine(a: Attribution): string {
 }
 
 /** Grammar for a banner-shaped line the agent must NOT be allowed to forge:
- *  an em-dash / hyphen signature "— Name (Role · Project)". */
+ *  an em-dash / hyphen signature "— Name (Role · Project)". We strip a leading
+ *  Markdown blockquote/emphasis prefix first so "> **— Michael (God)**" can't
+ *  slip through (finding #7 visual bypass). */
 const BANNER_LINE = /^\s*[—-]\s*.+\(.+\)\s*$/;
+const MD_DECOR_PREFIX = /^[\s>*_`~#-]*/; // blockquote/emphasis/heading decoration
+function stripMdDecor(s: string): string {
+  // Remove leading blockquote '>' + emphasis markers, then trailing emphasis.
+  let out = s.replace(MD_DECOR_PREFIX, '');
+  out = out.replace(/[\s*_`~]*$/, '');
+  return out.trim();
+}
+
+/** Chatops/merge command grammars that a bot in the repo might act on. This is
+ *  DEFENSE IN DEPTH only (findings #6): arbitrary markdown can't be fully
+ *  sanitized against every bot grammar — the real mitigation is not posting with
+ *  merge-capable identity. We reject the common ones. */
+// IMPORTANT: only reject COMMAND-shaped lines (slash/at/bang sigil, or a known
+// bot grammar), NOT plain English like "lgtm" or "this approves the change" —
+// those are legitimate reviewer prose and false positives would be worse than
+// the (defense-in-depth) protection here.
+const CHATOPS_PATTERNS: RegExp[] = [
+  /^\s*\/(auto[-\s]?merge|merge|approve|lgtm|queue|rebase|squash)\b/i, // /merge, /lgtm …
+  /^\s*!(merge|approve|lgtm)\b/i,                                       // !merge …
+  /^\s*r\+\s*$/i,                                                        // bors / homu "r+"
+  /\bbors\b[\s,:]*(r\+|merge|approve|retry)/i,                           // "bors r+"
+  /@mergify(io)?\b[\s\S]{0,40}\b(merge|queue|approve|rebase)/i,          // "@mergifyio merge"
+  /@dependabot\b[\s\S]{0,40}\bmerge\b/i,                                 // "@dependabot merge"
+  /^\s*\/(approve|lgtm)\s*$/i,                                           // prow /approve /lgtm
+  /^\s*(rebase|squash)\s+and\s+merge\s*$/i                               // exact UI action line
+];
 
 /** Validate + clean an agent-supplied body. Returns cleaned text or an error.
  *  - rejects reserved broker markers (hard error — likely a spoof attempt)
@@ -82,12 +113,14 @@ export function cleanAgentBody(
   const lines = text.split(/\r?\n/);
   for (const line of lines) {
     const trimmed = line.trim();
-    if (BANNER_LINE.test(trimmed)) {
+    const bare = stripMdDecor(trimmed);
+    if (BANNER_LINE.test(trimmed) || BANNER_LINE.test(bare)) {
       return { ok: false, error: 'body line looks like an attribution banner — remove it (the broker signs your posts)' };
     }
-    if (/^\s*[/@!]?\b(merge|automerge|auto-merge|queue|r\+|approve-and-merge)\b/i.test(trimmed)
-        && /\b(merge|queue|r\+)\b/i.test(trimmed) && trimmed.length < 40) {
-      return { ok: false, error: 'body contains a merge/chatops command — only the human merges' };
+    for (const re of CHATOPS_PATTERNS) {
+      if (re.test(trimmed) || re.test(bare)) {
+        return { ok: false, error: 'body contains a merge/chatops command — only the human merges' };
+      }
     }
   }
   text = text.trim();

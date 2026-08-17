@@ -3027,9 +3027,20 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
           // URL/token into the agent's env so `md-git` can reach it. The token is
           // a random handle (no credential); revoked in teardownPty. Only isolated
           // agents (with a git context) get it.
+          // Wait (bounded) for the broker to finish binding if a spawn races
+          // startup (#18) — otherwise an early agent silently gets no token and
+          // md-git is dead for its whole session.
+          if (gitBroker && !gitBroker.running()) {
+            const deadline = Date.now() + 5000;
+            while (!gitBroker.running() && Date.now() < deadline) {
+              await new Promise((r) => setTimeout(r, 100));
+            }
+          }
           if (gitBroker?.running()) {
             const gbToken = gitBroker.grant(opts.id, agentIdForCtx);
             opts.env = { ...(opts.env ?? {}), MD_GIT_BROKER_URL: gitBroker.url(), MD_GIT_BROKER_TOKEN: gbToken };
+          } else {
+            console.error('[gitBroker] not ready at spawn — agent', agentIdForCtx, 'has NO md-git access this session');
           }
         } else {
           isoErr = wt.error ?? 'addWorktree failed';
@@ -3346,8 +3357,21 @@ function senderIsTrustedWindow(evt: Electron.IpcMainInvokeEvent): boolean {
   const win = BrowserWindow.fromWebContents(evt.sender);
   if (!win || win.isDestroyed()) return false;
   if (!allWindows.has(win) && win !== mainWindow) return false;
-  // Must be the top frame of the window, not a sub-frame/iframe.
-  try { if (evt.senderFrame && evt.senderFrame.parent) return false; } catch { /* older electron */ }
+  // Must be the window's MAIN frame, not a sub-frame/iframe (#11).
+  try {
+    const sf = evt.senderFrame;
+    if (sf) {
+      if (sf.parent) return false;
+      if (sf !== evt.sender.mainFrame) return false;
+      // Only the packaged app origin may drive privileged IPC. In dev the app is
+      // served over http(s) from the vite dev server; in prod it's file://. We
+      // reject anything that navigated to a remote http(s) origin in prod.
+      const u = sf.url || '';
+      const okScheme = u.startsWith('file:') || u.startsWith('app://')
+        || (!app.isPackaged && (u.startsWith('http://localhost') || u.startsWith('http://127.0.0.1') || u.startsWith('http://[::1]')));
+      if (!okScheme) return false;
+    }
+  } catch { /* older electron — fall back to window-membership check above */ }
   return true;
 }
 
@@ -3413,11 +3437,19 @@ ipcMain.handle('git:prMerge', async (evt, args: { projectId: string; number: num
     return { ok: false as const, error: `head moved since you reviewed (now ${cur.pr.headSha.slice(0, 8)}) — refresh and re-review` };
   }
   const sha = cur.pr.headSha || args.sha;
+  const base = cur.pr.baseRefName;
   const strategy = ['squash', 'merge', 'rebase'].includes(args.strategy) ? args.strategy : 'squash';
+  // Bind the base to the project's configured default (#12): refuse to merge a PR
+  // that targets anything other than the project's known base branch.
+  const proj = (readConfig().projects ?? []).find((x) => x.id === args.projectId);
+  const expectedBase = proj?.defaultBranch;
+  if (expectedBase && base && base !== expectedBase) {
+    return { ok: false as const, error: `PR targets '${base}', not the project base '${expectedBase}' — refusing to merge` };
+  }
   // Native confirm dialog attached to the window — a real OS gesture, not a
   // renderer modal. Shows repo/#/title/base←head/SHA/strategy.
   const detail =
-    `${repo} #${cur.pr.number}\n${cur.pr.title}\n${cur.pr.baseRefName} ← ${cur.pr.headRefName}\n` +
+    `${repo} #${cur.pr.number}\n${cur.pr.title}\n${base} ← ${cur.pr.headRefName}\n` +
     `head ${sha.slice(0, 10)}\nstrategy: ${strategy}\n\nOnly you can merge. This runs with your GitHub credentials.`;
   const choice = await dialog.showMessageBox(win ?? undefined as unknown as BrowserWindow, {
     type: 'warning',
@@ -3429,7 +3461,24 @@ ipcMain.handle('git:prMerge', async (evt, args: { projectId: string; number: num
     detail
   });
   if (choice.response !== 1) return { ok: false as const, error: 'cancelled' };
-  return mergePr({ repo, number: Number(args.number), sha, strategy: strategy as 'squash' | 'merge' | 'rebase', deleteBranch: !!args.deleteBranch }, deps);
+  return mergePr({ repo, number: Number(args.number), sha, base, strategy: strategy as 'squash' | 'merge' | 'rebase', deleteBranch: !!args.deleteBranch }, deps);
+});
+
+ipcMain.handle('git:prReady', async (evt, args: { projectId: string; number: number }) => {
+  // HUMAN-ONLY: mark a draft PR ready. Only from a trusted app window (#16).
+  if (!senderIsTrustedWindow(evt)) return { ok: false as const, error: 'must be initiated from the app window' };
+  if (!args || typeof args.projectId !== 'string') return { ok: false as const, error: 'invalid request' };
+  const repo = repoForProject(args.projectId);
+  if (!repo) return { ok: false as const, error: 'project has no configured githubRepo' };
+  const win = BrowserWindow.fromWebContents(evt.sender);
+  const choice = await dialog.showMessageBox(win ?? undefined as unknown as BrowserWindow, {
+    type: 'question', buttons: ['Cancel', 'Mark ready'], defaultId: 0, cancelId: 0,
+    title: 'Mark PR ready', message: `Mark PR #${args.number} ready for review?`,
+    detail: `${repo} #${args.number}\n\nThis takes the PR out of draft so it can be merged.`
+  });
+  if (choice.response !== 1) return { ok: false as const, error: 'cancelled' };
+  const { markReady } = await import('./gitMerge');
+  return markReady({ repo, number: Number(args.number) }, gitMergeDeps());
 });
 
 // ─── IPC: folder picker ─────────────────────────────────────────────────────

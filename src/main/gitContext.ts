@@ -11,6 +11,8 @@
 // (the same id used for worktreePaths in index.ts). It is deliberately tiny and
 // electron-free so it is unit-testable and can't accrete policy.
 
+import { createHash } from 'node:crypto';
+
 /** Validated branch-name segment: lowercase alnum + ._- , no slashes, non-empty. */
 export function slugSegment(input: string, fallback = 'x'): string {
   const s = (input || '')
@@ -21,12 +23,21 @@ export function slugSegment(input: string, fallback = 'x'): string {
   return s || fallback;
 }
 
-/** Build the canonical agent branch name `agent/<owner>/<task>`.
- *  `owner` is the agent id (its own namespace); `task` is a slug of the task
- *  id/title (or 'work' when none). Both segments are validated so the result is
- *  always a safe, predictable ref. */
+/** A short collision-resistant tag derived from the FULL, un-truncated input.
+ *  Distinct or normalization-equivalent agent ids (which would otherwise collapse
+ *  to the same slug after lowercasing/truncation) get distinct branches (#13). */
+export function shortHash(input: string, len = 8): string {
+  return createHash('sha256').update(input || '', 'utf8').digest('hex').slice(0, len);
+}
+
+/** Build the canonical agent branch name `agent/<owner>-<h>/<task>`.
+ *  `owner` is a slug of the agent id PLUS a hash of the FULL agent id, so two
+ *  different ids can never share a branch even if their slugs collide. `task` is
+ *  a slug of the task id/title (or 'work' when none). */
 export function agentBranchName(owner: string, task?: string): string {
-  return `agent/${slugSegment(owner, 'agent')}/${slugSegment(task ?? 'work', 'work')}`;
+  const ownerSlug = slugSegment(owner, 'agent');
+  const h = shortHash(owner);
+  return `agent/${ownerSlug}-${h}/${slugSegment(task ?? 'work', 'work')}`;
 }
 
 /** A full git ref matcher for an agent branch — used to VALIDATE that a branch a

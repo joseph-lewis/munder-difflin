@@ -56,6 +56,18 @@ export function PrPanel({ projectId }: { projectId: string }) {
     return () => window.clearInterval(id);
   }, [refresh]);
 
+  const doReady = async (pr: PrSummary) => {
+    setBusy(pr.number);
+    setError(undefined);
+    try {
+      const r = await window.cth.git.prReady({ projectId, number: pr.number });
+      if (!r.ok) { if (r.error !== 'cancelled') setError(r.error); }
+      else await refresh();
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const doMerge = async (pr: PrSummary) => {
     setBusy(pr.number);
     setError(undefined);
@@ -147,14 +159,25 @@ export function PrPanel({ projectId }: { projectId: string }) {
               title="Open on GitHub"
               style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: 'var(--cth-ink-500)', fontSize: 12 }}
             >↗</button>
-            <PixelButton
-              variant="primary"
-              size="sm"
-              disabled={busy === pr.number || pr.isDraft || pr.mergeable === 'CONFLICTING'}
-              onClick={() => doMerge(pr)}
-            >
-              {busy === pr.number ? '…' : 'merge'}
-            </PixelButton>
+            {pr.isDraft ? (
+              <PixelButton
+                variant="ghost"
+                size="sm"
+                disabled={busy === pr.number}
+                onClick={() => doReady(pr)}
+              >
+                {busy === pr.number ? '…' : 'mark ready'}
+              </PixelButton>
+            ) : (
+              <PixelButton
+                variant="primary"
+                size="sm"
+                disabled={busy === pr.number || pr.mergeable === 'CONFLICTING'}
+                onClick={() => doMerge(pr)}
+              >
+                {busy === pr.number ? '…' : 'merge'}
+              </PixelButton>
+            )}
           </div>
         ))
       )}
@@ -180,7 +203,7 @@ function GuardBadge({ guard }: { guard: { brokerRunning: boolean; credSuppressed
     }}>
       <span style={{ width: 6, height: 6, background: tier === 'active' ? 'var(--cth-ink-900)' : 'var(--cth-coral)' }} />
       <span>{label}</span>
-      <span style={{ marginLeft: 'auto', color: 'var(--cth-ink-500)' }} title="Agents have no GitHub credentials; they use md-git via the broker. Only you can merge.">
+      <span style={{ marginLeft: 'auto', color: 'var(--cth-ink-500)' }} title="Best-effort in-app guardrails: agents' GitHub credentials are suppressed and they publish/PR via the broker; merges are human-only from this app. This is NOT an OS sandbox — a same-UID process could still bypass it. Treat as a strong default, not a hard boundary.">
         {detail} · human-only merge
       </span>
     </div>

@@ -102,11 +102,34 @@ export async function viewPr(repo: string, number: number, deps: GitMergeDeps): 
   }
 }
 
-/** Merge a PR — HUMAN-ONLY. Requires the exact head SHA the human confirmed; the
- *  merge is bound to it via --match-head-commit so a new agent commit can't sneak
- *  in. Never --admin, never --auto. Serialized per (repo,pr). */
+/** Mark a draft PR ready for review — HUMAN-ONLY (only reachable from the merge
+ *  IPC after a trusted-window check). Serialized per (repo,pr). */
+export async function markReady(
+  opts: { repo: string; number: number },
+  deps: GitMergeDeps
+): Promise<{ ok: boolean; error?: string }> {
+  const { repo, number } = opts;
+  if (!repoOk(repo)) return { ok: false, error: 'invalid repo' };
+  if (!Number.isInteger(number) || number <= 0) return { ok: false, error: 'invalid PR number' };
+  const key = `${repo}#${number}:ready`;
+  if (mergeLocks.has(key)) return { ok: false, error: 'operation already in progress' };
+  mergeLocks.add(key);
+  try {
+    const r = await runTool({ tool: 'gh', args: ['pr', 'ready', String(number), '--repo', repo], cwd: deps.brokerWorkDir() }, deps);
+    deps.audit({ at: Date.now(), op: 'mark-ready', repo, prNumber: number, ok: r.ok, error: r.ok ? undefined : (r.stderr || r.error), by: 'human' });
+    if (!r.ok) return { ok: false, error: r.stderr || r.error || 'gh pr ready failed' };
+    return { ok: true };
+  } finally {
+    mergeLocks.delete(key);
+  }
+}
+
+/** Merge a PR — HUMAN-ONLY. Requires the exact head SHA AND base branch the human
+ *  confirmed; the merge is bound to the SHA via --match-head-commit so a new agent
+ *  commit can't sneak in, and we reject if the PR's base was retargeted (#12).
+ *  Never --admin, never --auto. Serialized per (repo,pr). */
 export async function mergePr(
-  opts: { repo: string; number: number; sha: string; strategy: MergeStrategy; deleteBranch?: boolean },
+  opts: { repo: string; number: number; sha: string; base?: string; strategy: MergeStrategy; deleteBranch?: boolean },
   deps: GitMergeDeps
 ): Promise<{ ok: boolean; error?: string; merged?: boolean }> {
   const { repo, number, sha, strategy } = opts;
@@ -127,6 +150,12 @@ export async function mergePr(
     if (cur.pr.isDraft) return { ok: false, error: 'PR is a draft — mark it ready first' };
     if (cur.pr.headSha && cur.pr.headSha !== sha) {
       return { ok: false, error: `head moved since you reviewed (was ${sha.slice(0, 8)}, now ${cur.pr.headSha.slice(0, 8)}) — re-review before merging` };
+    }
+    // Bind the BASE branch too: a PR can be retargeted to a different protected
+    // branch without changing its head SHA (#12). Refuse if it drifted from what
+    // the human reviewed.
+    if (opts.base && cur.pr.baseRefName && cur.pr.baseRefName !== opts.base) {
+      return { ok: false, error: `PR base was retargeted (was ${opts.base}, now ${cur.pr.baseRefName}) — re-review before merging` };
     }
     const strat = strategy === 'squash' ? '--squash' : strategy === 'rebase' ? '--rebase' : '--merge';
     const args = ['pr', 'merge', String(number), '--repo', repo, strat, '--match-head-commit', sha];

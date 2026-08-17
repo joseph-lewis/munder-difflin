@@ -176,34 +176,46 @@ export class GitBroker {
     if (!isLoopback(req.socket.remoteAddress ?? '')) return GitBroker.err(res, 403, 'forbidden', 'loopback callers only');
     if ((req.method ?? '').toUpperCase() !== 'POST') return GitBroker.err(res, 405, 'method', 'POST only');
 
-    const cap = this.resolveCapability(GitBroker.tokenFrom(req));
-    if (!cap) return GitBroker.err(res, 401, 'unauthorized', 'missing or invalid capability token');
+    const token = GitBroker.tokenFrom(req);
+    // First resolution — just enough to reserve a concurrency slot and reject
+    // obviously-bad callers before we read a (potentially slow, partial) body.
+    const cap0 = this.resolveCapability(token);
+    if (!cap0) return GitBroker.err(res, 401, 'unauthorized', 'missing or invalid capability token');
 
-    // The op is the URL path /v1/<op>. Identity/branch/project come from the
-    // AUTHORITATIVE context keyed by the capability's SESSION — never the body.
     const m = /^\/v1\/([a-z-]+)\/?$/.exec((req.url ?? '').split('?')[0]);
     if (!m) return GitBroker.err(res, 404, 'not_found', 'expected /v1/<op>');
     const op = m[1];
 
-    const ctx = this.deps.contexts.get(cap.sessionId);
-    if (!ctx || ctx.agentId !== cap.agentId) {
-      return GitBroker.err(res, 409, 'no_context', 'no live git context for this session (agent not isolated?)');
-    }
-
-    if (cap.inflight >= MAX_CONCURRENT_PER_AGENT) return GitBroker.err(res, 429, 'busy', 'too many concurrent broker ops');
-
-    let body: unknown = {};
+    // RESERVE the concurrency slot BEFORE the first await (finding #5): otherwise
+    // an agent can open many partial POSTs that all observe inflight===0 and
+    // bypass the cap, and can also complete a request after its token is revoked.
+    if (cap0.inflight >= MAX_CONCURRENT_PER_AGENT) return GitBroker.err(res, 429, 'busy', 'too many concurrent broker ops');
+    cap0.inflight++;
     try {
-      const raw = await readBodyCapped(req);
-      body = raw.length ? JSON.parse(raw.toString('utf8')) : {};
-    } catch (e) {
-      if ((e as Error).message === 'too_large') return GitBroker.err(res, 413, 'too_large', 'request body too large');
-      return GitBroker.err(res, 400, 'bad_json', 'invalid JSON body');
-    }
-    const input = (body && typeof body === 'object') ? body as Record<string, unknown> : {};
+      // Apply a hard deadline to the body read so a slow-loris partial POST can't
+      // hold a slot open indefinitely.
+      let body: unknown = {};
+      try {
+        const raw = await readBodyCapped(req, 15_000);
+        body = raw.length ? JSON.parse(raw.toString('utf8')) : {};
+      } catch (e) {
+        const msg = (e as Error).message;
+        if (msg === 'too_large') return GitBroker.err(res, 413, 'too_large', 'request body too large');
+        if (msg === 'timeout') return GitBroker.err(res, 408, 'timeout', 'request body read timed out');
+        return GitBroker.err(res, 400, 'bad_json', 'invalid JSON body');
+      }
+      const input = (body && typeof body === 'object') ? body as Record<string, unknown> : {};
 
-    cap.inflight++;
-    try {
+      // RE-RESOLVE token + context AFTER the body read and immediately before any
+      // side effect (finding #5): the token may have been revoked/expired while
+      // we awaited the body, or the session's context torn down.
+      const cap = this.resolveCapability(token);
+      if (!cap || cap !== cap0) return GitBroker.err(res, 401, 'unauthorized', 'capability was revoked or expired');
+      const ctx = this.deps.contexts.get(cap.sessionId);
+      if (!ctx || ctx.agentId !== cap.agentId) {
+        return GitBroker.err(res, 409, 'no_context', 'no live git context for this session (agent not isolated?)');
+      }
+
       switch (op) {
         case 'publish':    return await this.opPublish(res, ctx);
         case 'pr-open':    return await this.opPrOpen(res, ctx, input);
@@ -216,7 +228,7 @@ export class GitBroker {
     } catch (e) {
       return GitBroker.err(res, 500, 'internal', e instanceof Error ? e.message : String(e));
     } finally {
-      cap.inflight--;
+      cap0.inflight--;
     }
   }
 
@@ -279,9 +291,27 @@ export class GitBroker {
     //    canonical HTTPS URL for the project repo (never an agent-controlled one).
     const remoteUrl = `https://github.com/${slug.repo}.git`;
     const refspec = `${oid}:refs/heads/${branch}`;
+    // HARDENING (finding #2): the push runs against the AGENT-controlled repo, so
+    // its .git/config could weaponize hooks, url-rewrites, or credential helpers
+    // to run arbitrary code / redirect the push under the broker's real auth. We
+    // neutralize those config-driven vectors at invocation:
+    //   - core.hooksPath=<null>  + --no-verify : no pre-push / hook execution
+    //   - credential.helper=''   (twice: clear then set empty) : no repo helper
+    //   - protocol.allow / url.*.insteadOf can't redirect an EXPLICIT remoteUrl,
+    //     but we also disable fsmonitor (which can exec a program).
+    // NOTE: this raises the bar but is NOT a substitute for OS isolation — a
+    // same-UID agent still shares this process's ambient authority. Honest label
+    // in the UI reflects "best-effort", never "enforced".
     const push = await runTool({
       tool: 'git',
-      args: ['-C', ctx.worktreePath, 'push', '--force-with-lease', remoteUrl, refspec],
+      args: [
+        '-C', ctx.worktreePath,
+        '-c', 'core.hooksPath=' + (process.platform === 'win32' ? 'NUL' : '/dev/null'),
+        '-c', 'core.fsmonitor=false',
+        '-c', 'credential.helper=',
+        '-c', 'protocol.ext.allow=never',
+        'push', '--no-verify', '--force-with-lease', remoteUrl, refspec
+      ],
       cwd: ctx.worktreePath,
       timeoutMs: 60_000
     }, this.deps);
@@ -409,16 +439,19 @@ export class GitBroker {
 }
 
 /** Read a request body into a Buffer, aborting past MAX_BODY_BYTES ('too_large'). */
-function readBodyCapped(req: IncomingMessage): Promise<Buffer> {
+function readBodyCapped(req: IncomingMessage, timeoutMs = 15_000): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let size = 0;
+    let done = false;
+    const finish = (fn: () => void) => { if (done) return; done = true; clearTimeout(timer); fn(); };
+    const timer = setTimeout(() => finish(() => { try { req.destroy(); } catch { /* noop */ } reject(new Error('timeout')); }), timeoutMs);
     req.on('data', (c: Buffer) => {
       size += c.length;
-      if (size > MAX_BODY_BYTES) { reject(new Error('too_large')); req.destroy(); return; }
+      if (size > MAX_BODY_BYTES) { finish(() => { try { req.destroy(); } catch { /* noop */ } reject(new Error('too_large')); }); return; }
       chunks.push(c);
     });
-    req.on('end', () => resolve(Buffer.concat(chunks)));
-    req.on('error', (e) => reject(e));
+    req.on('end', () => finish(() => resolve(Buffer.concat(chunks))));
+    req.on('error', (e) => finish(() => reject(e)));
   });
 }
