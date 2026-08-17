@@ -31,6 +31,7 @@ import { KnowledgeManager } from './knowledge';
 import { MeetingManager } from './meeting';
 import type { MeetingSettings } from './meeting/types';
 import { analyzeMeeting, ALL_ANGLES, type AngleAssignment } from './meeting/analyze';
+import { crossReference, codebaseSource, mempalaceSource } from './meeting/crossref';
 import { MemoryReflector, type ReflectSettings } from './reflect';
 import { PersistStore } from './db';
 import { readAgentUsage, readContextTokens, seedSessionTranscript, resolveSessionCwd } from './transcript';
@@ -369,9 +370,33 @@ const meeting = new MeetingManager({
     if (assignments.length === 0) return null;
     const meLabel = meetingSettings().meLabel || 'Me';
     const res = await analyzeMeeting({ transcript, meLabel, assignments });
+
+    // Cross-reference proposed action items BEFORE they become TODOs, so we don't
+    // propose work that's already done / tracked. Sources: codebase (rg over the
+    // configured repos) + MemPalace semantic memory. (Jira/email/Notes join in
+    // Phase I.) Items classified `new` stay as TODOs; the rest get an annotation
+    // so the dossier shows they're already covered, with evidence.
+    let actionItems = res.actionItems ?? [];
+    try {
+      const repoPaths = readConfig().meeting?.crossRefRepoPaths ?? [];
+      const sources = [
+        codebaseSource(repoPaths),
+        mempalaceSource((q) => memory.search(q).then((r) => ({ ok: r.ok, output: r.output })))
+      ];
+      const xref = await crossReference(actionItems.map((a) => ({ text: a.text, owner: a.owner })), sources);
+      actionItems = xref.map((r) => {
+        if (r.verdict === 'new') return { text: r.text, owner: r.owner };
+        const why = r.evidence.map((e) => e.detail).join('; ');
+        // Annotate non-new items inline so the dossier surfaces "already covered".
+        return { text: `${r.text}  _[${r.verdict}${why ? `: ${why}` : ''}]_`, owner: r.owner };
+      });
+    } catch {
+      // Cross-ref is best-effort; on any failure keep the raw action items.
+    }
+
     return {
       summary: res.summary,
-      actionItems: res.actionItems,
+      actionItems,
       decisions: res.decisions,
       risks: res.risks,
       followUps: res.followUps,

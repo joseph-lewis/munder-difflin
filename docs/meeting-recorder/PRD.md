@@ -215,15 +215,20 @@ transcript (exists, non-empty, checksum match).
 - [ ] (deferred polish) dedicated second-pass synthesis reconciler + Angle
       model-assignment UI controls (config-only for now)
 
-### Phase G — Cross-reference before TODOs ❌
-- [ ] `crossref.ts`: for each candidate action item, check
-      - **codebase**: grep + MemPalace semantic search over the relevant repo(s)
-      - **Jira**: search existing issues (open + recently closed)
-      - **email**: search relevant threads (readonly)
-      - **Mac Notes**: search existing notes/todos
-      → classify each as `new | likely-done | already-tracked | in-progress`
-      with evidence links. Only `new` items become proposed TODOs; the rest are
-      surfaced as "already covered (see X)".
+### Phase G — Cross-reference before TODOs ✅ DONE (codebase + MemPalace; Jira/email/Notes sources land in Phase I)
+- [x] `crossref.ts`: pluggable-source cross-referencer. Sources implemented:
+      - **codebase**: ripgrep (`rg --files-with-matches`, timeout-guarded) over the
+        configured `crossRefRepoPaths` for the item's distinctive keywords
+      - **mempalace**: semantic memory search for related prior context
+      Classifier → `new | likely-done | already-tracked | in-progress` (conservative:
+      only demotes on a strong signal or corroborating pair). `keywordsFor` extracts
+      distinctive terms (stopword-filtered).
+- [x] Wired into the pipeline: after analysis, action items are cross-referenced;
+      `new` items stay as clean TODOs, the rest are annotated inline with their
+      verdict + evidence so the dossier shows "already covered (why)". Best-effort
+      (never sinks filing).
+- [x] Source interface is injected so Phase I adds Jira/email/Notes sources without
+      touching the classifier. Node typecheck + lint green.
 
 ### Phase H — Multi-angle memory filing ❌
 - [ ] `memory.ts` (meeting): file the SAME meeting from multiple angles so future
