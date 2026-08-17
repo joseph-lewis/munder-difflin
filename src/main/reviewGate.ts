@@ -52,6 +52,11 @@ export interface GateReview {
  *  the app restarted mid-review and re-opens it for a fresh dispatch. */
 export const PENDING_REVIEW_TIMEOUT_MS = 15 * 60 * 1000;
 
+/** How many times an INFRA failure (empty verdict, transient) may re-dispatch a
+ *  review before the card is parked 'blocked' for a human. Bounds the retry loop so
+ *  an endlessly-empty reviewer can't spin forever, without ever silently accepting. */
+export const INFRA_RETRY_LIMIT = 3;
+
 /** Minimal agent shape for reviewer eligibility. */
 export interface GateAgent {
   id: string;
@@ -258,19 +263,24 @@ export function parseVerdict(text: string | undefined): ParsedVerdict | null {
     const stripped = raw.replace(/[*_`>#]+/g, ' ').trim();
     if (stripped) { firstMeaningful = stripped; break; }
   }
-  const m = /^verdict\s*[:=-]?\s*(pass|fail)\b/i.exec(firstMeaningful);
-  if (m) {
-    const pass = /^pass$/i.test(m[1]);
-    // Everything after the first line is the findings body (on fail).
-    const rest = text.slice(text.indexOf('\n') + 1).trim();
-    return {
-      pass,
-      verdict: `VERDICT: ${pass ? 'PASS' : 'FAIL'}`,
-      findings: pass ? '' : (rest || firstMeaningful)
-    };
+  // Normalize the first line for an EXACT match: collapse inner whitespace, drop a
+  // single trailing period. A PASS must be the WHOLE first line — no trailing prose
+  // ("VERDICT: PASS but I couldn't verify" must FAIL closed) and the separator is
+  // mandatory ("VERDICTPASS" must FAIL). FAIL may carry an inline reason after a
+  // dash/colon since the findings continue anyway.
+  const norm = firstMeaningful.replace(/\s+/g, ' ').replace(/\.\s*$/, '').trim();
+  const rest = text.slice(text.indexOf('\n') + 1).trim();
+  if (/^verdict\s*[:=-]\s*pass$/i.test(norm)) {
+    return { pass: true, verdict: 'VERDICT: PASS', findings: '' };
   }
-  // First line is not an exact VERDICT token → FAIL-CLOSED with the raw text as the
-  // finding. (An answer that buries "pass" in prose must never accept.)
+  if (/^verdict\s*[:=-]\s*fail\b/i.test(norm)) {
+    // FAIL — findings are the rest of the body (or an inline reason on the first line).
+    const inline = norm.replace(/^verdict\s*[:=-]\s*fail\b[\s:–—-]*/i, '').trim();
+    return { pass: false, verdict: 'VERDICT: FAIL', findings: rest || inline || firstMeaningful };
+  }
+  // First line is not an EXACT VERDICT token → FAIL-CLOSED with the raw text as the
+  // finding. (An answer that buries "pass" in prose, or omits the separator, or adds
+  // trailing prose after PASS, must never accept.)
   return { pass: false, verdict: 'VERDICT: FAIL (unparseable)', findings: text.trim() };
 }
 
@@ -422,9 +432,21 @@ export class ReviewGateController {
       if (policy === 'off') continue; // ungated project
 
       const r = task.review;
-      // Already resolved for this state? pass/skipped ⇒ accepted; fail ⇒ the card is
-      // back in 'doing' (not 'done') so we won't see it here; blocked ⇒ parked.
-      if (r && (r.state === 'pass' || r.state === 'skipped')) continue;
+      // Already resolved? pass/skipped ⇒ accepted — BUT re-validate the pinned HEAD:
+      // if the worktree HEAD drifted since acceptance (a passed card was reopened,
+      // modified, and returned to done, or a new commit landed), the old acceptance
+      // is stale → re-open for a fresh review. A matching (or unreadable) HEAD keeps
+      // the acceptance (unreadable ⇒ we can't prove drift; don't thrash a passed card).
+      if (r && (r.state === 'pass' || r.state === 'skipped')) {
+        if (r.headSha) {
+          const head = this.deps.currentHead(task);
+          if (head && head !== r.headSha) {
+            this.log(`review: accepted card ${task.id} drifted (head ${r.headSha}→${head}) — re-review`);
+            this.dispatchReview(task, policy, proj);
+          }
+        }
+        continue;
+      }
       if (r && r.state === 'blocked') continue;  // parked; a human moves it
       if (r && r.state === 'pending') {
         // Reconcile a STUCK pending review: if the reviewer never replied within the
@@ -433,8 +455,18 @@ export class ReviewGateController {
         // timeout elapses, keep waiting for the reply.
         const age = Date.now() - (r.requestedAt ?? 0);
         if (r.requestedAt && age > PENDING_REVIEW_TIMEOUT_MS) {
-          this.log(`review: pending timeout ${task.id} (${Math.round(age / 1000)}s) — re-dispatching`);
-          this.dispatchReview(task, policy, proj);
+          // Bound the redispatch loop: a reviewer that NEVER replies must not be
+          // re-requested every 15 min forever. After INFRA_RETRY_LIMIT stuck
+          // dispatches, park the card 'blocked' for a human (never silently accept).
+          const infraSoFar = r.infraAttempts ?? 0;
+          if (infraSoFar >= INFRA_RETRY_LIMIT) {
+            this.log(`review: pending timeout ${task.id} exhausted infra retries (${infraSoFar}) — parking`);
+            this.deps.blockInfra(task.id, 'reviewer_no_reply');
+            this.escalate(task, proj, `the reviewer never responded to the review request for "${task.title}" after ${infraSoFar} attempts — a human should verify.`);
+          } else {
+            this.log(`review: pending timeout ${task.id} (${Math.round(age / 1000)}s, infra ${infraSoFar}) — re-dispatching`);
+            this.dispatchReview(task, policy, proj);
+          }
         }
         continue;
       }
@@ -506,11 +538,19 @@ export class ReviewGateController {
       if (!isVerdictReply(msg, r)) continue;
       const parsed = parseVerdict(msg.body);
       if (parsed === null) {
-        // Empty reviewer reply — INFRA, not a substantive fail. Re-open for a fresh
-        // dispatch next tick (does not burn a fix round).
-        this.deps.blockInfra(task.id, 'empty_verdict');
+        // Empty reviewer reply — INFRA, not a substantive fail (never burns a fix
+        // round). Re-dispatch a bounded number of times (the reviewer may have hit a
+        // transient issue); only PARK + escalate once we've exhausted infra retries,
+        // so an empty verdict can't silently strand the card as blocked forever.
         const proj = task.projectId ? projById.get(task.projectId) : undefined;
-        this.escalate(task, proj, `the reviewer returned an empty verdict for "${task.title}".`);
+        const infraSoFar = task.review?.infraAttempts ?? 0;
+        if (infraSoFar < INFRA_RETRY_LIMIT) {
+          this.log(`review: empty verdict ${task.id} (infra attempt ${infraSoFar + 1}) — re-dispatching`);
+          this.dispatchReview(task, effectivePolicy(proj?.reviewerIds, proj?.reviewPolicy), proj);
+        } else {
+          this.deps.blockInfra(task.id, 'empty_verdict');
+          this.escalate(task, proj, `the reviewer repeatedly returned an empty verdict for "${task.title}" — a human should review.`);
+        }
         return;
       }
       const proj = task.projectId ? projById.get(task.projectId) : undefined;
@@ -518,16 +558,21 @@ export class ReviewGateController {
       // judged a different tree — discard it and re-open for a fresh review rather
       // than accept a PASS for work that changed underneath it (Codex P1).
       if (parsed.pass) {
+        // FAIL-CLOSED head revalidation: a PASS is only honoured when HEAD is
+        // READABLE and EXACTLY equals the pinned SHA the reviewer judged. An
+        // unreadable HEAD, a missing pin, or drift ⇒ discard the PASS and re-dispatch
+        // a fresh review — never accept work we can't confirm matches what was reviewed.
         const head = this.deps.currentHead(task);
-        if (head && r.headSha && head !== r.headSha) {
-          // HEAD drifted under the review → discard this PASS and re-dispatch a fresh
-          // review against the current tree. Re-open (fixRounds preserved) + dispatch.
-          this.log(`review: stale PASS ${task.id} (head ${r.headSha}→${head}) — re-review`);
+        if (!r.headSha || !head || head !== r.headSha) {
+          this.log(`review: unconfirmed PASS ${task.id} (pinned ${r.headSha ?? '∅'} vs head ${head ?? '∅'}) — re-review`);
           this.dispatchReview(task, effectivePolicy(proj?.reviewerIds, proj?.reviewPolicy), proj);
           return;
         }
       }
-      const maxRounds = Math.max(1, proj?.reviewMaxRounds ?? 1);
+      // Honour an explicit reviewMaxRounds of 0 (block on the FIRST fail — no repair
+      // rounds). Only the UNSET case falls back to the default of 1; validation
+      // guarantees a non-negative integer, so we must not floor 0 up to 1 here.
+      const maxRounds = proj?.reviewMaxRounds ?? 1;
       const res = this.deps.recordVerdict(task.id, {
         attemptId: r.attemptId,
         requestMessageId: r.requestMessageId,

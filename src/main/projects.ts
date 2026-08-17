@@ -12,6 +12,7 @@ import { readConfig, writeConfig, type Project } from './config';
 /** Project id: lowercase slug, 2–40 chars, a–z0–9-, no edge hyphen. */
 const PROJECT_SLUG_RE = /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/;
 const DISPATCH_POLICIES = ['assigned-only', 'pull-when-idle', 'auto'] as const;
+const REVIEW_POLICIES = ['off', 'smart', 'every', 'risky-only'] as const;
 
 export function listProjects(): Project[] {
   return readConfig().projects ?? [];
@@ -59,6 +60,21 @@ export function validateProject(input: unknown): { ok: true; value: Project } | 
   if (r.reviewerIds !== undefined) {
     if (!Array.isArray(r.reviewerIds)) return { ok: false, error: 'reviewerIds must be an array' };
     value.reviewerIds = r.reviewerIds.filter((x): x is string => typeof x === 'string');
+  }
+  // Review gate policy + budget must survive an edit (upsert REPLACES the project) —
+  // dropping them here silently downgrades an 'every' gate to the default 'smart'.
+  if (r.reviewPolicy !== undefined) {
+    if (!REVIEW_POLICIES.includes(r.reviewPolicy as (typeof REVIEW_POLICIES)[number])) {
+      return { ok: false, error: `reviewPolicy must be one of ${REVIEW_POLICIES.join(', ')}` };
+    }
+    value.reviewPolicy = r.reviewPolicy as Project['reviewPolicy'];
+  }
+  if (r.reviewMaxRounds !== undefined) {
+    const n = r.reviewMaxRounds;
+    if (typeof n !== 'number' || !Number.isFinite(n) || n < 0 || n > 10 || !Number.isInteger(n)) {
+      return { ok: false, error: 'reviewMaxRounds must be an integer between 0 and 10' };
+    }
+    value.reviewMaxRounds = n;
   }
   if (r.dispatchPolicy !== undefined) {
     if (!DISPATCH_POLICIES.includes(r.dispatchPolicy as (typeof DISPATCH_POLICIES)[number])) {

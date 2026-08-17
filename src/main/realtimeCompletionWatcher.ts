@@ -208,6 +208,18 @@ export function detectCompletion(pending: PendingDispatch, ctx: CompletionContex
     }
   }
 
+  // GATE GUARD: if this dispatch is tied to a card whose review gate is still open
+  // (required + not pass/skipped), an assignee "I'm done" reply is PREMATURE — the
+  // work isn't accepted until the reviewer clears it. Suppress the inbox-reply signal
+  // so the voice layer doesn't announce "finished" before acceptance. (A dispatch with
+  // NO card — pure voice task — has no gate and still completes on the reply.)
+  if (pending.taskId) {
+    const card = ctx.tasks.find((t) => t.id === pending.taskId);
+    const gatedPending = !!card && !!card.review?.required
+      && card.review.state !== 'pass' && card.review.state !== 'skipped';
+    if (gatedPending) return { done: false };
+  }
+
   // (b) The assignee sent a done-msg back. Prefer an explicit in_reply_to; otherwise accept
   //     a non-system message from the assignee that post-dates the dispatch.
   let best: { msg: InboxMessage; at: number } | null = null;

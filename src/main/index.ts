@@ -2221,8 +2221,6 @@ function dispatchWebhookWork(arg: {
   origin: 'webhook' | 'org';
 }): boolean {
   try {
-    const ledger = hive.tasks() as { tasks?: HiveTask[] };
-    const existing = Array.isArray(ledger?.tasks) ? ledger.tasks : [];
     const card: HiveTask = {
       id: arg.taskId,
       title: arg.title,
@@ -2233,7 +2231,14 @@ function dispatchWebhookWork(arg: {
       createdAt: new Date().toISOString(),
       ...(arg.tokenHash ? { webhook: { tokenHash: arg.tokenHash } } : {})
     };
-    hive.writeTasks([...existing, card]);
+    // insertTask is id-unique + fail-closed: a duplicate id (retry of the same
+    // webhook) is a no-op success rather than appending a second card; a corrupt
+    // ledger throws (caught below) instead of being overwritten.
+    const res = hive.insertTask(card);
+    if (!res.ok && res.reason !== 'duplicate') {
+      console.error('[webhook] could not create task card:', res.reason);
+      return false;
+    }
   } catch (e) {
     console.error('[webhook] could not create task card:', e instanceof Error ? e.message : e);
     return false;
@@ -3142,7 +3147,11 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
           // (by id/role) + enabled are provisioned; secrets resolved main-only.
           userMcpServers: readConfig().userMcpServers,
           resolveUserMcpSecret: (serverId, key) => integrations.getSecret(userMcpSecretRef(serverId, key)),
-          skillsDir: skillsResourceDir()
+          skillsDir: skillsResourceDir(),
+          // Gate the read-only Apple Notes agent tool on the same opt-in as the
+          // meeting cross-referencer (default OFF). Prompt + launcher both refuse
+          // unless this is true, so a stale TCC grant can't leak private Notes.
+          notesToolEnabled: (readConfig().meeting ?? {}).crossRefNotes === true
         }
       );
       opts.args = [...(opts.args ?? []), ...inj.args];
@@ -3876,11 +3885,85 @@ ipcMain.handle('hive:send', (_evt, partial: Partial<HiveMessage>, from: unknown)
   const msg = hive.send(partial ?? {}, typeof from === 'string' ? from : 'system');
   return { ok: true, message: msg };
 });
-ipcMain.handle('hive:writeTasks', (_evt, tasks: unknown) => {
-  if (!Array.isArray(tasks)) return { ok: false, error: 'invalid tasks' };
-  if (!hive.enabled()) return { ok: false, error: 'hive disabled (no harnessHome)' };
-  hive.writeTasks(tasks as HiveTask[]);
-  return { ok: true };
+// Transactional, single-card task mutations (replaces the old wholesale
+// hive:writeTasks, which let the renderer persist a stale full-ledger snapshot).
+// Each validates its payload and routes through a rev-checked / semantic-CAS
+// primitive in hive.ts. A corrupt ledger makes the strict read THROW, which we
+// turn into {ok:false} here rather than overwriting the board.
+ipcMain.handle('hive:moveTask', (_evt, arg: unknown) => {
+  if (!hive.enabled()) return { ok: false, reason: 'hive disabled (no harnessHome)' };
+  const a = (arg ?? {}) as Record<string, unknown>;
+  const id = a.id;
+  const status = a.status;
+  if (typeof id !== 'string') return { ok: false, reason: 'invalid id' };
+  if (status !== 'todo' && status !== 'doing' && status !== 'blocked' && status !== 'done') {
+    return { ok: false, reason: 'invalid status' };
+  }
+  const expectRev = typeof a.expectRev === 'number' ? a.expectRev : undefined;
+  try {
+    return hive.moveTask(id, status, { expectRev });
+  } catch (e) {
+    return { ok: false, reason: e instanceof Error ? e.message : 'ledger error' };
+  }
+});
+ipcMain.handle('hive:insertTask', (_evt, card: unknown) => {
+  if (!hive.enabled()) return { ok: false, reason: 'hive disabled (no harnessHome)' };
+  const c = (card ?? {}) as Record<string, unknown>;
+  if (typeof c.id !== 'string' || typeof c.title !== 'string') return { ok: false, reason: 'invalid card (id+title required)' };
+  // Normalize the minimum shape; ignore any client-sent rev (insert always rev:0).
+  const clean: HiveTask = {
+    id: c.id,
+    title: c.title,
+    description: typeof c.description === 'string' ? c.description : undefined,
+    status: 'todo',
+    dependsOn: Array.isArray(c.dependsOn) ? (c.dependsOn.filter((x) => typeof x === 'string') as string[]) : [],
+    priority: typeof c.priority === 'number' ? c.priority : 1,
+    createdAt: typeof c.createdAt === 'string' ? c.createdAt : new Date().toISOString(),
+    ...(c.slack && typeof c.slack === 'object' ? { slack: c.slack as HiveTask['slack'] } : {})
+  };
+  try {
+    return hive.insertTask(clean);
+  } catch (e) {
+    return { ok: false, reason: e instanceof Error ? e.message : 'ledger error' };
+  }
+});
+ipcMain.handle('hive:deleteTask', (_evt, arg: unknown) => {
+  if (!hive.enabled()) return { ok: false, reason: 'hive disabled (no harnessHome)' };
+  const a = (arg ?? {}) as Record<string, unknown>;
+  if (typeof a.id !== 'string') return { ok: false, reason: 'invalid id' };
+  const expectRev = typeof a.expectRev === 'number' ? a.expectRev : undefined;
+  try {
+    return hive.deleteTask(a.id, { expectRev });
+  } catch (e) {
+    return { ok: false, reason: e instanceof Error ? e.message : 'ledger error' };
+  }
+});
+ipcMain.handle('hive:resolveHumanQuestion', (_evt, arg: unknown) => {
+  if (!hive.enabled()) return { ok: false, reason: 'hive disabled (no harnessHome)' };
+  const a = (arg ?? {}) as Record<string, unknown>;
+  if (typeof a.id !== 'string') return { ok: false, reason: 'invalid id' };
+  const t = (a.target ?? {}) as Record<string, unknown>;
+  const target = {
+    qaId: typeof t.qaId === 'string' ? t.qaId : undefined,
+    q: typeof t.q === 'string' ? t.q : undefined,
+    askedAt: typeof t.askedAt === 'string' ? t.askedAt : undefined
+  };
+  if (!target.qaId && target.q === undefined) return { ok: false, reason: 'no target (need qaId or q)' };
+  const act = (a.action ?? {}) as Record<string, unknown>;
+  let action: { kind: 'answer'; answer: string } | { kind: 'dismiss' };
+  if (act.kind === 'answer') {
+    if (typeof act.answer !== 'string' || !act.answer.trim()) return { ok: false, reason: 'empty answer' };
+    action = { kind: 'answer', answer: act.answer };
+  } else if (act.kind === 'dismiss') {
+    action = { kind: 'dismiss' };
+  } else {
+    return { ok: false, reason: 'invalid action (answer|dismiss)' };
+  }
+  try {
+    return hive.resolveHumanQuestion(a.id, target, action);
+  } catch (e) {
+    return { ok: false, reason: e instanceof Error ? e.message : 'ledger error' };
+  }
 });
 ipcMain.handle('hive:setArchived', (_evt, id: unknown, archived: unknown) => {
   if (typeof id !== 'string') return { ok: false, error: 'invalid id' };
@@ -4935,7 +5018,10 @@ registerRealtimeActionIpc({
   hiveEnabled: () => hive.enabled(),
   hiveSend: (partial, from) => hive.send(partial, from),
   hiveTasks: () => hive.tasks(),
-  hiveWriteTasks: (tasks) => hive.writeTasks(tasks),
+  hiveInsertTask: (card) => hive.insertTask(card),
+  hivePatchTask: (id, patch, opts) => hive.patchTask(id, patch, opts),
+  hiveMoveTask: (id, status, opts) => hive.moveTask(id, status, opts),
+  hiveDeleteTask: (id, opts) => hive.deleteTask(id, opts),
   hiveRegistry: () => hive.registry(),
   hiveLog: (event) => hive.appendLog(event),
   controlPause: (id, on) => control.pause(id, on),

@@ -34,7 +34,7 @@ export interface AppleNote {
   modified?: number;
 }
 
-const OSA_TIMEOUT_MS = 12_000;
+const OSA_TIMEOUT_MS = 30_000; // Notes automation can be cold-slow on first hit
 const MAX_OUTPUT_BYTES = 2_000_000; // hard cap on osascript stdout
 
 /** Run one osascript (JavaScript-for-Automation) program, bounded + capped.
@@ -116,48 +116,74 @@ export async function searchAppleNotes(
   const maxMatches = Math.max(1, Math.min(opts.maxMatches ?? 20, 50));
   const snippetLen = Math.max(40, Math.min(opts.snippetLen ?? 240, 1000));
 
-  // JXA program: read-only. Collects up to maxMatches notes whose plaintext
-  // (title + body) contains any term. `plaintext` is Notes' built-in stripped
-  // body property, so we never parse HTML ourselves.
+  // JXA program: read-only. Push the text match INTO Notes via a compound
+  // whose({_or:[…]}) predicate — Notes evaluates it internally and marshals back
+  // ONLY the tiny matched set (measured ~1-8s vs 40s+ for a full-library scan;
+  // iterating notes and calling plaintext() per-note is a per-note Apple Event
+  // and hangs on large libraries). Properties are bulk-fetched (one Apple Event
+  // each) on the small matched collection. If whose() is unsupported on the OS,
+  // the catch falls back to the bounded per-note scan.
   const program = `
     (function () {
       var terms = ${jsLiteral(JSON.stringify(clean))};
       try { terms = JSON.parse(terms); } catch (e) { terms = []; }
+      var LIMIT = ${maxMatches}, SNIP = ${snippetLen}, MAXSCAN = ${maxScan};
       var Notes = Application("Notes");
-      // The user opted in, so start Notes in the BACKGROUND if it's closed
-      // (launch() doesn't steal focus the way activate() would). Without this the
-      // integration would silently no-op whenever Notes happened to be closed.
       if (!Notes.running()) { try { Notes.launch(); } catch (e) { return "[]"; } }
+      function low(v){ return String(v || "").toLowerCase(); }
+      function snip(body){ return String(body || "").replace(/\\s+/g, " ").slice(0, SNIP); }
       var out = [];
-      var scanned = 0;
-      var accounts = Notes.accounts;
-      outer:
-      for (var ai = 0; ai < accounts.length; ai++) {
-        var notes = accounts[ai].notes;
-        var n = notes.length;
-        for (var i = 0; i < n; i++) {
-          if (scanned >= ${maxScan}) break outer;
-          scanned++;
-          var note = notes[i];
-          var title = "";
+      function harvest(coll, withBody) {
+        var ids;
+        try { ids = coll.id(); } catch (e) { return; }
+        if (!ids || !ids.length) return;
+        // CAP BEFORE fetching bodies: a broad term can match thousands of notes, and
+        // coll.plaintext() would then marshal EVERY full body back (slow + huge). We
+        // only ever surface LIMIT results, so bulk-fetch bodies for AT MOST the first
+        // LIMIT matched notes by addressing them individually (LIMIT<=50 → <=50 tiny
+        // Apple Events) instead of one bulk call over the entire matched set.
+        var take = Math.min(ids.length, LIMIT);
+        var titles, dates, folders, locks;
+        try { titles = coll.name(); } catch (e) { titles = []; }
+        try { dates = coll.modificationDate(); } catch (e) { dates = []; }
+        try { folders = coll.container.name(); } catch (e) { folders = []; }
+        try { locks = coll.passwordProtected(); } catch (e) { locks = []; }
+        for (var i = 0; i < take && out.length < LIMIT; i++) {
+          var lk = !!locks[i];
+          var title = titles[i] || "";
           var body = "";
-          try { title = note.name(); } catch (e) {}
-          try { body = note.plaintext(); } catch (e) {}
-          var hay = (title + " " + body).toLowerCase();
-          var hit = false;
-          for (var t = 0; t < terms.length; t++) {
-            if (terms[t] && hay.indexOf(terms[t]) !== -1) { hit = true; break; }
+          if (withBody && !lk) { try { body = String(coll[i].plaintext() || ""); } catch (e) { body = ""; } }
+          var folder = ""; try { folder = folders[i] == null ? "" : String(folders[i]); } catch (e) {}
+          var modified = 0; try { modified = new Date(dates[i]).getTime(); } catch (e) {}
+          out.push({ id: String(ids[i]), title: String(title), snippet: snip(body), folder: folder, modified: modified });
+        }
+      }
+      try {
+        // Compound OR: (name contains term_k) OR (plaintext contains term_k) for each term.
+        var ors = [];
+        for (var k = 0; k < terms.length; k++) { ors.push({ name: { _contains: terms[k] } }); ors.push({ plaintext: { _contains: terms[k] } }); }
+        harvest(Notes.notes.whose({ _or: ors }), true);
+      } catch (predErr) {
+        // Fallback: whose() unsupported — bounded per-account scan.
+        out = [];
+        var scanned = 0, accounts = Notes.accounts;
+        outer:
+        for (var ai = 0; ai < accounts.length; ai++) {
+          var notes = accounts[ai].notes, n = notes.length;
+          for (var i = 0; i < n; i++) {
+            if (scanned++ >= MAXSCAN) break outer;
+            var note = notes[i], title = "", body = "";
+            try { title = note.name(); } catch (e) {}
+            try { body = note.plaintext(); } catch (e) {}
+            var hay = low(title) + " " + low(body), hit = false;
+            for (var t = 0; t < terms.length; t++) { if (terms[t] && hay.indexOf(terms[t]) !== -1) { hit = true; break; } }
+            if (!hit) continue;
+            var folder = ""; try { folder = note.container().name(); } catch (e) {}
+            var modified = 0; try { modified = note.modificationDate().getTime(); } catch (e) {}
+            var id = ""; try { id = note.id(); } catch (e) {}
+            out.push({ id: id, title: title, snippet: snip(body), folder: folder, modified: modified });
+            if (out.length >= LIMIT) break outer;
           }
-          if (!hit) continue;
-          var folder = "";
-          try { folder = note.container().name(); } catch (e) {}
-          var modified = 0;
-          try { modified = note.modificationDate().getTime(); } catch (e) {}
-          var id = "";
-          try { id = note.id(); } catch (e) {}
-          var snip = (body || "").replace(/\\s+/g, " ").slice(0, ${snippetLen});
-          out.push({ id: id, title: title, snippet: snip, folder: folder, modified: modified });
-          if (out.length >= ${maxMatches}) break outer;
         }
       }
       return JSON.stringify(out);

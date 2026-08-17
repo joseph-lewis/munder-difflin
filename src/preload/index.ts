@@ -137,10 +137,16 @@ export interface AgentDirectory {
 
 /** One question→answer exchange with the human, recorded ON the task card. */
 export interface HumanQA {
+  /** Stable entry id (minted where main creates the entry); the resolve IPC uses it
+   *  to target exactly one entry. Legacy/god-written entries lack it and are matched
+   *  on {q, askedAt} instead. */
+  qaId?: string;
   q: string;
   a?: string;
   askedAt?: string;
   answeredAt?: string;
+  /** Human dismissed the question without answering (kept for history). */
+  dismissedAt?: string;
 }
 
 /** A card on the task kanban, persisted to hive/tasks.json. */
@@ -163,6 +169,12 @@ export interface HiveTask {
   /** SHA-256 of the capability token for a generic-webhook-sourced task (drives
    *  the GET status lookup; the raw token is never persisted). */
   webhook?: { tokenHash: string };
+  /** Optimistic-concurrency revision, bumped on every transactional mutation in
+   *  main. The renderer reads it and passes it back as `expectRev` on destructive
+   *  ops (status move, delete) so a stale board can't stomp a concurrent change. */
+  rev?: number;
+  /** Stable project id this card belongs to (org model). */
+  projectId?: string;
 }
 
 /** A message the router just delivered, with its resolved recipient ids. Drives
@@ -1043,10 +1055,41 @@ const api = {
     return () => ipcRenderer.removeListener('control:approvalRequest', listener);
   },
 
-  // ─── Task kanban (hive/tasks.json) ───────────────────────────────────────
-  /** Overwrite the hive task ledger with the full task list and commit it. */
-  hiveWriteTasks: (tasks: HiveTask[]): Promise<{ ok: boolean; error?: string }> =>
-    ipcRenderer.invoke('hive:writeTasks', tasks),
+  // ─── Task kanban (hive/tasks.json) — TRANSACTIONAL, single-card ops ─────────
+  // The old wholesale `hiveWriteTasks(all)` was removed: it let a renderer persist
+  // a STALE 5s-poll snapshot of the WHOLE ledger, clobbering any concurrent
+  // main-process write (a claim, a lease reap, a review-gate transition) that
+  // landed between the renderer's read and its write. Every renderer edit now
+  // targets ONE card through a rev-checked / semantic-CAS main primitive.
+
+  /** Move a card's status (kanban drag). Destructive to workflow state → pass the
+   *  card's current `rev` as expectRev; a 'stale-rev' means it changed under you. */
+  hiveMoveTask: (
+    id: string,
+    status: 'todo' | 'doing' | 'blocked' | 'done',
+    expectRev?: number
+  ): Promise<{ ok: boolean; reason?: string; task?: HiveTask }> =>
+    ipcRenderer.invoke('hive:moveTask', { id, status, expectRev }),
+
+  /** Delete a card (human dismiss). Destructive → pass expectRev. */
+  hiveDeleteTask: (id: string, expectRev?: number): Promise<{ ok: boolean; reason?: string }> =>
+    ipcRenderer.invoke('hive:deleteTask', { id, expectRev }),
+
+  /** Insert a brand-new card, id-unique (a duplicate id is a no-op success — safe
+   *  for idempotent promotion like a Slack work item). Fail-closed on a corrupt
+   *  ledger. Used by the Slack-card promotion path; NOT a general renderer writer. */
+  hiveInsertTask: (card: HiveTask): Promise<{ ok: boolean; reason?: string; task?: HiveTask }> =>
+    ipcRenderer.invoke('hive:insertTask', card),
+
+  /** Resolve ONE open human-question entry on a card (answer or dismiss). Semantic
+   *  CAS in main: succeeds only if the entry is still open. Locate by qaId when the
+   *  entry has one, else by {q, askedAt}. */
+  hiveResolveHumanQuestion: (
+    id: string,
+    target: { qaId?: string; q?: string; askedAt?: string },
+    action: { kind: 'answer'; answer: string } | { kind: 'dismiss' }
+  ): Promise<{ ok: boolean; reason?: string; task?: HiveTask }> =>
+    ipcRenderer.invoke('hive:resolveHumanQuestion', { id, target, action }),
 
   // ─── Scheduled missions (recurring auto-dispatch) ──────────────────────────
   listMissions: (): Promise<ScheduledMission[]> => ipcRenderer.invoke('missions:list'),

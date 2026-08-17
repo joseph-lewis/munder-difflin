@@ -98,6 +98,12 @@ mac:
     # specific meeting window you choose (recorded and transcribed locally on your
     # Mac). It is off unless you enable the recorder and start a recording.
     NSScreenCaptureUsageDescription: "Munder Difflin's opt-in Meeting Recorder records the specific meeting window you choose so it can transcribe and summarise the meeting locally on your Mac. Screen recording only happens while you have a meeting recording in progress."
+    # Apple Events (Automation) is used ONLY to READ your Apple Notes: the meeting
+    # cross-referencer checks whether an action item is already captured in Notes
+    # (so it isn't duplicated as a TODO), and the `md-notes` agent tool lets your
+    # office agents SEARCH your notes read-only. No note is ever created, edited,
+    # or deleted. This is opt-in and off unless you enable the Notes source/tool.
+    NSAppleEventsUsageDescription: "Munder Difflin reads (never modifies) your Apple Notes so it can cross-reference meeting action items against notes you've already written and let your agents search your notes. It only ever reads."
   # Hardened runtime + entitlements so the spawned `claude` agents inherit this
   # app's TCC responsibility (one grant covers them all) and node-pty can load.
   hardenedRuntime: true

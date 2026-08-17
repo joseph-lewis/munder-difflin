@@ -37,6 +37,15 @@ deferred (needs a GitHub bot identity + branch protection to be a TRUE gate).
   never invented) and meetings→projects. Note-takers (the project's PM + members)
   gather in the boardroom via the office viz; the meeting manifest snapshots the
   resolved project + note-takers. Action items file as idempotent upserts.
+- **Per-task reviewer gate** (ported from the Homer skill — see
+  `docs/REVIEWER_GATE.md`): wires the previously-inert `Project.reviewerIds` into a
+  real gate. A card that reaches `done` in a project with reviewers is held for an
+  INDEPENDENT reviewer agent (never the assignee) that judges the pinned diff and
+  returns a fail-closed PASS/FAIL. Only a cleared/skipped card is an ACCEPTED
+  completion (`isAcceptedDone`); FAIL reopens for the worker (bounded) then parks +
+  escalates one hop to the PM. New `HiveTask.review` state machine + `Project`
+  `reviewPolicy`/`reviewMaxRounds`. In-app org gate only — the human is still the sole
+  merger (`docs/GIT_BROKER_GATE.md`).
 
 ## Key Files
 - `src/main/hive.ts` — orgRole/Project types, escalation router, human endpoint,

@@ -28,6 +28,13 @@
        is inert unless the user turns one of those features on. -->
   <key>com.apple.security.device.audio-input</key>
   <true/>
+  <!-- Send Apple Events (Automation) so the app can READ Apple Notes via
+       osascript/JXA: the meeting cross-referencer and the `md-notes` agent tool
+       search notes read-only (never create/edit/delete). Under the hardened
+       runtime this is required to script another app; the user is still prompted
+       once by TCC (Automation → Notes) before the first read. -->
+  <key>com.apple.security.automation.apple-events</key>
+  <true/>
   <!-- Child processes inherit the parent's sandbox/TCC context (no-op outside
        the sandbox, harmless to include for inherited child entitlements). -->
   <key>com.apple.security.inherit</key>

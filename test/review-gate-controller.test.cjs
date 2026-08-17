@@ -151,6 +151,41 @@ test('onRouted discards a PASS when HEAD drifted under review (stale_head)', () 
   assert.ok(h.sends.length > sendsBefore, 're-dispatched a fresh review');
 });
 
+test('onRouted does NOT accept a PASS when HEAD is unreadable (fail-closed)', () => {
+  const h = harness({ tasks: [done('T1')], currentHead: null });
+  h.ctrl.tick();
+  const req = h.sends.find((s) => s.to === 'oscar-1');
+  h.ctrl.onRouted({ from: 'oscar-1', in_reply_to: req.id, body: 'VERDICT: PASS' });
+  assert.notEqual(h.find('T1').review.state, 'pass', 'cannot confirm HEAD ⇒ cannot accept');
+});
+
+test('tick re-reviews an already-PASSED card whose HEAD later drifted', () => {
+  const h = harness({ tasks: [done('T1')] });
+  h.ctrl.tick();
+  const req = h.sends.find((s) => s.to === 'oscar-1');
+  h.ctrl.onRouted({ from: 'oscar-1', in_reply_to: req.id, body: 'VERDICT: PASS' });
+  assert.equal(h.find('T1').review.state, 'pass');
+  // Now HEAD drifts (a new commit landed on the passed card) — the reconciliation
+  // tick must notice and re-open a review instead of leaving the stale acceptance.
+  h.tasks[0].review.headSha = 'h1'; // pinned
+  const sendsBefore = h.sends.length;
+  // Re-run with a controller whose currentHead reports a different head.
+  const h2 = harness({ tasks: h.tasks, currentHead: 'DRIFTED' });
+  h2.ctrl.tick();
+  assert.ok(h2.sends.length > 0, 'a drifted accepted card is re-reviewed');
+});
+
+test('empty verdict re-dispatches (infra) rather than blocking immediately', () => {
+  const h = harness({ tasks: [done('T1')] });
+  h.ctrl.tick();
+  const req = h.sends.find((s) => s.to === 'oscar-1');
+  const sendsBefore = h.sends.length;
+  h.ctrl.onRouted({ from: 'oscar-1', in_reply_to: req.id, body: '   ' }); // empty
+  // With the fake harness openReview not tracking infraAttempts, we assert it did NOT
+  // hard-block on the first empty verdict (it re-dispatched instead).
+  assert.notEqual(h.find('T1').status, 'blocked', 'first empty verdict should not park the card');
+});
+
 test('tick re-dispatches a pending review that timed out', () => {
   const h = harness({ tasks: [done('T1')] });
   h.ctrl.tick(); // → pending with requestedAt now

@@ -72,18 +72,31 @@ export function AskMeTab() {
     if (!text || !open || sending) return;
     setSending(task.id);
     try {
-      // 1) Document the answer ON the card.
-      const next = tasks.map((t) => {
+      // 1) Document the answer ON the card — via the targeted, semantic-CAS resolve
+      //    IPC in MAIN (single writer). It fills THIS open entry only; it never
+      //    serializes the whole ledger, so it can't clobber a concurrent write, and
+      //    it succeeds only while the entry is still open (locate by qaId or {q,askedAt}).
+      const res = await window.cth.hiveResolveHumanQuestion(
+        task.id,
+        { qaId: open.qaId, q: open.q, askedAt: open.askedAt },
+        { kind: 'answer', answer: text }
+      );
+      if (!res.ok) {
+        // Someone/something already resolved or changed it — resync and let the user retry.
+        void refresh();
+        setSending(null);
+        return;
+      }
+      // Optimistically reflect the answer locally (the 5s poll will confirm).
+      setTasks((prev) => prev.map((t) => {
         if (t.id !== task.id) return t;
         const qa = (t.humanQA ?? []).map((e) =>
-          e === open || (e.q === open.q && !e.a)
+          e === open || (e.q === open.q && !e.a && !e.dismissedAt)
             ? { ...e, a: text, answeredAt: new Date().toISOString() }
             : e
         );
         return { ...t, humanQA: qa };
-      });
-      await window.cth.hiveWriteTasks(next);
-      setTasks(next);
+      }));
       // 2) Tell the god, so the card gets unblocked and work continues.
       await window.cth.hiveSend({
         to: 'god',
@@ -106,7 +119,7 @@ export function AskMeTab() {
   // stops returning it and the card leaves this view — the question itself stays
   // on the card, so the Q&A history is never dropped (protocol). The task stays
   // blocked on the kanban; the god can re-ask by appending a fresh humanQA entry.
-  // Reuses hiveWriteTasks (same path as the answer flow) — no new IPC.
+  // Reuses hiveResolveHumanQuestion (same targeted path as the answer flow).
   const dismiss = async (task: HiveTask) => {
     const open = openQuestion(task);
     if (!open || sending === task.id) return;
@@ -121,7 +134,13 @@ export function AskMeTab() {
     });
     setTasks(next); // optimistic — the card disappears immediately
     try {
-      await window.cth.hiveWriteTasks(next);
+      // Targeted semantic-CAS dismiss in MAIN (marks THIS open entry dismissedAt).
+      const res = await window.cth.hiveResolveHumanQuestion(
+        task.id,
+        { qaId: open.qaId, q: open.q, askedAt: open.askedAt },
+        { kind: 'dismiss' }
+      );
+      if (!res.ok) setTasks(tasks); // conflict/missing → restore so the user can retry
     } catch {
       setTasks(tasks); // restore on failure so the user can retry
     }

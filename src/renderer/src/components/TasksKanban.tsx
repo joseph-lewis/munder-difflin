@@ -7,9 +7,12 @@ import { useStore } from '@/store/store';
 
 /** A card on the task kanban. Mirrors HiveTask in the main/preload process —
  *  re-declared locally so the renderer doesn't reach into the preload package
- *  (same convention as store/config.ts). Structurally compatible with
- *  window.cth.hiveWriteTasks. */
+ *  (same convention as store/config.ts). Structurally compatible with the
+ *  targeted task IPCs (hiveMoveTask / hiveDeleteTask / hiveInsertTask). */
 export interface HumanQA {
+  /** Stable entry id (present on main-minted entries); the resolve IPC targets it.
+   *  Legacy/god-written entries lack it and are matched on {q, askedAt}. */
+  qaId?: string;
   q: string;
   a?: string;
   askedAt?: string;
@@ -22,8 +25,8 @@ export interface HumanQA {
 
 /** Per-task review-gate record (mirrors main's TaskReview). The renderer treats
  *  it as an OPAQUE passthrough — it never mutates it, only reads `state` for the
- *  badge and, critically, PRESERVES it verbatim across wholesale writes so a
- *  human kanban edit can't erase the gate. */
+ *  badge. (Renderer edits now go through targeted single-card IPCs in main, so the
+ *  gate can no longer be erased by a human kanban edit.) */
 export interface TaskReview {
   required?: boolean;
   state?: 'awaiting' | 'pending' | 'pass' | 'fail' | 'blocked' | 'skipped';
@@ -46,8 +49,8 @@ export interface HiveTask {
    *  human; the ASK ME view fills in {a}. Full history stays on the card. */
   humanQA?: HumanQA[];
   // ─── Opaque passthrough fields (main-owned; renderer never mutates) ─────────
-  // These MUST survive a wholesale hive:writeTasks or the org-model + review gate
-  // gets silently erased by a human kanban edit. parseTasks preserves them.
+  // `rev` is read back and passed as expectRev on the targeted move/delete IPCs.
+  // review/projectId/lease are the org model + gate. parseTasks preserves them.
   review?: TaskReview;
   projectId?: string;
   rev?: number;
@@ -143,9 +146,10 @@ export function parseTasks(raw: unknown): HiveTask[] {
             dismissedAt: typeof e.dismissedAt === 'string' ? e.dismissedAt : undefined
           }))
         : undefined,
-      // OPAQUE passthrough — carry main-owned fields verbatim so a wholesale
-      // hiveWriteTasks (optimistic kanban move) never erases the org model or the
-      // review gate. We do not validate their shape; main is the single writer.
+      // OPAQUE passthrough — carry main-owned fields verbatim (rev drives the
+      // optimistic-concurrency checks on the targeted move/delete IPCs; review/lease/
+      // projectId are the org model + review gate). We do not validate their shape;
+      // main is the single writer.
       review: (t.review && typeof t.review === 'object') ? (t.review as HiveTask['review']) : undefined,
       projectId: typeof t.projectId === 'string' ? t.projectId : undefined,
       rev: typeof t.rev === 'number' ? t.rev : undefined,
@@ -184,14 +188,19 @@ export function TasksKanban() {
   // Operates on the RAW ledger (not the display-parsed state, which drops fields
   // like notes/conversation) so dismissing one card never strips the others.
   const dismissTask = useCallback(async (id: string) => {
+    // Read the card's current rev so the delete is optimistic-concurrency checked in
+    // MAIN (a stale board can't delete a card that changed under it). Then optimistic
+    // remove; on a conflict/failure the next poll re-syncs the true ledger.
+    // A legacy card (god-hand-written) may have no `rev`; treat that as 0 so the
+    // CAS is still enforced (undefined would OMIT the check and let a stale board
+    // delete a card that changed under it).
+    const rev = tasks.find((t) => t.id === id)?.rev ?? 0;
     setTasks((prev) => prev.filter((t) => t.id !== id)); // optimistic
     try {
-      const raw = (await window.cth.hiveTasks()) as { tasks?: unknown[] };
-      const arr = Array.isArray(raw?.tasks) ? raw.tasks : [];
-      const next = arr.filter((t) => !(t && typeof t === 'object' && (t as { id?: unknown }).id === id));
-      await window.cth.hiveWriteTasks(next as HiveTask[]);
-    } catch { /* keep last good; the next poll re-syncs from disk */ }
-  }, []);
+      const res = await window.cth.hiveDeleteTask(id, rev);
+      if (!res.ok) void refresh(); // stale-rev / missing → resync so the user sees truth
+    } catch { void refresh(); }
+  }, [tasks, refresh]);
 
   useEffect(() => {
     refresh();

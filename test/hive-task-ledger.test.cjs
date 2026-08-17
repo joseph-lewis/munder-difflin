@@ -136,3 +136,96 @@ test('upsert on an in-flight card preserves assignee + lease (no contradictory o
   assert.equal(after.createdAt, '2020-01-01T00:00:00Z', 'createdAt is never rewritten');
   assert.equal(after.title, 'v2', 'meeting metadata still refreshes');
 });
+
+// ─── ledger-hardening primitives (insert / delete / move / resolveHumanQuestion) ──
+
+test('insertTask is id-unique — a duplicate id is refused (no second card)', async (t) => {
+  const { hive } = await floor(t);
+  assert.equal(hive.insertTask(card('N1')).ok, true, 'first insert lands');
+  const dup = hive.insertTask(card('N1', { title: 'other' }));
+  assert.equal(dup.ok, false);
+  assert.equal(dup.reason, 'duplicate');
+  assert.equal(hive.tasks().tasks.filter((t) => t.id === 'N1').length, 1, 'no duplicate id');
+});
+
+test('deleteTask requires the current rev (a stale board cannot delete a changed card)', async (t) => {
+  const { hive } = await floor(t);
+  hive.insertTask(card('D1'));
+  const claimed = hive.claimTask('D1', 'kevin-1'); // bumps rev to 1
+  assert.equal(hive.deleteTask('D1', { expectRev: 0 }).ok, false, 'stale rev (0) refused');
+  const ok = hive.deleteTask('D1', { expectRev: claimed.task.rev });
+  assert.equal(ok.ok, true, 'current rev deletes');
+  assert.equal(hive.tasks().tasks.find((t) => t.id === 'D1'), undefined, 'card gone');
+});
+
+test('moveTask rev-checks and releases the lease when leaving doing', async (t) => {
+  const { hive } = await floor(t);
+  hive.insertTask(card('M1'));
+  const claimed = hive.claimTask('M1', 'kevin-1'); // doing + lease, rev 1
+  assert.ok(claimed.task.lease, 'claimed card has a lease');
+  assert.equal(hive.moveTask('M1', 'done', { expectRev: 0 }).ok, false, 'stale move refused');
+  const moved = hive.moveTask('M1', 'done', { expectRev: claimed.task.rev });
+  assert.equal(moved.ok, true);
+  assert.equal(moved.task.status, 'done');
+  assert.equal(moved.task.lease, null, 'leaving doing releases the lease');
+});
+
+test('resolveHumanQuestion answers exactly one OPEN entry (semantic CAS, legacy {q,askedAt})', async (t) => {
+  const { hive } = await floor(t);
+  // Simulate a god-written card (no qaId — legacy shape) with an open question.
+  hive.insertTask(card('Q1', {
+    status: 'blocked',
+    humanQA: [{ q: 'which env?', askedAt: '2026-01-01T00:00:00Z' }]
+  }));
+  const res = hive.resolveHumanQuestion('Q1', { q: 'which env?', askedAt: '2026-01-01T00:00:00Z' }, { kind: 'answer', answer: 'prod' });
+  assert.equal(res.ok, true);
+  assert.equal(res.entry.a, 'prod');
+  assert.ok(res.entry.answeredAt, 'answeredAt minted in main');
+  // Answering again is refused — the entry is no longer open.
+  const again = hive.resolveHumanQuestion('Q1', { q: 'which env?', askedAt: '2026-01-01T00:00:00Z' }, { kind: 'answer', answer: 'staging' });
+  assert.equal(again.ok, false);
+  assert.equal(again.reason, 'already-resolved');
+  assert.equal(hive.tasks().tasks.find((t) => t.id === 'Q1').humanQA[0].a, 'prod', 'first answer stands');
+});
+
+test('resolveHumanQuestion refuses an ambiguous legacy match (never resolves the wrong one)', async (t) => {
+  const { hive } = await floor(t);
+  hive.insertTask(card('Q2', {
+    status: 'blocked',
+    humanQA: [{ q: 'same?' }, { q: 'same?' }] // two open entries, identical text, no askedAt
+  }));
+  const res = hive.resolveHumanQuestion('Q2', { q: 'same?' }, { kind: 'dismiss' });
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, 'ambiguous');
+});
+
+test('resolveHumanQuestion targets by qaId when present', async (t) => {
+  const { hive } = await floor(t);
+  hive.insertTask(card('Q3', {
+    status: 'blocked',
+    humanQA: [{ qaId: 'a', q: 'dup' }, { qaId: 'b', q: 'dup' }]
+  }));
+  const res = hive.resolveHumanQuestion('Q3', { qaId: 'b' }, { kind: 'answer', answer: 'yes' });
+  assert.equal(res.ok, true);
+  const qa = hive.tasks().tasks.find((t) => t.id === 'Q3').humanQA;
+  assert.equal(qa.find((e) => e.qaId === 'a').a, undefined, 'entry a untouched');
+  assert.equal(qa.find((e) => e.qaId === 'b').a, 'yes', 'entry b answered');
+});
+
+test('a corrupt tasks.json fails CLOSED — mutators refuse rather than overwrite', async (t) => {
+  const { home, hive } = await floor(t);
+  hive.insertTask(card('C1'));
+  const ledgerPath = path.join(home, 'hive', 'tasks.json');
+  // Corrupt the ledger on disk (simulate a torn/partial write from an external editor).
+  fs.writeFileSync(ledgerPath, '{ "tasks": [ {"id":"C1"', 'utf8');
+  assert.throws(() => hive.insertTask(card('C2')), /corrupt|unreadable/i, 'insert refuses on corrupt ledger');
+  assert.throws(() => hive.deleteTask('C1'), /corrupt|unreadable/i, 'delete refuses on corrupt ledger');
+  // The corrupt file is left intact (not overwritten with a near-empty ledger).
+  assert.match(fs.readFileSync(ledgerPath, 'utf8'), /C1/, 'corrupt file not clobbered');
+});
+
+test('a duplicate-id ledger is rejected by the strict read (torn-write guard)', async (t) => {
+  const { home, hive } = await floor(t);
+  fs.writeFileSync(path.join(home, 'hive', 'tasks.json'), JSON.stringify({ tasks: [card('X'), card('X')] }), 'utf8');
+  assert.throws(() => hive.moveTask('X', 'done'), /duplicate id/i, 'strict read rejects duplicate ids');
+});

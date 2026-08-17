@@ -67,6 +67,17 @@ test('parseVerdict: PASS buried after a refusal line does NOT pass (anchored)', 
   assert.equal(v.pass, false, 'only the FIRST meaningful line may carry the verdict');
 });
 
+test('parseVerdict: PASS must be the WHOLE first line (no trailing prose, mandatory separator)', () => {
+  // These are the exact fail-open cases Codex found by running the parser.
+  assert.equal(rg.parseVerdict('VERDICT: PASS but I could not verify this').pass, false);
+  assert.equal(rg.parseVerdict('VERDICTPASS').pass, false, 'missing separator must not pass');
+  assert.equal(rg.parseVerdict('VERDICT PASS — unable to verify').pass, false);
+  // Exact forms (optionally with a trailing period / markdown) still pass.
+  assert.equal(rg.parseVerdict('VERDICT: PASS').pass, true);
+  assert.equal(rg.parseVerdict('VERDICT: PASS.').pass, true);
+  assert.equal(rg.parseVerdict('**VERDICT: PASS**').pass, true);
+});
+
 test('parseVerdict: leading blank/decoration lines are skipped to the real first line', () => {
   assert.equal(rg.parseVerdict('\n\n   \n**VERDICT: PASS**\ngreat').pass, true);
   assert.equal(rg.parseVerdict('# Review\nVERDICT: PASS').pass, false,
