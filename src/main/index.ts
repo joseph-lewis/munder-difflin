@@ -28,6 +28,8 @@ import { CircuitBreaker, type BreakerInput } from './breaker';
 import type { UsageProvider } from './usage';
 import { MemoryManager } from './memory';
 import { KnowledgeManager } from './knowledge';
+import { MeetingManager } from './meeting';
+import type { MeetingSettings } from './meeting/types';
 import { MemoryReflector, type ReflectSettings } from './reflect';
 import { PersistStore } from './db';
 import { readAgentUsage, readContextTokens, seedSessionTranscript, resolveSessionCwd } from './transcript';
@@ -267,6 +269,47 @@ const memory = new MemoryManager(
 );
 // Enterprise Knowledge Graph — file-backed store + agent CLI (default OFF).
 const knowledge = new KnowledgeManager();
+
+// ─── Meeting recorder (screen + audio capture → transcribe → file → purge) ──
+/** Resolve the compiled Swift capture sidecar. Dev: tools/meeting/MeetingCapture
+ *  in the repo. Packaged: process.resourcesPath (electron-builder extraResources). */
+function meetingSidecarPath(): string {
+  return app.isPackaged
+    ? join(process.resourcesPath, 'MeetingCapture')
+    : join(app.getAppPath(), 'tools', 'meeting', 'MeetingCapture');
+}
+/** Adapt HarnessConfig.meeting → the meeting module's MeetingSettings shape,
+ *  filling defaults so a config without the block still works. */
+function meetingSettings(): MeetingSettings {
+  const m = readConfig().meeting ?? {};
+  const rs = m.requiredSinks ?? {};
+  return {
+    enabled: m.enabled === true,
+    purgeAvAfterFiling: m.purgeAvAfterFiling !== false,
+    purgeGraceMs: typeof m.purgeGraceMs === 'number' ? m.purgeGraceMs : 0,
+    requiredSinks: {
+      obsidian: rs.obsidian === true,
+      todos: rs.todos === true,
+      mempalace: rs.mempalace === true,
+      localDossier: rs.localDossier !== false
+    },
+    whisperModel: m.whisperModel || 'base.en',
+    obsidianVaultPath: m.obsidianVaultPath,
+    obsidianFolder: m.obsidianFolder || 'Meetings',
+    meLabel: m.meLabel || 'Me',
+    processingAgentIds: Array.isArray(m.processingAgentIds) ? m.processingAgentIds : []
+  };
+}
+const meeting = new MeetingManager({
+  getHome: () => readConfig().harnessHome,
+  getSettings: meetingSettings,
+  getSidecarPath: meetingSidecarPath
+  // summarize: wired in Phase F (multi-agent analysis). Until then the pipeline
+  // files a transcript-only dossier, which is still a complete, safe end-to-end.
+});
+// Sweep meetings whose purge grace window has elapsed (fail-closed purge only
+// fires from PURGE_ELIGIBLE with all required sinks verified).
+setInterval(() => { try { meeting.sweepPurgeEligible(); } catch { /* best-effort */ } }, 60_000).unref?.();
 /** Reads the reflect tunables from config each tick (defaults baked in here so a
  *  pre-existing config.json without the keys still gets sane values). */
 function reflectSettings(): ReflectSettings {
@@ -3148,6 +3191,62 @@ ipcMain.handle('kg:addFiles', async (evt) => {
     }
   });
   return { ok: true as const, results };
+});
+
+// ─── IPC: meeting recorder ──────────────────────────────────────────────────
+// Forward manager lifecycle events to every live window so the Meetings tab can
+// react in real time (recording state, frame-health, progress, failures).
+for (const ev of ['recording-started', 'recording-stopped', 'cancelled', 'progress', 'failed', 'warning', 'frames', 'stream_stopped', 'capture-error']) {
+  meeting.on(ev, (payload: unknown) => {
+    const wc = liveWebContents();
+    if (wc) {
+      try { wc.send('meeting:event', { event: ev, payload }); } catch { /* window gone */ }
+    }
+  });
+}
+ipcMain.handle('meeting:status', () => meeting.status());
+ipcMain.handle('meeting:listWindows', () => meeting.listWindows());
+ipcMain.handle('meeting:list', () => meeting.store.list());
+ipcMain.handle('meeting:get', (_evt, id: unknown) =>
+  (typeof id === 'string' && id ? meeting.store.read(id) : null));
+ipcMain.handle('meeting:start', (_evt, opts: unknown) => {
+  const o = (opts ?? {}) as Record<string, unknown>;
+  if (typeof o.windowId !== 'number') return { ok: false, error: 'windowId required' };
+  return meeting.startRecording({
+    windowId: o.windowId,
+    title: typeof o.title === 'string' ? o.title : 'Meeting',
+    app: typeof o.app === 'string' ? o.app : '',
+    bundleId: typeof o.bundleId === 'string' ? o.bundleId : '',
+    mic: o.mic !== false,
+    system: o.system !== false
+  });
+});
+ipcMain.handle('meeting:stop', () => meeting.stopRecording());
+ipcMain.handle('meeting:cancel', () => meeting.cancelRecording());
+ipcMain.handle('meeting:purge', (_evt, id: unknown) => {
+  if (typeof id !== 'string' || !id) return { ok: false, error: 'id required' };
+  return meeting.doPurge(id).then(() => ({ ok: true }));
+});
+ipcMain.handle('meeting:getSettings', () => readConfig().meeting ?? {});
+ipcMain.handle('meeting:setSettings', (_evt, patch: unknown) => {
+  if (!patch || typeof patch !== 'object') return { ok: false, error: 'invalid settings' };
+  const cur = readConfig().meeting ?? {};
+  writeConfig({ meeting: { ...cur, ...(patch as Record<string, unknown>) } });
+  meeting.transcriber.resetCache();
+  return { ok: true, meeting: readConfig().meeting };
+});
+// Pick an Obsidian vault folder for filing meeting notes.
+ipcMain.handle('meeting:pickVault', async (evt) => {
+  const win = BrowserWindow.fromWebContents(evt.sender);
+  if (!win) return { ok: false as const, error: 'no window' };
+  const res = await dialog.showOpenDialog(win, {
+    properties: ['openDirectory'],
+    title: 'Choose your Obsidian vault (or any folder) for meeting notes'
+  });
+  if (res.canceled || res.filePaths.length === 0) return { ok: false as const, error: 'cancelled' };
+  const cur = readConfig().meeting ?? {};
+  writeConfig({ meeting: { ...cur, obsidianVaultPath: res.filePaths[0] } });
+  return { ok: true as const, path: res.filePaths[0] };
 });
 
 // ─── IPC: composer attachments (images + arbitrary files, attached by PATH) ──

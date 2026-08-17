@@ -742,6 +742,36 @@ const api = {
   kgIngestFiles: (paths: string[], tags?: string[]): Promise<KnowledgeIngestResult> =>
     ipcRenderer.invoke('kg:ingestFiles', { paths, tags }),
 
+  // ─── Meeting recorder (screen + audio capture → transcribe → file → purge) ─
+  meetingStatus: (): Promise<{
+    enabled: boolean; captureAvailable: boolean; transcribeAvailable: boolean;
+    recording: string | null; sidecar: string;
+  }> => ipcRenderer.invoke('meeting:status'),
+  meetingListWindows: (): Promise<{ ok: boolean; windows: unknown[]; suggestedId?: number; error?: string }> =>
+    ipcRenderer.invoke('meeting:listWindows'),
+  meetingList: (): Promise<unknown[]> => ipcRenderer.invoke('meeting:list'),
+  meetingGet: (id: string): Promise<unknown | null> => ipcRenderer.invoke('meeting:get', id),
+  meetingStart: (opts: {
+    windowId: number; title?: string; app?: string; bundleId?: string; mic?: boolean; system?: boolean;
+  }): Promise<{ ok: boolean; meetingId?: string; error?: string }> =>
+    ipcRenderer.invoke('meeting:start', opts),
+  meetingStop: (): Promise<{ ok: boolean; meetingId?: string; error?: string }> =>
+    ipcRenderer.invoke('meeting:stop'),
+  meetingCancel: (): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('meeting:cancel'),
+  meetingPurge: (id: string): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('meeting:purge', id),
+  meetingGetSettings: (): Promise<Record<string, unknown>> => ipcRenderer.invoke('meeting:getSettings'),
+  meetingSetSettings: (patch: Record<string, unknown>): Promise<{ ok: boolean; meeting?: unknown; error?: string }> =>
+    ipcRenderer.invoke('meeting:setSettings', patch),
+  meetingPickVault: (): Promise<{ ok: true; path: string } | { ok: false; error: string }> =>
+    ipcRenderer.invoke('meeting:pickVault'),
+  /** Subscribe to meeting lifecycle events (state progress, frame-health, etc). */
+  onMeetingEvent: (cb: (evt: { event: string; payload: unknown }) => void): (() => void) => {
+    const listener = (_e: unknown, data: { event: string; payload: unknown }): void => cb(data);
+    ipcRenderer.on('meeting:event', listener);
+    return () => ipcRenderer.removeListener('meeting:event', listener);
+  },
+
   // ─── Composer attachments (images + files, sent to agents by PATH) ─────────
   /** Open an OS picker for images/files; returns chosen absolute paths + names. */
   attachFiles: (): Promise<

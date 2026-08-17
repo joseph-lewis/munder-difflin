@@ -21,8 +21,9 @@
   <!-- Persist user-granted file access (the "Documents folder" grant). -->
   <key>com.apple.security.files.user-selected.read-write</key>
   <true/>
-  <!-- The mic is captured via getUserMedia by two opt-in voice features: Free
-       Flow dictation and Realtime Michael (live voice chat). Under the hardened
+  <!-- The mic is captured by opt-in features: Free Flow dictation, Realtime
+       Michael (live voice chat), and the Meeting Recorder's Swift capture
+       sidecar (which inherits this app's TCC responsibility). Under the hardened
        runtime this resource-access entitlement is required for mic capture; it
        is inert unless the user turns one of those features on. -->
   <key>com.apple.security.device.audio-input</key>

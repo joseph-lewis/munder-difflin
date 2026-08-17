@@ -165,6 +165,33 @@ export interface KnowledgeGraphConfig {
   rootPath?: string;
 }
 
+/** Meeting recorder settings (macOS ScreenCaptureKit + local whisper). Opt-in;
+ *  everything is dark until `enabled`. The full type lives in
+ *  src/main/meeting/types.ts (MeetingSettings) but config stores a plain shape so
+ *  config.ts stays free of a meeting-module import. Deep-filled on read. */
+export interface MeetingConfig {
+  /** Master switch. Default false = the feature is dark (no capture, no UI wiring). */
+  enabled?: boolean;
+  /** Delete raw A/V after everything is durably filed (keep transcript). Default true. */
+  purgeAvAfterFiling?: boolean;
+  /** Grace period (ms) to keep A/V after it becomes purge-eligible. Default 0. */
+  purgeGraceMs?: number;
+  /** Which sinks MUST return an ok receipt before A/V may be purged. */
+  requiredSinks?: { obsidian?: boolean; todos?: boolean; mempalace?: boolean; localDossier?: boolean };
+  /** Whisper model id (local). Default 'base.en'. */
+  whisperModel?: string;
+  /** Obsidian vault path for filing curated meeting notes (main-process write). */
+  obsidianVaultPath?: string;
+  /** Sub-folder in the vault for meeting notes. Default 'Meetings'. */
+  obsidianFolder?: string;
+  /** Label for the user's own (mic) channel in transcripts. Default 'Me'. */
+  meLabel?: string;
+  /** Default agent ids assigned to process the transcript (multi-agent analysis). */
+  processingAgentIds?: string[];
+  /** Repo paths the cross-reference step searches before proposing TODOs. */
+  crossRefRepoPaths?: string[];
+}
+
 export interface HarnessConfig {
   /** Has the user completed the first-run onboarding? */
   onboardingComplete: boolean;
@@ -259,6 +286,9 @@ export interface HarnessConfig {
   circuitBreaker?: CircuitBreakerConfig;
   /** Enterprise Knowledge Graph (multimodal context for agents). Default OFF. */
   knowledgeGraph?: KnowledgeGraphConfig;
+  /** Meeting recorder (screen + audio capture → transcribe → analyse → file →
+   *  safe-delete). Default OFF (dark until the user enables it). */
+  meeting?: MeetingConfig;
   /** Fire native desktop notifications on agent lifecycle events (idle finish / waiting for input). */
   notifications?: boolean;
   /** Opt-in "strong keep-alive": while ≥1 agent PTY is live, escalate the power
@@ -464,7 +494,21 @@ const DEFAULTS: HarnessConfig = {
   // v0.3.4 fix: default OFF, matching the field's own documentation ("Default
   // OFF / dark until enabled") — the true default contradicted it. Existing
   // installs keep their persisted value.
-  knowledgeGraph: { enabled: false }
+  knowledgeGraph: { enabled: false },
+  // Meeting recorder — opt-in; dark until the user enables it. Sensible defaults
+  // so turning it on "just works": local whisper, delete A/V after filing, keep
+  // the transcript, require the local dossier receipt before any purge.
+  meeting: {
+    enabled: false,
+    purgeAvAfterFiling: true,
+    purgeGraceMs: 0,
+    requiredSinks: { obsidian: false, todos: false, mempalace: false, localDossier: true },
+    whisperModel: 'base.en',
+    obsidianFolder: 'Meetings',
+    meLabel: 'Me',
+    processingAgentIds: [],
+    crossRefRepoPaths: []
+  }
 };
 
 function configPath(): string {

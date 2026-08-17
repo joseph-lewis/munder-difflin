@@ -55,6 +55,13 @@ extraResources:
   # repo resources/skills). Directory copy preserves the <id>/SKILL.md tree.
   - from: resources/skills
     to: skills
+  # Meeting Recorder Swift capture sidecar (macOS ScreenCaptureKit). Built by
+  # tools/meeting/build.sh into tools/meeting/MeetingCapture; meetingSidecarPath()
+  # resolves it to <process.resourcesPath>/MeetingCapture in packaged builds. Only
+  # meaningful on macOS; harmless to list elsewhere (electron-builder skips a
+  # missing file with a warning). Kept OUT of the asar — it's a native Mach-O.
+  - from: tools/meeting/MeetingCapture
+    to: MeetingCapture
 
 asarUnpack:
   - "**/node_modules/node-pty/**"
@@ -77,10 +84,14 @@ mac:
     NSDownloadsFolderUsageDescription: "Munder Difflin's agents may work on projects located in your Downloads."
     NSRemovableVolumesUsageDescription: "Munder Difflin's agents may work on projects located on external volumes."
     NSNetworkVolumesUsageDescription: "Munder Difflin's agents may work on projects located on network volumes."
-    # The microphone is used by two opt-in, off-by-default voice features: Free
-    # Flow dictation (Groq transcription) and Realtime Michael (live voice chat
-    # with the orchestrator via OpenAI). Mic access only happens while one is on.
-    NSMicrophoneUsageDescription: "Munder Difflin uses your microphone only for its opt-in voice features: Free Flow dictation (transcribed by Groq into the message queue) and talking to Michael in real time (streamed to OpenAI). The mic is off unless you turn one of these on."
+    # The microphone is used by opt-in, off-by-default features: Free Flow
+    # dictation, Realtime Michael (live voice chat), and — when you enable it —
+    # the Meeting Recorder, which records your mic locally to transcribe on-device.
+    NSMicrophoneUsageDescription: "Munder Difflin uses your microphone only for opt-in features: Free Flow dictation, talking to Michael in real time, and (when enabled) recording your own voice in the Meeting Recorder for on-device transcription. The mic is off unless you turn one of these on."
+    # Screen Recording is used ONLY by the opt-in Meeting Recorder, to capture the
+    # specific meeting window you choose (recorded and transcribed locally on your
+    # Mac). It is off unless you enable the recorder and start a recording.
+    NSScreenCaptureUsageDescription: "Munder Difflin's opt-in Meeting Recorder records the specific meeting window you choose so it can transcribe and summarise the meeting locally on your Mac. Screen recording only happens while you have a meeting recording in progress."
   # Hardened runtime + entitlements so the spawned `claude` agents inherit this
   # app's TCC responsibility (one grant covers them all) and node-pty can load.
   hardenedRuntime: true
