@@ -313,6 +313,11 @@ export interface HarnessConfig {
    *  Seeded from MCP_CATALOG (safe-readonly ON, write/secret OFF); the user flips
    *  these in Settings. A server is wired into an agent only when enabled here. */
   mcpDefaults?: { [id: string]: { enabled: boolean } };
+  /** User-imported MCP servers (the office "MCP library"), imported from the user's
+   *  Cursor config. Metadata only — secret env/header VALUES live in the encrypted
+   *  integration secret store under `umcp:<id>:<KEY>`. Each entry is imported
+   *  DISABLED + granted to no agent; the user opts each one in per agent/role. */
+  userMcpServers?: import('../shared/userMcp').UserMcpServer[];
   /** Enable semantic memory (MemPalace CLI). No-op if mempalace isn't installed. */
   semanticMemory: boolean;
   /** Embedding model for the palace: lightweight 'minilm' or multilingual 'embeddinggemma'. */
@@ -538,6 +543,7 @@ const DEFAULTS: HarnessConfig = {
   // Seeded from the MCP catalog so the consent defaults never drift from it
   // (safe-readonly ON, write/secret OFF).
   mcpDefaults: defaultMcpDefaults(),
+  userMcpServers: [],
   maxConcurrentWorkers: 4,
   workerIdleTimeoutMinutes: 20,
   integrations: [],

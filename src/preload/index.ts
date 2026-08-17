@@ -4,6 +4,8 @@ import type { HireManifest } from '../shared/hire';
 export type { HireManifest } from '../shared/hire';
 import type { IntegrationRecord, IntegrationTemplate } from '../shared/integrations';
 export type { IntegrationRecord, IntegrationTemplate } from '../shared/integrations';
+import type { UserMcpServer, UserMcpImportCandidate } from '../shared/userMcp';
+export type { UserMcpServer, UserMcpImportCandidate } from '../shared/userMcp';
 import type { UpdateStatus } from '../shared/updateState';
 export type { UpdateStatus } from '../shared/updateState';
 import type {
@@ -1250,6 +1252,22 @@ const api = {
     ipcRenderer.invoke('integrations:remove', req),
   integrationsTest: (req: { id: string; path?: string }): Promise<{ ok: boolean; status?: number; error?: string }> =>
     ipcRenderer.invoke('integrations:test', req),
+  // ─── MCP library (import the user's own Cursor MCP servers) ──────────────────
+  // `mcpListImportable` returns a REDACTED preview of ~/.cursor/mcp.json (env/header
+  // KEY names + host only — never a secret value). `mcpImport` persists chosen
+  // servers (secrets → encrypted store); imported DISABLED + ungranted. The rest
+  // enable/grant/remove library entries. Nothing reaches an agent until enabled AND
+  // granted (by id/role).
+  mcpListImportable: (): Promise<{ ok: true; candidates: UserMcpImportCandidate[] } | { ok: false; error: string }> =>
+    ipcRenderer.invoke('mcp:listImportable'),
+  mcpImport: (keys: string[]): Promise<{ ok: true; imported: UserMcpServer[] } | { ok: false; error: string }> =>
+    ipcRenderer.invoke('mcp:import', { keys }),
+  mcpListUser: (): Promise<UserMcpServer[]> =>
+    ipcRenderer.invoke('mcp:listUser'),
+  mcpUpdateUser: (id: string, patch: Partial<Pick<UserMcpServer, 'enabled' | 'label' | 'grantedAgentIds' | 'grantedRoles'>>): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('mcp:updateUser', { id, patch }),
+  mcpRemoveUser: (id: string): Promise<{ ok: boolean }> =>
+    ipcRenderer.invoke('mcp:removeUser', { id }),
   // Per-CLI-provider BYOK keys — WRITE-ONLY. `providerKeySet` stores a backend key one
   // way (never echoed); `providerKeyHas` returns only a boolean; no method ever returns
   // the plaintext. Keys are materialized MAIN-ONLY at spawn.

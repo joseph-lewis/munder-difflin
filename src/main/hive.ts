@@ -725,6 +725,13 @@ export class HiveManager {
       /** Consent state for the default-MCP bundle (W3). Threaded from the live
        *  HarnessConfig by the caller; undefined → catalog defaults apply. */
       mcpDefaults?: { [id: string]: { enabled: boolean } };
+      /** The office MCP library (user-imported servers). Only the entries GRANTED to
+       *  this agent (by id or org-role) AND enabled are provisioned. Secret env/header
+       *  VALUES are resolved via `resolveUserMcpSecret` (main-only) at merge time. */
+      userMcpServers?: import('../shared/userMcp').UserMcpServer[];
+      /** Main-only resolver for an imported server's stored secret VALUE (env/header).
+       *  Keyed by (serverId, `env:<KEY>` | `hdr:<KEY>`). Returns undefined when absent. */
+      resolveUserMcpSecret?: (serverId: string, key: string) => string | undefined;
       /** App-resources `skills/` source dir (W3). The bundled read-only skills are
        *  copied into the agent's `.claude/skills/` per spawn; undefined or missing
        *  is a no-op (tolerated until Kevin populates the resource dir). */
@@ -963,7 +970,7 @@ export class HiveManager {
     if (sock && shim) {
       env.HIVE_SOCK = sock;
       const settingsPath = join(dir, 'settings.json');
-      this.writeJson(settingsPath, this.hookSettings(shim, meta.cwd, opts.mcpDefaults, opts.theme));
+      this.writeJson(settingsPath, this.hookSettings(shim, meta.cwd, opts.mcpDefaults, opts.theme, meta, opts.userMcpServers, opts.resolveUserMcpSecret));
       args.push('--settings', settingsPath);
     }
     return { args, env };
@@ -1022,7 +1029,15 @@ export class HiveManager {
    *  (W3) the default MCP bundle merged into this PER-SESSION settings file. cwd
    *  scopes the filesystem/git servers; cfg (the consent map) gates which servers
    *  are written. Claude-only — this is invoked solely on the Claude spawn path. */
-  private hookSettings(shim: string, cwd: string, cfg: McpDefaultsMap, theme?: 'light' | 'dark'): unknown {
+  private hookSettings(
+    shim: string,
+    cwd: string,
+    cfg: McpDefaultsMap,
+    theme?: 'light' | 'dark',
+    meta?: AgentMeta,
+    userMcpServers?: import('../shared/userMcp').UserMcpServer[],
+    resolveUserMcpSecret?: (serverId: string, key: string) => string | undefined
+  ): unknown {
     // Bundled node, NOT bare `node` — see nodeLauncherPath(). Claude runs each of
     // these through `sh -c` with a stripped PATH, where `node` is often absent.
     const cmd = this.nodeRun(shim);
@@ -1030,7 +1045,10 @@ export class HiveManager {
       ...(matcher ? { matcher } : {}),
       hooks: [{ type: 'command', command: cmd }]
     });
-    const mcpServers = this.buildDefaultMcpServers(cwd, cfg);
+    const mcpServers = {
+      ...this.buildDefaultMcpServers(cwd, cfg),
+      ...this.buildUserMcpServers(meta, userMcpServers, resolveUserMcpSecret)
+    };
     return {
       // Match the TUI's truecolor palette to the harness terminal theme —
       // PER SESSION, so the user's global Claude theme (their own terminals
@@ -1092,6 +1110,62 @@ export class HiveManager {
         args,
         ...(e.spec.env ? { env: e.spec.env } : {})
       };
+    }
+    return out;
+  }
+
+  /**
+   * Merge the office MCP LIBRARY (user-imported servers) for THIS agent. Unlike the
+   * curated catalog, these are arbitrary user-trusted commands, so the gate is
+   * strict + explicit:
+   *   - the server must be `enabled` in the library, AND
+   *   - this agent must be granted it (by agent id OR by its org-role) — an empty
+   *     grant list means NO agent gets it (never office-wide by default).
+   * Secret env/header VALUES are resolved main-only via `resolveUserMcpSecret` and
+   * injected here (into the per-session settings file only, same as the catalog).
+   * Ids are namespaced `munder-user-<id>` so they never collide with the catalog or
+   * the user's own ~/.claude servers. Remote (sse/http) transports are passed through
+   * with their url + resolved header values.
+   */
+  private buildUserMcpServers(
+    meta: AgentMeta | undefined,
+    servers: import('../shared/userMcp').UserMcpServer[] | undefined,
+    resolveSecret?: (serverId: string, key: string) => string | undefined
+  ): Record<string, { command?: string; args?: string[]; url?: string; type?: string; env?: Record<string, string>; headers?: Record<string, string> }> {
+    const out: Record<string, { command?: string; args?: string[]; url?: string; type?: string; env?: Record<string, string>; headers?: Record<string, string> }> = {};
+    if (!meta || !servers?.length) return out;
+    const role = meta.orgRole ?? (meta.isGod ? 'orchestrator' : 'worker');
+    for (const s of servers) {
+      if (!s.enabled) continue;
+      const grantedById = (s.grantedAgentIds ?? []).includes(meta.id);
+      const grantedByRole = (s.grantedRoles ?? []).includes(role);
+      if (!grantedById && !grantedByRole) continue; // never office-wide by default
+      // Resolve secret env/header values (main-only). Missing values are simply
+      // omitted — a server that needs a key it doesn't have will fail to start,
+      // which is preferable to leaking or fabricating one.
+      const env: Record<string, string> = {};
+      for (const k of s.envKeys ?? []) {
+        const v = resolveSecret?.(s.id, `env:${k}`);
+        if (v != null) env[k] = v;
+      }
+      const headers: Record<string, string> = {};
+      for (const k of s.headerKeys ?? []) {
+        const v = resolveSecret?.(s.id, `hdr:${k}`);
+        if (v != null) headers[k] = v;
+      }
+      const entry: { command?: string; args?: string[]; url?: string; type?: string; env?: Record<string, string>; headers?: Record<string, string> } = {};
+      if (s.transport === 'stdio') {
+        if (!s.command) continue;
+        entry.command = s.command;
+        if (s.args?.length) entry.args = s.args;
+        if (Object.keys(env).length) entry.env = env;
+      } else {
+        if (!s.url) continue;
+        entry.type = s.transport; // 'sse' | 'http'
+        entry.url = s.url;
+        if (Object.keys(headers).length) entry.headers = headers;
+      }
+      out[`munder-user-${s.id}`] = entry;
     }
     return out;
   }

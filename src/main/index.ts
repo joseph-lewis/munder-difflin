@@ -68,6 +68,8 @@ import { analytics } from './analytics';
 import { IntegrationBroker } from './integrationBroker';
 import * as integrations from './integrations';
 import { validateBaseUrl, buildAuthHeaders, resolveUpstreamUrl, secretRefFor, INTEGRATION_TEMPLATES } from '../shared/integrations';
+import * as mcpImport from './mcpImport';
+import { userMcpSecretRef } from '../shared/userMcp';
 import { RosterStore } from './roster';
 import { ControlRegistry } from './control';
 import { fetchHireManifest, readHireManifestFile } from './hire';
@@ -3118,6 +3120,10 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
           theme: readConfig().terminalTheme ?? 'light',
           // W3 — default-MCP consent state + the bundled skills source dir.
           mcpDefaults: readConfig().mcpDefaults,
+          // Office MCP library (user-imported): only entries granted to THIS agent
+          // (by id/role) + enabled are provisioned; secrets resolved main-only.
+          userMcpServers: readConfig().userMcpServers,
+          resolveUserMcpSecret: (serverId, key) => integrations.getSecret(userMcpSecretRef(serverId, key)),
           skillsDir: skillsResourceDir()
         }
       );
@@ -3554,6 +3560,30 @@ ipcMain.handle('integrations:remove', (_evt, payload: unknown) => {
   const p = (payload ?? {}) as { id?: unknown };
   if (typeof p.id !== 'string' || !p.id) return { ok: false, error: 'id required' };
   return integrations.removeRecord(p.id);
+});
+// ─── IPC: MCP library (import user's Cursor MCP servers) ─────────────────────
+// Read-only PREVIEW of importable servers from ~/.cursor/mcp.json (secrets
+// redacted to key names / host only), the import action (persists metadata to
+// config + secret VALUES to safeStorage), and per-server enable/grant/remove. The
+// office library is empty + ungranted by default; nothing is provisioned to an
+// agent until the user enables a server AND grants it (by id/role).
+ipcMain.handle('mcp:listImportable', () => mcpImport.listImportCandidates());
+ipcMain.handle('mcp:import', (_evt, payload: unknown) => {
+  const p = (payload ?? {}) as { keys?: unknown };
+  const keys = Array.isArray(p.keys) ? p.keys.filter((k): k is string => typeof k === 'string') : [];
+  if (!keys.length) return { ok: false, error: 'no servers selected' };
+  return mcpImport.importServers(keys);
+});
+ipcMain.handle('mcp:listUser', () => mcpImport.listUserMcpServers());
+ipcMain.handle('mcp:updateUser', (_evt, payload: unknown) => {
+  const p = (payload ?? {}) as { id?: unknown; patch?: unknown };
+  if (typeof p.id !== 'string' || !p.id) return { ok: false, error: 'id required' };
+  return mcpImport.updateUserMcpServer(p.id, (p.patch ?? {}) as Record<string, never>);
+});
+ipcMain.handle('mcp:removeUser', (_evt, payload: unknown) => {
+  const p = (payload ?? {}) as { id?: unknown };
+  if (typeof p.id !== 'string' || !p.id) return { ok: false, error: 'id required' };
+  return mcpImport.removeUserMcpServer(p.id);
 });
 // ─── IPC: per-CLI-provider BYOK keys (write-only) ────────────────────────────
 // API keys for the backend model-providers the non-Claude CLIs use are stored
