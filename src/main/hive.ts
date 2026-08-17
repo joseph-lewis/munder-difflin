@@ -391,6 +391,12 @@ export class HiveManager {
     const root = this.root();
     return root ? join(root, 'bin', 'hive-proxy.cjs') : null;
   }
+  /** The agent-facing git-broker CLI implementation (run via the bundled node by
+   *  the PATH-visible `md-git` launcher in runtimeBinDir). */
+  private mdGitShimPath(): string | null {
+    const root = this.root();
+    return root ? join(root, 'bin', 'md-git.cjs') : null;
+  }
 
   /**
    * The BUNDLED-NODE launcher: `<root>/bin/hive-node` (POSIX) / `hive-node.cmd`
@@ -477,16 +483,30 @@ export class HiveManager {
     if (!dir) return;
     try {
       mkdirSync(dir, { recursive: true });
+      const mdGitCjs = this.mdGitShimPath();
       if (process.platform === 'win32') {
         writeFileSync(
           join(dir, 'node.cmd'),
           `@echo off\r\nset ELECTRON_RUN_AS_NODE=1\r\n"${process.execPath}" %*\r\n`,
           'utf8'
         );
+        // PATH-visible `md-git` launcher → bundled node runs the .cjs.
+        if (mdGitCjs) {
+          writeFileSync(
+            join(dir, 'md-git.cmd'),
+            `@echo off\r\nset ELECTRON_RUN_AS_NODE=1\r\n"${process.execPath}" "${mdGitCjs}" %*\r\n`,
+            'utf8'
+          );
+        }
       } else {
         const p = join(dir, 'node');
         writeFileSync(p, `#!/bin/sh\nELECTRON_RUN_AS_NODE=1 exec "${process.execPath}" "$@"\n`, 'utf8');
         chmodSync(p, 0o755);
+        if (mdGitCjs) {
+          const mp = join(dir, 'md-git');
+          writeFileSync(mp, `#!/bin/sh\nELECTRON_RUN_AS_NODE=1 exec "${process.execPath}" "${mdGitCjs}" "$@"\n`, 'utf8');
+          chmodSync(mp, 0o755);
+        }
       }
     } catch (e) {
       console.error('[hive] writeRuntimeShims failed:', e);
@@ -566,6 +586,8 @@ export class HiveManager {
     writeFileSync(this.shimPath()!, HOOK_SHIM, 'utf8');
     // The proxy-bridge sidecar for hookless CLIs (qwen). Same refresh policy.
     writeFileSync(this.proxyShimPath()!, PROXY_BRIDGE_SHIM, 'utf8');
+    // The agent-facing git-broker CLI. Same refresh policy (tracks code changes).
+    writeFileSync(this.mdGitShimPath()!, MD_GIT_SHIM, 'utf8');
     // The bundled-node launcher every shim above is invoked through — MUST be
     // written before any hook installer runs (they probe for it).
     this.writeNodeLauncher();
@@ -2422,6 +2444,127 @@ searchable MemPalace and you have the \`mempalace\` CLI:
 
 Your \`memory.md\` is mined into the palace automatically, so the durable facts you
 write there become searchable by every agent. You don't run \`mine\` yourself.
+`;
+
+// ─── md-git CLI shim (written to <hive>/bin/md-git.cjs) ──────────────────────
+// The agent-facing GitHub client. Agents have NO GitHub credentials; this CLI is
+// how they do their ALLOWED actions (publish their own branch, open/comment/
+// review PRs, list/view) — by POSTing typed JSON to the loopback git broker with
+// their per-agent capability token. It NEVER holds a credential and CANNOT merge.
+// Identity/branch/project are resolved server-side from the token, so an agent
+// can only ever act as itself. Bodies go over stdin or --body/--body-file.
+const MD_GIT_SHIM = `#!/usr/bin/env node
+'use strict';
+const http = require('http');
+const fs = require('fs');
+const URL_BASE = process.env.MD_GIT_BROKER_URL || '';
+const TOKEN = process.env.MD_GIT_BROKER_TOKEN || '';
+function die(msg, code) { process.stderr.write('md-git: ' + msg + '\\n'); process.exit(code == null ? 1 : code); }
+if (!URL_BASE || !TOKEN) die('git broker not available for this agent (no MD_GIT_BROKER_URL/TOKEN). You have no GitHub credentials by design; use md-git for PR actions.', 3);
+
+// Tiny flag parser: --key value / --flag. Positional args collected separately.
+function parse(argv) {
+  const flags = {}; const pos = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a.startsWith('--')) {
+      const key = a.slice(2);
+      const next = argv[i + 1];
+      if (next === undefined || next.startsWith('--')) { flags[key] = true; }
+      else { flags[key] = next; i++; }
+    } else pos.push(a);
+  }
+  return { flags, pos };
+}
+function readStdin() {
+  try { return fs.readFileSync(0, 'utf8'); } catch (_) { return ''; }
+}
+function bodyFrom(flags) {
+  if (typeof flags['body-file'] === 'string') {
+    if (flags['body-file'] === '-') return readStdin();
+    return fs.readFileSync(flags['body-file'], 'utf8');
+  }
+  if (typeof flags.body === 'string') return flags.body;
+  // If stdin is piped (not a TTY), read it.
+  if (!process.stdin.isTTY) return readStdin();
+  return '';
+}
+function post(op, payload) {
+  return new Promise((resolve) => {
+    const data = Buffer.from(JSON.stringify(payload || {}), 'utf8');
+    const u = new URL(URL_BASE + '/v1/' + op);
+    const req = http.request({
+      hostname: u.hostname, port: u.port, path: u.pathname, method: 'POST',
+      headers: { 'content-type': 'application/json', 'content-length': data.length, 'x-md-broker-token': TOKEN }
+    }, (res) => {
+      let out = ''; res.setEncoding('utf8');
+      res.on('data', (c) => out += c);
+      res.on('end', () => { let j; try { j = JSON.parse(out || '{}'); } catch (_) { j = { error: out }; } resolve({ status: res.statusCode, json: j }); });
+    });
+    req.on('error', (e) => resolve({ status: 0, json: { error: e.message } }));
+    req.end(data);
+  });
+}
+function ok(j) { process.stdout.write(JSON.stringify(j, null, 2) + '\\n'); process.exit(0); }
+function fail(r) { const j = r.json || {}; die((j.error || 'request failed') + (j.code ? ' [' + j.code + ']' : '') + ' (http ' + r.status + ')', 1); }
+
+async function main() {
+  const [cmd, sub] = process.argv.slice(2);
+  const rest = process.argv.slice(2);
+  const { flags } = parse(rest);
+  if (cmd === 'publish') {
+    const r = await post('publish', {});
+    return r.status === 200 ? ok(r.json) : fail(r);
+  }
+  if (cmd === 'pr') {
+    if (sub === 'open') {
+      if (!flags.title) die('pr open needs --title', 2);
+      const r = await post('pr-open', { title: flags.title, body: bodyFrom(flags) });
+      return r.status === 200 ? ok(r.json) : fail(r);
+    }
+    if (sub === 'comment') {
+      const { pos } = parse(rest.slice(2));
+      const number = Number(pos[0] || flags.number);
+      if (!number) die('pr comment needs a PR number', 2);
+      const r = await post('pr-comment', { number, body: bodyFrom(flags) });
+      return r.status === 200 ? ok(r.json) : fail(r);
+    }
+    if (sub === 'review') {
+      const { pos } = parse(rest.slice(2));
+      const number = Number(pos[0] || flags.number);
+      if (!number) die('pr review needs a PR number', 2);
+      const decision = flags.decision || 'comment';
+      const r = await post('pr-review', { number, decision, body: bodyFrom(flags) });
+      if (r.status === 200) { process.stderr.write('note: agent reviews are ADVISORY — only the human merges.\\n'); return ok(r.json); }
+      return fail(r);
+    }
+    if (sub === 'list') {
+      const r = await post('pr-list', { state: flags.state || 'open' });
+      return r.status === 200 ? ok(r.json) : fail(r);
+    }
+    if (sub === 'view') {
+      const { pos } = parse(rest.slice(2));
+      const number = Number(pos[0] || flags.number);
+      if (!number) die('pr view needs a PR number', 2);
+      const r = await post('pr-view', { number });
+      return r.status === 200 ? ok(r.json) : fail(r);
+    }
+    die('unknown pr subcommand: ' + (sub || ''), 2);
+  }
+  process.stderr.write([
+    'md-git — GitHub actions for agents (no credentials needed; the human merges).',
+    'Usage:',
+    '  md-git publish                      publish your OWN branch to the repo',
+    '  md-git pr open --title T [--body B|--body-file -]   open a draft PR',
+    '  md-git pr comment <n> [--body B|--body-file -]      comment on PR #n',
+    '  md-git pr review <n> --decision approve|request-changes|comment [--body ...]  ADVISORY review',
+    '  md-git pr list [--state open|closed|merged|all]     list PRs',
+    '  md-git pr view <n>                  view PR #n',
+    'Your posts are auto-signed with your name/role/project. You cannot merge.'
+  ].join('\\n') + '\\n');
+  process.exit(2);
+}
+main();
 `;
 
 // ─── cth-hook shim (written to <hive>/bin/cth-hook.cjs) ──────────────────────

@@ -608,6 +608,28 @@ const api = {
   chooseFolder: (): Promise<{ ok: true; path: string } | { ok: false; error: string }> =>
     ipcRenderer.invoke('dialog:chooseFolder'),
 
+  // ─── Git / PRs (human-only merge + PR panel reads) ───────────────────────
+  git: {
+    prList: (
+      projectId: string,
+      state?: string
+    ): Promise<{ ok: boolean; prs?: import('../main/gitMerge').PrSummary[]; error?: string }> =>
+      ipcRenderer.invoke('git:prList', projectId, state),
+    prView: (
+      projectId: string,
+      number: number
+    ): Promise<{ ok: boolean; pr?: import('../main/gitMerge').PrSummary; error?: string }> =>
+      ipcRenderer.invoke('git:prView', projectId, number),
+    prMerge: (args: {
+      projectId: string;
+      number: number;
+      sha: string;
+      strategy: 'squash' | 'merge' | 'rebase';
+      deleteBranch?: boolean;
+    }): Promise<{ ok: boolean; merged?: boolean; error?: string }> =>
+      ipcRenderer.invoke('git:prMerge', args)
+  },
+
   // ─── Terminal.app ────────────────────────────────────────────────────────
   openTerminalAt: (cwd: string): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('terminal:openAtFolder', cwd),

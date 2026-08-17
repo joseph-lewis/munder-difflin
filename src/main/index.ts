@@ -3,13 +3,15 @@ import { spawn } from 'node:child_process';
 import {
   rmSync, existsSync, readFileSync, readdirSync, statSync, cpSync, writeFileSync,
   unlinkSync, mkdirSync, renameSync, createWriteStream, copyFileSync, lstatSync,
-  readlinkSync, symlinkSync
+  readlinkSync, symlinkSync, appendFileSync
 } from 'node:fs';
 import { randomBytes, createHash, timingSafeEqual } from 'node:crypto';
 import { join, resolve, sep, basename, dirname } from 'node:path';
 import { request as httpsRequest } from 'node:https';
 import { PtyManager, type SpawnOptions } from './pty';
 import { applyAgentCredGuard } from './agentEnvGuard';
+import { GitContextRegistry, agentBranchName } from './gitContext';
+import { GitBroker } from './gitBroker';
 import { resolveCommand as resolveCliCommand } from './shellEnv';
 import { initAutoUpdater } from './updater';
 import { RealtimeFloorWatcher } from './realtimeFloorWatcher';
@@ -731,6 +733,12 @@ const worktreePaths = new Map<string, string>();
  *  `git worktree remove` from the parent tree, not the worktree itself). */
 const worktreeOrigins = new Map<string, string>();
 
+/** Authoritative "which agent owns which git branch" registry — the git broker's
+ *  source of truth. Populated at spawn (fresh + restore); an entry is what lets
+ *  the broker publish EXACTLY the agent's own branch and attribute PR comments to
+ *  the right agent/role/project. Keyed by pty/session id (== opts.id). */
+const gitContexts = new GitContextRegistry();
+
 /** A live god-triggered ephemeral worker, tracked from spawn to teardown. */
 interface WorkerRec {
   workerId: string;       // == the PTY id == hive agent id (`worker-<reqId>`)
@@ -757,6 +765,91 @@ const integrationBroker = new IntegrationBroker({
   getRecord: integrations.getRecord,
   getSecret: integrations.getSecret
 });
+
+/** The git broker (Phase: on-our-end GitHub gate). The ONLY path by which an
+ *  isolated agent performs its ALLOWED GitHub actions (publish its own branch,
+ *  open/comment/review PRs) — it holds NO credential itself; the broker runs real
+ *  git/gh with the USER's creds in a dedicated cwd, injecting attribution. Merge
+ *  is NOT here (human-only IPC). Deps are injected so the broker stays testable.
+ *  resolveExe/authEnv are defined below (need ptyManager/config); wired lazily. */
+let gitBroker: import('./gitBroker').GitBroker | null = null;
+/** Durable audit log of every broker write (attribution integrity trail). */
+function appendGitBrokerAudit(e: import('./gitBroker').GitBrokerAuditEvent): void {
+  try {
+    const home = readConfig().harnessHome;
+    if (!home) return;
+    const dir = join(home, 'git-broker');
+    mkdirSync(dir, { recursive: true });
+    appendFileSync(join(dir, 'audit.jsonl'), JSON.stringify(e) + '\n', 'utf8');
+  } catch (err) {
+    console.error('[gitBroker] audit append failed:', err);
+  }
+}
+
+/** Env vars the git broker must NEVER inherit into its git/gh child (they are the
+ *  AGENT deny env, or would misroute config). We build the broker env from the
+ *  main process's REAL environment (which carries the user's gh/git auth) minus
+ *  these. */
+const GIT_BROKER_ENV_STRIP = new Set([
+  'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_COUNT',
+  'GIT_SSH_COMMAND', 'GIT_SSH_VARIANT', 'GIT_ASKPASS', 'SSH_ASKPASS', 'SSH_ASKPASS_REQUIRE',
+  'GH_CONFIG_DIR', 'GH_HOST', 'GH_REPO', 'GCM_INTERACTIVE'
+]);
+
+/** Clean env for broker git/gh: the main process's real env (user's gh/git auth
+ *  intact) minus the agent-deny/config-routing vars, plus non-interactive pins.
+ *  The user's GH_TOKEN/GITHUB_TOKEN (if present) and HOME/GH config are preserved
+ *  so gh authenticates as the user. Never returns the agent's stripped env. */
+function buildGitBrokerAuthEnv(): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v === undefined) continue;
+    if (GIT_BROKER_ENV_STRIP.has(k)) continue;
+    if (/^GIT_CONFIG_(KEY|VALUE)_\d+$/.test(k)) continue;
+    out[k] = v;
+  }
+  out.GH_PROMPT_DISABLED = '1';
+  out.GIT_TERMINAL_PROMPT = '0';
+  out.GH_NO_UPDATE_NOTIFIER = '1';
+  out.GH_PAGER = 'cat';
+  out.PAGER = 'cat';
+  return out;
+}
+
+/** Resolve a project id → canonical repo (owner/repo) + default branch for the
+ *  broker's --repo/--base. Reads HarnessConfig.projects. */
+function resolveBrokerProject(id: string | null | undefined): import('./gitBroker').ProjectResolved | undefined {
+  if (!id) return undefined;
+  const p = (readConfig().projects ?? []).find((x) => x.id === id);
+  if (!p) return undefined;
+  return { id: p.id, name: p.name, githubRepo: p.githubRepo, defaultBranch: p.defaultBranch, repoRoot: p.repoRoot };
+}
+
+/** A dedicated, agent-inaccessible cwd for broker gh/git ops (never a checkout). */
+let _gitBrokerWorkDir: string | null = null;
+function ensureGitBrokerWorkDir(): string {
+  if (_gitBrokerWorkDir) return _gitBrokerWorkDir;
+  const home = readConfig().harnessHome ?? app.getPath('temp');
+  const dir = join(home, 'git-broker', 'work');
+  try { mkdirSync(dir, { recursive: true }); } catch { /* fall back below */ }
+  _gitBrokerWorkDir = dir;
+  return dir;
+}
+
+/** Confirm the main process has gh auth (readiness signal). NEVER logs the token. */
+async function runGhAuthStatus(): Promise<void> {
+  try {
+    const { runTool } = await import('./gitBrokerRunner');
+    const r = await runTool(
+      { tool: 'gh', args: ['auth', 'status'], cwd: ensureGitBrokerWorkDir() },
+      { resolveExe: (t) => ptyManager.commandPath(t), authEnv: buildGitBrokerAuthEnv }
+    );
+    if (r.ok) console.log('[gitBroker] gh auth OK — broker can act as the user');
+    else console.warn('[gitBroker] gh auth NOT ready — agents can open PRs only once you `gh auth login`');
+  } catch (e) {
+    console.warn('[gitBroker] gh auth status check failed:', e instanceof Error ? e.message : String(e));
+  }
+}
 
 /** BYOK backend model-providers whose API keys the non-Claude CLI engines
  *  (OpenCode/Crush/pi/qwen) read from standard env vars. Keys are stored
@@ -806,6 +899,7 @@ function teardownPty(id: string): void {
   // 0) Revoke this id's broker capability (if any). Idempotent + harmless for a
   //    non-worker PTY; ensures a dead worker's token can never reach an integration.
   try { integrationBroker.revoke(id); } catch { /* best-effort */ }
+  try { gitBroker?.revoke(id); } catch { /* best-effort */ }
   // 1) Archive the agent — retained + flagged; only live-PTY agents are active.
   const agentId = ptyToAgent.get(id);
   if (agentId) {
@@ -825,6 +919,7 @@ function teardownPty(id: string): void {
     const origCwd = worktreeOrigins.get(id) ?? wtPath;
     worktreePaths.delete(id);
     worktreeOrigins.delete(id);
+    gitContexts.delete(id); // revoke the broker's authoritative context for this session
     // Ephemeral workers get a SAFETY-GATED teardown: never auto-remove a worktree
     // that holds unintegrated work. This sits INSIDE teardownPty so it covers ALL
     // teardown routes — a worker that finished (controller kill), crashed, or was
@@ -2893,14 +2988,49 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
         isoErr = `refusing unsafe worktree path for id: ${opts.hive?.id ?? opts.id}`;
         console.error('[worktree]', isoErr);
       } else {
+        // Resolve the PR base branch from the agent's project (its default
+        // branch), falling back to the checkout's current branch, then 'main'.
+        // The project also fixes the canonical repo the broker pushes/PRs to.
+        const agentIdForCtx = opts.hive?.id ?? opts.id;
+        const projList = readConfig().projects ?? [];
+        const proj = (opts.hive?.projects ?? [])
+          .map((pid) => projList.find((p) => p.id === pid))
+          .find((p) => !!p);
         const br = await getBranch(origCwd);
-        const baseBranch = 'current' in br && br.current ? br.current : 'main';
-        const wt = await addWorktree(origCwd, wtPath, baseBranch);
+        const baseBranch = proj?.defaultBranch
+          || ('current' in br && br.current ? br.current : 'main');
+        // Main-generated, validated agent/<owner>/<task> branch. Owner = agent id;
+        // task defaults to 'work' (a per-task branch is derived by the broker at
+        // publish time from the claimed task; the spawn-time branch is the agent's
+        // working branch).
+        const branch = agentBranchName(agentIdForCtx, 'work');
+        const wt = await addWorktree(origCwd, wtPath, baseBranch, branch);
         if (wt.ok) {
           opts.cwd = wtPath;
           worktreePaths.set(opts.id, wtPath);
           worktreeOrigins.set(opts.id, origCwd);
           isolated = true;
+          // Establish the authoritative git context for the broker.
+          gitContexts.set({
+            sessionId: opts.id,
+            agentId: agentIdForCtx,
+            agentName: opts.hive?.name,
+            orgRole: opts.hive?.orgRole,
+            worktreePath: wtPath,
+            originRepo: origCwd,
+            branch: wt.branch ?? branch,
+            projectId: proj?.id ?? null,
+            baseBranch,
+            createdAt: Date.now()
+          });
+          // Grant this session a git-broker capability token + inject the broker
+          // URL/token into the agent's env so `md-git` can reach it. The token is
+          // a random handle (no credential); revoked in teardownPty. Only isolated
+          // agents (with a git context) get it.
+          if (gitBroker?.running()) {
+            const gbToken = gitBroker.grant(opts.id, agentIdForCtx);
+            opts.env = { ...(opts.env ?? {}), MD_GIT_BROKER_URL: gitBroker.url(), MD_GIT_BROKER_TOKEN: gbToken };
+          }
         } else {
           isoErr = wt.error ?? 'addWorktree failed';
           console.error('[worktree] addWorktree failed:', isoErr);
@@ -3206,6 +3336,89 @@ ipcMain.handle('app:readClipboard', () => {
 // `claude config set -g theme`, which would also restyle the user's own
 // Claude sessions outside the app.
 
+// ─── IPC: git broker — PR panel reads + HUMAN-ONLY merge ────────────────────
+// These are reachable ONLY from a validated app window (never the agent broker
+// socket). Merge runs gh with the user's creds, bound to the exact head SHA.
+
+/** Validate that an IPC event came from a real, live app window whose frame is
+ *  the main frame — the guard for privileged (merge) operations. */
+function senderIsTrustedWindow(evt: Electron.IpcMainInvokeEvent): boolean {
+  const win = BrowserWindow.fromWebContents(evt.sender);
+  if (!win || win.isDestroyed()) return false;
+  if (!allWindows.has(win) && win !== mainWindow) return false;
+  // Must be the top frame of the window, not a sub-frame/iframe.
+  try { if (evt.senderFrame && evt.senderFrame.parent) return false; } catch { /* older electron */ }
+  return true;
+}
+
+/** Build the GitMergeDeps (same runner + clean auth env as the broker). */
+function gitMergeDeps(): import('./gitMerge').GitMergeDeps {
+  return {
+    resolveExe: (t) => ptyManager.commandPath(t),
+    authEnv: buildGitBrokerAuthEnv,
+    brokerWorkDir: ensureGitBrokerWorkDir,
+    audit: (e) => {
+      // Reuse the broker audit log; tag it as a human merge.
+      appendGitBrokerAudit({ eventId: 'merge', at: e.at, agentId: 'human', op: e.op, repo: e.repo, prNumber: e.prNumber, oid: e.sha, ok: e.ok, error: e.error });
+    }
+  };
+}
+
+/** Resolve the repo (owner/repo) for a projectId, for the PR panel. */
+function repoForProject(projectId: string): string | null {
+  const p = (readConfig().projects ?? []).find((x) => x.id === projectId);
+  return p?.githubRepo && /^[^/\s]+\/[^/\s]+$/.test(p.githubRepo) ? p.githubRepo : null;
+}
+
+ipcMain.handle('git:prList', async (_evt, projectId: string, state?: string) => {
+  const repo = typeof projectId === 'string' ? repoForProject(projectId) : null;
+  if (!repo) return { ok: false as const, error: 'project has no configured githubRepo' };
+  const { listPrsForPanel } = await import('./gitMerge');
+  return listPrsForPanel(repo, gitMergeDeps(), typeof state === 'string' ? state : 'open');
+});
+
+ipcMain.handle('git:prView', async (_evt, projectId: string, number: number) => {
+  const repo = typeof projectId === 'string' ? repoForProject(projectId) : null;
+  if (!repo) return { ok: false as const, error: 'project has no configured githubRepo' };
+  const { viewPr } = await import('./gitMerge');
+  return viewPr(repo, Number(number), gitMergeDeps());
+});
+
+ipcMain.handle('git:prMerge', async (evt, args: { projectId: string; number: number; sha: string; strategy: 'squash' | 'merge' | 'rebase'; deleteBranch?: boolean }) => {
+  // HARD GATE: only a trusted app window can invoke merge.
+  if (!senderIsTrustedWindow(evt)) return { ok: false as const, error: 'merge must be initiated from the app window' };
+  if (!args || typeof args.projectId !== 'string') return { ok: false as const, error: 'invalid merge request' };
+  const repo = repoForProject(args.projectId);
+  if (!repo) return { ok: false as const, error: 'project has no configured githubRepo' };
+  const win = BrowserWindow.fromWebContents(evt.sender);
+  const { viewPr, mergePr } = await import('./gitMerge');
+  const deps = gitMergeDeps();
+  // Re-fetch for the native confirm dialog (show the user exactly what merges).
+  const cur = await viewPr(repo, Number(args.number), deps);
+  if (!cur.ok || !cur.pr) return { ok: false as const, error: cur.error || 'could not fetch PR' };
+  if (cur.pr.headSha && args.sha && cur.pr.headSha !== args.sha) {
+    return { ok: false as const, error: `head moved since you reviewed (now ${cur.pr.headSha.slice(0, 8)}) — refresh and re-review` };
+  }
+  const sha = cur.pr.headSha || args.sha;
+  const strategy = ['squash', 'merge', 'rebase'].includes(args.strategy) ? args.strategy : 'squash';
+  // Native confirm dialog attached to the window — a real OS gesture, not a
+  // renderer modal. Shows repo/#/title/base←head/SHA/strategy.
+  const detail =
+    `${repo} #${cur.pr.number}\n${cur.pr.title}\n${cur.pr.baseRefName} ← ${cur.pr.headRefName}\n` +
+    `head ${sha.slice(0, 10)}\nstrategy: ${strategy}\n\nOnly you can merge. This runs with your GitHub credentials.`;
+  const choice = await dialog.showMessageBox(win ?? undefined as unknown as BrowserWindow, {
+    type: 'warning',
+    buttons: ['Cancel', `Merge (${strategy})`],
+    defaultId: 0,
+    cancelId: 0,
+    title: 'Confirm merge',
+    message: `Merge PR #${cur.pr.number}?`,
+    detail
+  });
+  if (choice.response !== 1) return { ok: false as const, error: 'cancelled' };
+  return mergePr({ repo, number: Number(args.number), sha, strategy: strategy as 'squash' | 'merge' | 'rebase', deleteBranch: !!args.deleteBranch }, deps);
+});
+
 // ─── IPC: folder picker ─────────────────────────────────────────────────────
 ipcMain.handle('dialog:chooseFolder', async (evt) => {
   const win = BrowserWindow.fromWebContents(evt.sender);
@@ -3343,6 +3556,7 @@ ipcMain.handle('config:changeHome', async (_evt, payload: unknown) => {
   try { stopWebhookDoneObserver(); } catch (e) { console.error('[changeHome] stopWebhookDoneObserver:', e); }
   try { stopEphemeralWorkerWatcher(); } catch (e) { console.error('[changeHome] stopWorkerWatcher:', e); }
   try { integrationBroker.stop(); } catch (e) { console.error('[changeHome] broker.stop:', e); }
+  try { gitBroker?.stop(); gitBroker = null; } catch (e) { console.error('[changeHome] gitBroker.stop:', e); }
   try { hive.stopRouter(); } catch (e) { console.error('[changeHome] stopRouter:', e); }
   try { hookServer.stop(); } catch (e) { console.error('[changeHome] hookServer.stop:', e); }
   try { stopSlackServer(); } catch (e) { console.error('[changeHome] slack.stop:', e); }
@@ -3778,6 +3992,7 @@ function teardownAndQuit(): void {
   try { stopWebhookDoneObserver(); } catch (e) { console.error('[quit] stopWebhookDoneObserver:', e); }
   try { stopEphemeralWorkerWatcher(); } catch (e) { console.error('[quit] stopWorkerWatcher:', e); }
   try { integrationBroker.stop(); } catch (e) { console.error('[quit] broker.stop:', e); }
+  try { gitBroker?.stop(); } catch (e) { console.error('[quit] gitBroker.stop:', e); }
   try { hive.stopRouter(); } catch (e) { console.error('[quit] stopRouter:', e); }
   try { hookServer.stop(); } catch (e) { console.error('[quit] hookServer.stop:', e); }
   try { telemetry.stop(); } catch (e) { console.error('[quit] telemetry.stop:', e); }
@@ -3873,6 +4088,7 @@ ipcMain.handle('app:resetAll', () => {
   try { stopWebhookDoneObserver(); } catch (e) { console.error('[reset] stopWebhookDoneObserver:', e); }
   try { stopEphemeralWorkerWatcher(); } catch (e) { console.error('[reset] stopWorkerWatcher:', e); }
   try { integrationBroker.stop(); } catch (e) { console.error('[reset] broker.stop:', e); }
+  try { gitBroker?.stop(); gitBroker = null; } catch (e) { console.error('[reset] gitBroker.stop:', e); }
   try { hive.stopRouter(); } catch (e) { console.error('[reset] stopRouter:', e); }
   try { hookServer.stop(); } catch (e) { console.error('[reset] hookServer.stop:', e); }
   try { telemetry.stop(); } catch (e) { console.error('[reset] telemetry.stop:', e); }
@@ -5003,6 +5219,30 @@ function bootstrapHiveServices(): void {
   void integrationBroker.start().then((r) => {
     if (r.ok) console.log('[broker] integration broker listening on', integrationBroker.url());
     else console.error('[broker] failed to start:', r.error);
+  });
+  // The git broker — the ONLY path an isolated agent uses to touch GitHub (it has
+  // no creds). Runs real git/gh with the USER's creds (authEnv preserves the
+  // main process's real environment, which carries the user's gh/git auth) in a
+  // dedicated cwd. Bound before workers spawn so each isolated spawn can be
+  // granted a capability token + MD_GIT_BROKER_* env.
+  if (!gitBroker) {
+    gitBroker = new GitBroker({
+      contexts: gitContexts,
+      resolveExe: (tool) => ptyManager.commandPath(tool),
+      authEnv: buildGitBrokerAuthEnv,
+      getProject: resolveBrokerProject,
+      brokerWorkDir: ensureGitBrokerWorkDir,
+      audit: appendGitBrokerAudit
+    });
+  }
+  void gitBroker.start().then((r) => {
+    if (r.ok) {
+      console.log('[gitBroker] listening on', gitBroker?.url());
+      // Confirm the main process actually has gh auth (never logs the token).
+      void runGhAuthStatus();
+    } else {
+      console.error('[gitBroker] failed to start:', r.error);
+    }
   });
   ensureDefaultMissions(); // one-time: seed the built-in hourly ops standup
   syncMissions(); // arm recurring auto-dispatch missions now the router is live

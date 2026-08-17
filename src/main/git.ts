@@ -228,7 +228,9 @@ export async function mainRepoRoot(cwd: string): Promise<string | null> {
   return stripped || gitDir;
 }
 
-/** Derive a safe `agent/<id>` branch name from a worktree path's basename. */
+/** Derive a safe `agent/<id>` branch name from a worktree path's basename.
+ *  LEGACY fallback: used only when the caller does not pass an explicit branch
+ *  (new code passes a main-generated, validated `agent/<owner>/<task>`). */
 function agentBranchFor(wtPath: string): string {
   const base = wtPath.split(/[\\/]/).filter(Boolean).pop() ?? 'agent';
   const slug = base.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'agent';
@@ -250,9 +252,13 @@ function agentBranchFor(wtPath: string): string {
  *  The caller must treat `ok:false` as "do not spawn in this cwd" (no shared-cwd
  *  fallback) so an agent is never dropped into the shared checkout on main. */
 export async function addWorktree(
-  cwd: string, wtPath: string, baseBranch: string
+  cwd: string, wtPath: string, baseBranch: string, explicitBranch?: string
 ): Promise<{ ok: boolean; error?: string; branch?: string }> {
-  const branch = agentBranchFor(wtPath);
+  // Prefer a caller-supplied, already-validated `agent/<owner>/<task>` name;
+  // fall back to the path-derived legacy name only when none is given.
+  const branch = explicitBranch && /^agent\/[A-Za-z0-9._/-]+$/.test(explicitBranch)
+    ? explicitBranch
+    : agentBranchFor(wtPath);
   const fresh = await runGit(cwd, ['worktree', 'add', wtPath, '-b', branch, baseBranch]);
   if (fresh.ok) return { ok: true, branch };
   // Fresh -b failed. The safe reason is "the agent/<id> branch already exists"
