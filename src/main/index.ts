@@ -30,6 +30,7 @@ import { MemoryManager } from './memory';
 import { KnowledgeManager } from './knowledge';
 import { MeetingManager } from './meeting';
 import type { MeetingSettings } from './meeting/types';
+import { analyzeMeeting, ALL_ANGLES, type AngleAssignment } from './meeting/analyze';
 import { MemoryReflector, type ReflectSettings } from './reflect';
 import { PersistStore } from './db';
 import { readAgentUsage, readContextTokens, seedSessionTranscript, resolveSessionCwd } from './transcript';
@@ -301,12 +302,83 @@ function meetingSettings(): MeetingSettings {
     autoDetect: m.autoDetect === true
   };
 }
+/** Resolve the endpoint URL + wire + key for an 'http' analysis angle provider. */
+function resolveHttpProvider(provider: string): { wire: 'openai' | 'anthropic'; url: string; apiKey?: string } | null {
+  const cfg = readConfig();
+  switch (provider) {
+    case 'anthropic':
+      return { wire: 'anthropic', url: 'https://api.anthropic.com/v1/messages', apiKey: integrations.getSecret(providerKeyRef('anthropic')) };
+    case 'openai':
+      return { wire: 'openai', url: 'https://api.openai.com/v1/chat/completions', apiKey: integrations.getSecret(providerKeyRef('openai')) };
+    case 'openrouter':
+      return { wire: 'openai', url: 'https://openrouter.ai/api/v1/chat/completions', apiKey: integrations.getSecret(providerKeyRef('openrouter')) };
+    case 'groq':
+      return { wire: 'openai', url: 'https://api.groq.com/openai/v1/chat/completions', apiKey: integrations.getSecret(providerKeyRef('groq')) };
+    case 'ollama': {
+      const base = (cfg.meeting?.localLlmBaseUrl || 'http://localhost:11434/v1').replace(/\/$/, '');
+      // Local servers usually need no key; send a placeholder so the guard passes.
+      return { wire: 'openai', url: `${base}/chat/completions`, apiKey: 'local' };
+    }
+    default:
+      return null;
+  }
+}
+
+/** Build the per-angle analysis assignments from config. Defaults to running
+ *  every angle on the local Claude Code CLI (no API key needed) when the user
+ *  hasn't customised assignments. */
+function buildAnalysisAssignments(cwd: string): AngleAssignment[] {
+  const cfg = readConfig();
+  const custom = cfg.meeting?.analysisAngles;
+  const command = buildClaudeCommand();
+  const env = memory.env(); // shared MemPalace env so passes can recall context
+  const claudeModel = cfg.defaultModel || 'claude-sonnet-4-6';
+  if (!custom || custom.length === 0) {
+    return ALL_ANGLES.map((angle) => ({ angle, backend: 'claude-cli' as const, model: claudeModel, command, cwd, env }));
+  }
+  const out: AngleAssignment[] = [];
+  for (const a of custom) {
+    if (a.backend === 'claude-cli') {
+      out.push({ angle: a.angle, backend: 'claude-cli', model: a.model || claudeModel, command, cwd, env });
+    } else {
+      const p = resolveHttpProvider(a.provider || 'openai');
+      if (!p || !p.apiKey) continue; // skip an http angle with no key rather than fail
+      out.push({ angle: a.angle, backend: 'http', model: a.model, wire: p.wire, url: p.url, apiKey: p.apiKey });
+    }
+  }
+  return out;
+}
+
+/** The base `claude` command the app uses to spawn Claude Code (respects a
+ *  configured custom command / path). Falls back to bare 'claude'. */
+function buildClaudeCommand(): string {
+  return (readConfig().defaultCommand ?? 'claude').trim() || 'claude';
+}
+
 const meeting = new MeetingManager({
   getHome: () => readConfig().harnessHome,
   getSettings: meetingSettings,
-  getSidecarPath: meetingSidecarPath
-  // summarize: wired in Phase F (multi-agent analysis). Until then the pipeline
-  // files a transcript-only dossier, which is still a complete, safe end-to-end.
+  getSidecarPath: meetingSidecarPath,
+  // Multi-agent analysis: dispatch each angle to its assigned model (Claude CLI
+  // by default; GPT/Codex/Anthropic/Ollama per config), then merge. The
+  // transcript is treated as untrusted input inside analyzeMeeting.
+  summarize: async (transcript: string) => {
+    const home = readConfig().harnessHome;
+    if (!home) return null;
+    const assignments = buildAnalysisAssignments(home);
+    if (assignments.length === 0) return null;
+    const meLabel = meetingSettings().meLabel || 'Me';
+    const res = await analyzeMeeting({ transcript, meLabel, assignments });
+    return {
+      summary: res.summary,
+      actionItems: res.actionItems,
+      decisions: res.decisions,
+      risks: res.risks,
+      followUps: res.followUps,
+      notes: res.notes,
+      attendees: res.attendees
+    };
+  }
 });
 // Sweep meetings whose purge grace window has elapsed (fail-closed purge only
 // fires from PURGE_ELIGIBLE with all required sinks verified).

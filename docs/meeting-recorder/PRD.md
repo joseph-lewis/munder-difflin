@@ -192,16 +192,28 @@ transcript (exists, non-empty, checksum match).
       Stop & process?") + an "Auto-detect meetings" settings toggle.
 - [x] `autoDetect` config field + adapter; both typecheck suites + lint green.
 
-### Phase F — Multi-agent analysis (Claude + Codex together) ❌
-- [ ] `analyze.ts`: dispatch the transcript to N configured agents via the hive,
-      each producing a structured proposal for its ANGLE:
-      summary · action-items · decisions · risks/blockers · follow-ups ·
-      knowledge/notes. Each angle → a user-chosen model (Claude, Codex, local).
-- [ ] Constrained processing sessions (minimal tools, one output dir) — transcript
-      is untrusted input (prompt-injection guard, per Codex).
-- [ ] Synthesis/verification pass reconciles duplicates/disagreements.
-- [ ] Structured proposals validated (summary.json / actions.json / decisions.json)
-      before the main process files them.
+### Phase F — Multi-agent analysis (Claude + Codex together) ✅ DONE
+- [x] `analysisLlm.ts`: provider-agnostic single completion — OpenAI-compatible
+      (OpenAI/OpenRouter/Groq/Ollama/LM Studio) + native Anthropic Messages wire.
+      Same security posture as groq.ts: key only in Authorization, size-bounded,
+      secret-scan before egress, hard "transcript is untrusted DATA" system guard,
+      no fs/pty side effects.
+- [x] `analyze.ts`: 6 ANGLES (summary+attendees · action-items · decisions ·
+      risks · follow-ups · knowledge/notes). Each angle runs INDEPENDENTLY on its
+      assigned backend — `claude-cli` (runHiddenClaude, plan quota, no key) OR
+      `http` (any provider). Angles run in parallel; a failed angle never sinks
+      the others (recorded in `provenance`). Strict-JSON prompts + tolerant
+      extractor; results merged + deduped (light synthesis).
+- [x] Wired as the MeetingManager `summarize` dep in main: builds per-angle
+      assignments from config (`meeting.analysisAngles`), resolves http provider
+      URL+key from the encrypted broker, defaults to all-Claude-CLI when
+      uncustomised, injects the shared MemPalace env into claude-cli passes.
+- [x] Widened `Summarizer` + `renderDossier` for risks & follow-ups sections.
+- [x] Per-angle model assignment stored in config (`analysisAngles`,
+      `localLlmBaseUrl`). Claude+Codex+GPT+local can all work together, one per
+      angle. Node typecheck + lint green.
+- [ ] (deferred polish) dedicated second-pass synthesis reconciler + Angle
+      model-assignment UI controls (config-only for now)
 
 ### Phase G — Cross-reference before TODOs ❌
 - [ ] `crossref.ts`: for each candidate action item, check

@@ -26,11 +26,13 @@ export function renderDossier(input: {
   summary?: string;
   actionItems?: Array<{ text: string; owner?: string }>;
   decisions?: string[];
+  risks?: string[];
+  followUps?: string[];
   notes?: string;
   transcriptRef: string; // relative path to transcript.md
   attendees?: string[];
 }): string {
-  const { manifest, date, summary, actionItems, decisions, notes, transcriptRef, attendees } = input;
+  const { manifest, date, summary, actionItems, decisions, risks, followUps, notes, transcriptRef, attendees } = input;
   const lines: string[] = [];
   lines.push('---');
   lines.push('tags: [meeting, ai-capture, munder-difflin]');
@@ -63,6 +65,16 @@ export function renderDossier(input: {
     lines.push('_None captured._');
   }
   lines.push('');
+  if (risks && risks.length) {
+    lines.push('## Risks & Blockers');
+    for (const r of risks) lines.push(`- ${r}`);
+    lines.push('');
+  }
+  if (followUps && followUps.length) {
+    lines.push('## Follow-ups');
+    for (const f of followUps) lines.push(`- ${f}`);
+    lines.push('');
+  }
   if (notes && notes.trim()) {
     lines.push('## Notes');
     lines.push(notes.trim());

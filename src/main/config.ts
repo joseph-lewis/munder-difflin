@@ -193,6 +193,22 @@ export interface MeetingConfig {
   processingAgentIds?: string[];
   /** Repo paths the cross-reference step searches before proposing TODOs. */
   crossRefRepoPaths?: string[];
+  /** Per-angle model assignment for multi-agent analysis. Each analysis "angle"
+   *  (summary, action-items, decisions, risks, follow-ups, knowledge) can run on
+   *  its own backend/model — e.g. Claude on summary, GPT/Codex on action items,
+   *  a local Ollama model on knowledge. Omit to use the default (all Claude CLI). */
+  analysisAngles?: Array<{
+    angle: 'summary' | 'action-items' | 'decisions' | 'risks' | 'follow-ups' | 'knowledge';
+    /** 'claude-cli' uses the installed Claude Code (plan quota, no key). 'http'
+     *  uses an API endpoint keyed from the encrypted secret broker. */
+    backend: 'claude-cli' | 'http';
+    model: string;
+    /** For backend='http': which provider key + wire format to use. */
+    provider?: 'openai' | 'anthropic' | 'openrouter' | 'groq' | 'ollama';
+  }>;
+  /** Base URL for a local Ollama/LM Studio server (OpenAI-compatible), e.g.
+   *  http://localhost:11434/v1. Used when an angle's provider is 'ollama'. */
+  localLlmBaseUrl?: string;
 }
 
 export interface HarnessConfig {

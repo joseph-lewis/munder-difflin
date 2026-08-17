@@ -37,6 +37,8 @@ export type Summarizer = (transcript: string) => Promise<{
   summary?: string;
   actionItems?: Array<{ text: string; owner?: string }>;
   decisions?: string[];
+  risks?: string[];
+  followUps?: string[];
   notes?: string;
   attendees?: string[];
 } | null>;
@@ -344,6 +346,8 @@ export class MeetingManager extends EventEmitter {
             summary: outputs?.summary,
             actionItems: outputs?.actionItems,
             decisions: outputs?.decisions,
+            risks: outputs?.risks,
+            followUps: outputs?.followUps,
             notes: outputs?.notes,
             attendees: outputs?.attendees,
             transcriptRef: transcriptLinkTarget
