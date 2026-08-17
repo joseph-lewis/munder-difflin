@@ -143,6 +143,9 @@ export function MeetingsTab() {
   const [busy, setBusy] = useState<string | null>(null);
   const [live, setLive] = useState<{ event: string; text: string } | null>(null);
   const [showSettings, setShowSettings] = useState(false);
+  // Auto-detect suggestions (confirm-first — the user still clicks Record/Stop).
+  const [suggestStart, setSuggestStart] = useState<CaptureWindow | null>(null);
+  const [suggestEnd, setSuggestEnd] = useState(false);
   // Elapsed clock for the active recording (client-side tick).
   const [nowTick, setNowTick] = useState(Date.now());
   const recordingStartRef = useRef<number | null>(null);
@@ -180,9 +183,18 @@ export function MeetingsTab() {
       else if (event === 'failed' && typeof p.error === 'string') text = `failed: ${p.error}`;
       else if (event === 'warning' && typeof p.msg === 'string') text = `warning: ${p.msg}`;
       else if (event === 'capture-error' && typeof p.error === 'string') text = `capture error: ${p.error}`;
-      else if (event === 'recording-started') text = 'recording started';
+      else if (event === 'recording-started') { text = 'recording started'; setSuggestStart(null); }
       else if (event === 'recording-stopped') text = 'recording stopped — processing…';
       else if (event === 'cancelled') text = 'cancelled';
+      else if (event === 'suggest-start') {
+        // A meeting window appeared. Offer to record — never auto-start.
+        const w = p as unknown as CaptureWindow;
+        setSuggestStart(w);
+        text = `meeting detected: ${w.app || w.title || 'window'}`;
+      } else if (event === 'suggest-end') {
+        setSuggestEnd(true);
+        text = 'meeting window closed — stop recording?';
+      }
       setLive({ event, text });
       // Any lifecycle change is worth a fresh pull of the manifest list.
       refresh();
@@ -224,6 +236,7 @@ export function MeetingsTab() {
 
   const stopRecording = useCallback(async () => {
     setBusy('stop');
+    setSuggestEnd(false);
     try { await window.cth.meetingStop(); refresh(); } finally { setBusy(null); }
   }, [refresh]);
 
@@ -296,6 +309,40 @@ export function MeetingsTab() {
         <span>transcribe: {status?.transcribeAvailable ? 'ready (whisper)' : 'unavailable'}</span>
         {live && <span style={{ color: 'var(--cth-ink-900)' }}>· {live.text}</span>}
       </div>
+
+      {/* Auto-detect: "a meeting is starting — record it?" (confirm-first) */}
+      {suggestStart && !status?.recording && (
+        <div style={{ ...card, boxShadow: 'inset 0 0 0 2px var(--cth-green, #2f8f4e)' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <strong style={{ fontFamily: 'var(--cth-font-ui)', fontSize: 13 }}>
+              Meeting detected: {suggestStart.app || suggestStart.title || 'window'}
+            </strong>
+            <span style={{ marginLeft: 'auto', display: 'flex', gap: 6 }}>
+              <PixelButton size="sm" onClick={() => startRecording(suggestStart)} disabled={busy !== null}>
+                ● Record it
+              </PixelButton>
+              <PixelButton size="sm" variant="ghost" onClick={() => setSuggestStart(null)}>Dismiss</PixelButton>
+            </span>
+          </div>
+        </div>
+      )}
+
+      {/* Auto-detect: "the meeting window closed — stop?" */}
+      {suggestEnd && status?.recording && (
+        <div style={{ ...card, boxShadow: 'inset 0 0 0 2px var(--cth-amber, #b8860b)' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <strong style={{ fontFamily: 'var(--cth-font-ui)', fontSize: 13 }}>
+              The meeting window closed. Stop recording &amp; process?
+            </strong>
+            <span style={{ marginLeft: 'auto', display: 'flex', gap: 6 }}>
+              <PixelButton size="sm" onClick={() => { setSuggestEnd(false); stopRecording(); }} disabled={busy !== null}>
+                ■ Stop &amp; process
+              </PixelButton>
+              <PixelButton size="sm" variant="ghost" onClick={() => setSuggestEnd(false)}>Keep recording</PixelButton>
+            </span>
+          </div>
+        </div>
+      )}
 
       {/* Active recording banner */}
       {activeMeeting && (
@@ -526,6 +573,7 @@ function MeetingSettingsPanel({ onClose }: { onClose: () => void }) {
       </div>
 
       {toggle('enabled', 'Meeting Recorder enabled', get('enabled', false), (v) => patch({ enabled: v }))}
+      {toggle('autoDetect', 'Auto-detect meetings (suggest recording, still confirm-first)', get('autoDetect', false), (v) => patch({ autoDetect: v }))}
       {toggle('purge', 'Delete raw A/V after filing (keep transcript)', get('purgeAvAfterFiling', true), (v) => patch({ purgeAvAfterFiling: v }))}
 
       <div style={row}>

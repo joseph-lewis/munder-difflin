@@ -172,6 +172,9 @@ export interface KnowledgeGraphConfig {
 export interface MeetingConfig {
   /** Master switch. Default false = the feature is dark (no capture, no UI wiring). */
   enabled?: boolean;
+  /** Auto start/end detection — suggest recording when a meeting window appears
+   *  (always confirm-first, never silent). Default false. */
+  autoDetect?: boolean;
   /** Delete raw A/V after everything is durably filed (keep transcript). Default true. */
   purgeAvAfterFiling?: boolean;
   /** Grace period (ms) to keep A/V after it becomes purge-eligible. Default 0. */

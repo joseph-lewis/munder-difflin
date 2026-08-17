@@ -297,7 +297,8 @@ function meetingSettings(): MeetingSettings {
     obsidianVaultPath: m.obsidianVaultPath,
     obsidianFolder: m.obsidianFolder || 'Meetings',
     meLabel: m.meLabel || 'Me',
-    processingAgentIds: Array.isArray(m.processingAgentIds) ? m.processingAgentIds : []
+    processingAgentIds: Array.isArray(m.processingAgentIds) ? m.processingAgentIds : [],
+    autoDetect: m.autoDetect === true
   };
 }
 const meeting = new MeetingManager({
@@ -3196,7 +3197,7 @@ ipcMain.handle('kg:addFiles', async (evt) => {
 // ─── IPC: meeting recorder ──────────────────────────────────────────────────
 // Forward manager lifecycle events to every live window so the Meetings tab can
 // react in real time (recording state, frame-health, progress, failures).
-for (const ev of ['recording-started', 'recording-stopped', 'cancelled', 'progress', 'failed', 'warning', 'frames', 'stream_stopped', 'capture-error']) {
+for (const ev of ['recording-started', 'recording-stopped', 'cancelled', 'progress', 'failed', 'warning', 'frames', 'stream_stopped', 'capture-error', 'suggest-start', 'suggest-end']) {
   meeting.on(ev, (payload: unknown) => {
     const wc = liveWebContents();
     if (wc) {
@@ -3233,6 +3234,7 @@ ipcMain.handle('meeting:setSettings', (_evt, patch: unknown) => {
   const cur = readConfig().meeting ?? {};
   writeConfig({ meeting: { ...cur, ...(patch as Record<string, unknown>) } });
   meeting.transcriber.resetCache();
+  meeting.syncDetector(); // enable/disable the auto-detect poll loop on the fly
   return { ok: true, meeting: readConfig().meeting };
 });
 // Pick an Obsidian vault folder for filing meeting notes.

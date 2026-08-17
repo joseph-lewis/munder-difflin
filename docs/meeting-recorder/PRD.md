@@ -179,11 +179,18 @@ transcript (exists, non-empty, checksum match).
 - [x] Design uses DESIGN.md CSS var tokens (pixel aesthetic); web typecheck +
       lint green
 
-### Phase E — Auto start/end detection ❌
-- [ ] `detect.ts`: poll windows for a meeting app (bundle-id + call-title hints);
-      on appearance → notify + confirm prompt; on window close / "call ended" →
-      auto-stop. Manual "call the meeting" always available.
-- [ ] Debounce + de-dupe; don't fire on unrelated windows.
+### Phase E — Auto start/end detection ✅ DONE
+- [x] `detect.ts` `MeetingDetector`: slow poll of the window list; strong-candidate
+      gate (known meeting bundle-id OR call-title hint on a large on-screen window);
+      appear-debounce (persist ≥ appearStableMs) → `suggest-start`; while recording,
+      watches the SAME window and after disappear-debounce → `suggest-end`. Self-
+      gates when disabled/auto-off (no timer). De-dupes so it won't re-nag.
+- [x] Wired into MeetingManager (owns detector, forwards suggest-start/-end,
+      recordingWindowId(), syncDetector() on settings change). Never auto-records —
+      emits suggestions only.
+- [x] UI: confirm-first banners ("Meeting detected — Record it?" / "Window closed —
+      Stop & process?") + an "Auto-detect meetings" settings toggle.
+- [x] `autoDetect` config field + adapter; both typecheck suites + lint green.
 
 ### Phase F — Multi-agent analysis (Claude + Codex together) ❌
 - [ ] `analyze.ts`: dispatch the transcript to N configured agents via the hive,

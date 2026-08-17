@@ -22,6 +22,7 @@ import { CaptureManager } from './capture';
 import { Transcriber, type WhisperModel } from './transcribe';
 import { MeetingStore, sha256File } from './store';
 import { renderDossier, fileDossier, purgeAv } from './filing';
+import { MeetingDetector } from './detect';
 import type {
   MeetingManifest,
   MeetingSettings,
@@ -53,6 +54,7 @@ export class MeetingManager extends EventEmitter {
   readonly capture: CaptureManager;
   readonly transcriber: Transcriber;
   readonly store: MeetingStore;
+  readonly detector: MeetingDetector;
   /** The meeting currently recording (only one at a time in slice 1). */
   private activeId: string | null = null;
 
@@ -63,6 +65,20 @@ export class MeetingManager extends EventEmitter {
       model: (this.deps.getSettings().whisperModel as WhisperModel) || 'base.en'
     }));
     this.store = new MeetingStore(deps.getHome);
+    // Auto start/end detection — suggests only (UI confirms), never silent-records.
+    this.detector = new MeetingDetector({
+      capture: this.capture,
+      getConfig: () => {
+        const s = this.deps.getSettings();
+        return { enabled: s.enabled, autoDetect: s.autoDetect === true };
+      },
+      getRecordingWindowId: () => this.recordingWindowId()
+    });
+    this.detector.on('suggest-start', (p: unknown) => this.emit('suggest-start', p));
+    this.detector.on('suggest-end', (p: unknown) => this.emit('suggest-end', p));
+    // Only run the poll loop while the feature is on; the detector self-gates each
+    // tick too, but starting lazily avoids a needless timer when disabled.
+    if (this.deps.getSettings().enabled) this.detector.start();
     // Bubble frame-health so the UI can show "audio-only (window minimized)".
     this.capture.on('frames', (n: number) => this.emit('frames', { id: this.activeId, frames: n }));
     this.capture.on('stream_stopped', (msg: string) => this.emit('stream_stopped', { id: this.activeId, msg }));
@@ -75,6 +91,21 @@ export class MeetingManager extends EventEmitter {
 
   active(): boolean {
     return this.deps.getSettings().enabled;
+  }
+
+  /** The windowId of the meeting currently recording, or null. Used by the
+   *  detector to watch for that window disappearing (call ended). */
+  recordingWindowId(): number | null {
+    if (!this.activeId) return null;
+    const m = this.store.read(this.activeId);
+    return m?.window?.windowId ?? null;
+  }
+
+  /** Re-evaluate whether the auto-detect poll loop should run (call after a
+   *  settings change). Starts it when enabled, stops it when the feature is off. */
+  syncDetector(): void {
+    if (this.deps.getSettings().enabled) this.detector.start();
+    else this.detector.stop();
   }
 
   status(): {

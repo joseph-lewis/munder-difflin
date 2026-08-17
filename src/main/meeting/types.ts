@@ -120,4 +120,7 @@ export interface MeetingSettings {
   obsidianFolder: string;
   /** Default agents to assign to processing. */
   processingAgentIds: string[];
+  /** Auto start/end detection: watch for a meeting-app window appearing and
+   *  suggest recording (always confirm-first, never silent). Default false. */
+  autoDetect?: boolean;
 }
