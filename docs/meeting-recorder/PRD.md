@@ -1,0 +1,235 @@
+---
+tags: [project-doc, munder-difflin, prd, meeting-recorder, integrations]
+date: 2026-08-17
+status: in-progress
+owner: Joseph Lewis
+---
+
+# Munder Difflin — Meeting Recorder + Office Intelligence PRD
+
+> **Living document.** TODOs are ticked off as they land. The single source of
+> truth for scope. If it's not here, it's out of scope until added here.
+
+## 0. One-line vision
+
+Turn Munder Difflin into a real "office" that watches Joseph's meetings, records
+screen + audio, transcribes and analyses them with a team of heterogeneous
+agents (Claude + Codex + local models working *together*), cross-references his
+codebase / email / Jira / Mac Notes before proposing TODOs, files everything
+into durable memory (Obsidian + MemPalace) from multiple angles, and then safely
+deletes the raw A/V — all monitorable on the pixel office floor.
+
+## 1. Goals
+
+1. **Capture** a meeting's screen + audio (mic + far-end) from a specific
+   window, surviving background/minimize/other-monitor, on any platform (Teams,
+   Zoom, Meet, Discord, Webex…).
+2. **Auto-detect** meeting start (prompt-to-confirm, never silent) and end.
+3. **Transcribe** fully on-device (privacy), with "Me = my mic" and speaker
+   diarization + real names where available (Teams roster).
+4. **Analyse** with multiple agents/models from *different angles* (summary,
+   action items, decisions, risks, follow-ups, knowledge), each assignable to a
+   specific model.
+5. **Cross-reference before creating TODOs** — check the codebase, existing
+   Jira, email threads, and Mac Notes so we never propose work that's already
+   done or already tracked.
+6. **File** into Obsidian (curated notes) + MemPalace (semantic recall) +
+   Munder Difflin's hive + Jira (optional), main-process-verified.
+7. **Safely delete** raw A/V after everything is durably filed; keep transcript.
+8. **Integrations** (read-context): Gmail + Outlook (readonly, sent+received),
+   Jira (task mgmt), Mac Notes (readonly context).
+9. **Monitor** all of it on the office floor + a Meetings tab.
+
+## 2. Non-goals (v1)
+
+- Cloud transcription by default (local-first; cloud only as explicit fallback).
+- A meeting *bot* that joins the call as a participant (we capture locally).
+- Writing to Mac Notes / email (readonly only).
+- Biometric voiceprint auto-naming without explicit opt-in.
+- Commercial distribution (LimeZu non-commercial asset license).
+
+## 3. Privacy & consent (hard rules)
+
+- **Never silent-record.** Detection prompts; the human confirms.
+- **Local-first transcription.** Audio never leaves the Mac unless the user opts
+  into a cloud fallback.
+- **Email / Notes / Jira reads are READONLY** (except Jira task create, which is
+  explicit + confirmed).
+- **Fail-closed deletion.** Raw A/V is deleted only after every required sink
+  returns a verified (checksummed, read-back) receipt. Failed/cancelled meetings
+  are never auto-purged.
+- **Secrets** live only in the encrypted broker (`safeStorage`), never in agent
+  env / transcripts / logs.
+
+## 4. Architecture (additive-only; upstream-rebase-safe)
+
+All new code lives in new files/dirs so `git rebase upstream/main` stays clean.
+Core-file edits are limited to additive wiring (register a manager, add IPC,
+add one Command Center tab).
+
+```
+tools/meeting/
+  MeetingCapture.swift    ScreenCaptureKit sidecar (window capture + mic/system tracks)
+  build.sh                swiftc build
+tools/dev-node22.sh       hermetic Node 22 wrapper (electron32/better-sqlite3 need Node<=22)
+
+src/main/meeting/
+  types.ts       MeetingState machine, Manifest, SinkReceipt, RequiredSinks, Settings
+  store.ts       durable manifest.json (atomic) + append-only journal.jsonl
+  capture.ts     CaptureManager: spawn sidecar, parse events, rank meeting windows
+  transcribe.ts  Transcriber: local whisper + ffmpeg, per-channel (me/them) tracks
+  filing.ts      renderDossier + fileDossier (main-process write+readback+checksum)
+                 + purgeAv (FAIL-CLOSED delete)
+  index.ts       MeetingManager: orchestrates record->transcribe->analyse->file->purge
+  detect.ts      [TODO] auto start/end detection (poll windows / process lifecycle)
+  analyze.ts     [TODO] multi-agent analysis dispatch (Claude+Codex+local, per-angle)
+  crossref.ts    [TODO] codebase/Jira/email/Notes cross-reference before TODOs
+  memory.ts      [TODO] multi-angle memory filing (Obsidian + MemPalace + hive)
+
+src/main/integrations/  [TODO]
+  gmail.ts       Gmail readonly (OAuth, sent+received)
+  outlook.ts     Outlook/Graph readonly (sent+received)
+  jira.ts        Jira (search + create task, confirmed)
+  appleNotes.ts  Mac Notes readonly via AppleScript/JXA bridge
+
+src/preload/index.ts     [additive] expose window.cth.meeting.* + integrations.*
+src/main/index.ts        [additive] construct MeetingManager, register IPC, sweep timer
+src/renderer/.../MeetingsPanel.tsx   [TODO] the Meetings tab UI
+CommandCenterPanel.tsx   [additive] one TABS entry: 'meetings'
+```
+
+### Data planes reused (don't reinvent)
+- **Integrations framework** — `integrations.ts` (encrypted `safeStorage` secret
+  broker) + `mcpCatalog.ts` (per-agent MCP wiring, consent tiers). Gmail/Outlook/
+  Jira/Notes plug in here as MCP entries or integration records, NOT a new system.
+- **Hive** — `hive.ts` mailboxes/blackboard/tasks for multi-agent coordination.
+- **MemPalace** — `memory.ts` semantic recall (shared palace, per-wing mining).
+- **Knowledge Graph** — `knowledge.ts` for ingesting reference docs.
+- **Per-agent models** — `config.ts modelForRole` + AI Engines settings (BYOK +
+  local Ollama/LM Studio/vLLM). Each analysis angle → a chosen model.
+
+## 5. The meeting lifecycle (state machine)
+
+```
+CAPTURING → FINALIZING → CAPTURE_VERIFIED → TRANSCRIBING → TRANSCRIPT_VERIFIED
+  → ANALYZING → OUTPUTS_STAGED → FILING → FILED_VERIFIED → PURGE_ELIGIBLE
+  → PURGING → PURGED
+(FAILED / CANCELLED are terminal and NEVER auto-purge)
+```
+
+Every transition is journaled (crash recovery). A/V purge is gated on
+FILED_VERIFIED + all required sinks + a live re-validation of the retained
+transcript (exists, non-empty, checksum match).
+
+## 6. Feature status legend
+- ✅ built + typechecks (+ Codex-reviewed where noted)
+- 🟡 partial / stub
+- ❌ not started
+
+## 7. MASTER TODO CHECKLIST
+
+### Phase A — Foundation ✅ DONE
+- [x] Clone into `~/src/Personal/munder-difflin`, fork to `joseph-lewis/munder-difflin`
+- [x] Fix build: hermetic Node 22 wrapper (`tools/dev-node22.sh`) — electron32 +
+      better-sqlite3 don't compile on Node 24/26
+- [x] `feature/meeting-recorder` branch; `origin`=fork, `upstream`=original
+- [x] Codex xhigh plan review of the whole approach
+
+### Phase B — Capture + Transcribe + File backbone ✅ DONE (backend)
+- [x] Swift `MeetingCapture` sidecar: window-targeted ScreenCaptureKit, separate
+      mic + system audio tracks, frame-health events, graceful stop (compiled +
+      smoke-tested)
+- [x] `capture.ts` CaptureManager: spawn/parse/rank windows, start/stop
+- [x] `transcribe.ts`: local whisper + ffmpeg, me/them channels, per-channel ok
+- [x] `types.ts` + `store.ts`: state machine, atomic manifest, journal
+- [x] `filing.ts`: renderDossier, fileDossier (write+readback+checksum), purgeAv
+      (fail-closed, symlink/traversal-safe, transcript revalidation)
+- [x] `index.ts` MeetingManager: full pipeline orchestration
+- [x] Codex code review → fixed 5 P1 (data-loss/liveness) + 4 P2
+
+### Phase C — Wire into the app (make it clickable) ⬅ IN PROGRESS
+- [ ] `config.ts`: add `MeetingSettings` (enabled, purge policy, whisper model,
+      obsidian vault path/folder, meLabel, required sinks, processing agents)
+- [ ] `index.ts` (main): construct MeetingManager, sidecar path resolution,
+      purge-eligible sweep timer, wire a summarizer that uses the app's LLM infra
+- [ ] IPC handlers: listWindows, start, stop, cancel, list, get, status,
+      settings get/set, retry, manual-purge
+- [ ] `preload/index.ts`: expose `window.cth.meeting.*`
+- [ ] Ensure sidecar builds on postinstall (macOS) + is copied for packaged builds
+- [ ] `NSScreenCaptureUsageDescription` in Info.plist + entitlement review
+
+### Phase D — Meetings UI tab ❌
+- [ ] `MeetingsPanel.tsx`: detected-window + confirm-to-record prompt; live
+      recording indicator (elapsed, frame-health / "audio-only"); meeting list
+      with state; transcript + dossier viewer; per-meeting receipts; retry;
+      manual purge; settings (vault path, model, required sinks, agents)
+- [ ] `CommandCenterPanel.tsx`: add `'meetings'` tab (additive)
+- [ ] Design from DESIGN.md tokens (pixel aesthetic)
+
+### Phase E — Auto start/end detection ❌
+- [ ] `detect.ts`: poll windows for a meeting app (bundle-id + call-title hints);
+      on appearance → notify + confirm prompt; on window close / "call ended" →
+      auto-stop. Manual "call the meeting" always available.
+- [ ] Debounce + de-dupe; don't fire on unrelated windows.
+
+### Phase F — Multi-agent analysis (Claude + Codex together) ❌
+- [ ] `analyze.ts`: dispatch the transcript to N configured agents via the hive,
+      each producing a structured proposal for its ANGLE:
+      summary · action-items · decisions · risks/blockers · follow-ups ·
+      knowledge/notes. Each angle → a user-chosen model (Claude, Codex, local).
+- [ ] Constrained processing sessions (minimal tools, one output dir) — transcript
+      is untrusted input (prompt-injection guard, per Codex).
+- [ ] Synthesis/verification pass reconciles duplicates/disagreements.
+- [ ] Structured proposals validated (summary.json / actions.json / decisions.json)
+      before the main process files them.
+
+### Phase G — Cross-reference before TODOs ❌
+- [ ] `crossref.ts`: for each candidate action item, check
+      - **codebase**: grep + MemPalace semantic search over the relevant repo(s)
+      - **Jira**: search existing issues (open + recently closed)
+      - **email**: search relevant threads (readonly)
+      - **Mac Notes**: search existing notes/todos
+      → classify each as `new | likely-done | already-tracked | in-progress`
+      with evidence links. Only `new` items become proposed TODOs; the rest are
+      surfaced as "already covered (see X)".
+
+### Phase H — Multi-angle memory filing ❌
+- [ ] `memory.ts` (meeting): file the SAME meeting from multiple angles so future
+      lookups hit it however they're phrased:
+      - Obsidian curated dossier (human-browsable)
+      - MemPalace drawers: one per angle (decisions, action-items, risks,
+        people/attendees, topics) in a `meetings` room, project-tagged
+      - Hive task ledger (assigned TODOs)
+      - Optional Jira issues (confirmed)
+      - Optional Knowledge Graph ingest of the transcript
+- [ ] Each write returns a verified receipt; required set gates the purge.
+
+### Phase I — Integrations ❌
+- [ ] **Gmail readonly** (`gmail.ts`): OAuth, list/search sent+received, read a
+      thread. Encrypted token in the broker. Exposed to agents via MCP + to the
+      crossref step.
+- [ ] **Outlook readonly** (`outlook.ts`): Microsoft Graph, sent+received.
+- [ ] **Jira** (`jira.ts`): search issues (readonly) + create issue (confirmed).
+      Prefer official Atlassian MCP; fall back to REST + a CLI.
+- [ ] **Mac Notes readonly** (`appleNotes.ts`): AppleScript/JXA bridge to list +
+      read notes/folders (no MCP exists for Apple Notes).
+- [ ] Add catalog/registry entries + consent UI + secret capture for each.
+- [ ] Readonly-scope the existing `email-calendar` MCP entry (currently r/w,
+      Gmail-only, unverified) or replace with the two dedicated readonly ones.
+
+### Phase J — Packaging, signing, docs ❌
+- [ ] Sign the sidecar for hardened-runtime / notarized builds (TCC attribution)
+- [ ] Retention/storage controls: segment long recordings, free-space preflight,
+      prevent display-sleep while recording, recover finalized segments on crash
+- [ ] `/docs` summary + update this PRD to `status: complete`
+
+## 8. Open questions (tracked, not blocking)
+- Teams transcript/roster access needs M365 tenant permission — confirm Joseph's
+  tenant allows it (else fall back to local diarization + manual naming).
+- Which repos should crossref search by default? (config: a list of repo paths.)
+- Jira: cloud instance URL + which project keys are in scope.
+
+## 9. Changelog
+- 2026-08-17: PRD created. Phase A + B complete (backend, Codex-reviewed).
+  Phases C–J pending. New scope added: email (Gmail+Outlook readonly), Jira,
+  Mac Notes readonly, codebase cross-ref before TODOs, multi-angle memory.
