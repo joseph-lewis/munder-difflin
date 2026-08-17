@@ -47,9 +47,44 @@ export PATH="$NODE_BIN:$PATH"
 hash -r 2>/dev/null || true
 cd "$REPO_ROOT"
 
+# ---------------------------------------------------------------------------
+# Scrub the host launcher's Electron/VSCode/Cursor env poisoning.
+#
+# WHY: when this script is launched from inside Cursor's (or VS Code's) built-in
+# terminal, the shell inherits VSCODE_* / ELECTRON_* / NODE_OPTIONS vars that
+# belong to the HOST Electron app (the editor). Our child Electron inherits them,
+# mistakes itself for an editor extension-host subprocess, and aborts during
+# NSApplication/_RegisterApplication with SIGABRT ("Mach rendezvous failed /
+# parent died") BEFORE any JS runs. Unsetting them lets our Electron register as
+# its own GUI app. Harmless when launched from a normal Terminal (vars absent).
+# ---------------------------------------------------------------------------
+unset ELECTRON_RUN_AS_NODE ELECTRON_NO_ATTACH_CONSOLE ELECTRON_FORCE_IS_PACKAGED \
+      ELECTRON_OVERRIDE_DIST_PATH 2>/dev/null || true
+for v in $(env | sed -n 's/^\(VSCODE_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v" 2>/dev/null || true; done
+for v in $(env | sed -n 's/^\(CURSOR_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v" 2>/dev/null || true; done
+# NODE_OPTIONS from the editor (e.g. --no-network-family-autoselection) can also
+# be picked up by the child; drop it so our Electron uses its own defaults.
+unset NODE_OPTIONS 2>/dev/null || true
+
 CMD="${1:-dev}"
 case "$CMD" in
-  install) exec npm install ;;
-  ci) exec npm ci ;;
+  install)
+    npm install
+    # Native addons come out linker-signed; re-sign for macOS-26 hardened runtime.
+    bash "$REPO_ROOT/tools/sign-native-dev.sh" || true
+    exit 0
+    ;;
+  ci)
+    npm ci
+    bash "$REPO_ROOT/tools/sign-native-dev.sh" || true
+    exit 0
+    ;;
+  dev|start|preview)
+    # macOS 26 SIGKILLs Electron when it dlopen()s a linker-signed native addon.
+    # Re-sign (idempotent, fast) right before launch so a fresh install/rebuild
+    # never crashes the app on first run. No-op on non-macOS.
+    bash "$REPO_ROOT/tools/sign-native-dev.sh" || true
+    exec npm run "$CMD"
+    ;;
   *) exec npm run "$CMD" ;;
 esac

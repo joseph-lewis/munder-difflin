@@ -334,5 +334,32 @@ export const INTEGRATION_TEMPLATES: IntegrationTemplate[] = [
     secretHelp: 'HubSpot → Settings → Integrations → Private Apps → create app → Access token (scopes crm.objects.*).',
     docsUrl: 'https://developers.hubspot.com/docs/api/crm/understanding-the-crm',
     idSuggestion: 'hubspot'
+  },
+
+  // ─── Meeting cross-reference: READONLY email (Phase I) ──────────────────────
+  // These use a PRE-MINTED read-only access token pasted as the secret (no
+  // in-app OAuth flow / refresh — that's still a v1 non-goal). The token must be
+  // scoped read-only: Gmail = gmail.readonly, Outlook/Graph = Mail.Read. The
+  // meeting recorder consults these to avoid proposing a TODO already handled by
+  // email; agents may also read (never send) mail through the broker.
+  {
+    kind: 'custom-rest',
+    label: 'Gmail (readonly)',
+    baseUrl: 'https://gmail.googleapis.com/gmail/v1',
+    authType: 'bearer',
+    secretLabel: 'Gmail read-only access token',
+    secretHelp: 'A Google OAuth access token minted with scope https://www.googleapis.com/auth/gmail.readonly (e.g. via the OAuth Playground). Sent as "Bearer <token>". READ-ONLY — used only to search sent+received mail for cross-referencing.',
+    docsUrl: 'https://developers.google.com/gmail/api/reference/rest',
+    idSuggestion: 'gmail'
+  },
+  {
+    kind: 'custom-rest',
+    label: 'Outlook (readonly)',
+    baseUrl: 'https://graph.microsoft.com/v1.0',
+    authType: 'bearer',
+    secretLabel: 'Microsoft Graph read-only access token',
+    secretHelp: 'A Microsoft Graph access token with delegated scope Mail.Read (e.g. via Graph Explorer / your app registration). Sent as "Bearer <token>". READ-ONLY — used only to search sent+received mail for cross-referencing.',
+    docsUrl: 'https://learn.microsoft.com/en-us/graph/api/user-list-messages',
+    idSuggestion: 'outlook'
   }
 ];

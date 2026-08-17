@@ -32,7 +32,16 @@ import type { MeetingManifest, JournalEntry, MeetingState } from './types';
 export function meetingsRoot(home: string): string {
   return join(home, 'meetings');
 }
+
+/** A meeting id is a randomUUID(). Anything else is rejected so an id can never
+ *  contain path separators / `..` that would escape <home>/meetings. This is the
+ *  single choke-point every path-building function below goes through. */
+export function isValidMeetingId(id: string): boolean {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
+}
+
 export function meetingDir(home: string, id: string): string {
+  if (!isValidMeetingId(id)) throw new Error(`invalid meeting id: ${id}`);
   return join(meetingsRoot(home), id);
 }
 
@@ -60,9 +69,9 @@ export class MeetingStore {
   /** Ensure the meeting directory exists; returns its path or null. */
   ensureDir(id: string): string | null {
     const home = this.home();
-    if (!home) return null;
-    const dir = meetingDir(home, id);
+    if (!home || !isValidMeetingId(id)) return null;
     try {
+      const dir = meetingDir(home, id);
       mkdirSync(join(dir, 'proposals'), { recursive: true });
       return dir;
     } catch {
@@ -72,12 +81,14 @@ export class MeetingStore {
 
   manifestPath(id: string): string | null {
     const home = this.home();
-    return home ? join(meetingDir(home, id), 'manifest.json') : null;
+    if (!home || !isValidMeetingId(id)) return null;
+    try { return join(meetingDir(home, id), 'manifest.json'); } catch { return null; }
   }
 
   journalPath(id: string): string | null {
     const home = this.home();
-    return home ? join(meetingDir(home, id), 'journal.jsonl') : null;
+    if (!home || !isValidMeetingId(id)) return null;
+    try { return join(meetingDir(home, id), 'journal.jsonl'); } catch { return null; }
   }
 
   read(id: string): MeetingManifest | null {

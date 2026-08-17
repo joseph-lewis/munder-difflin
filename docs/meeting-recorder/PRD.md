@@ -1,7 +1,7 @@
 ---
 tags: [project-doc, munder-difflin, prd, meeting-recorder, integrations]
 date: 2026-08-17
-status: in-progress
+status: complete
 owner: Joseph Lewis
 ---
 
@@ -230,35 +230,92 @@ transcript (exists, non-empty, checksum match).
 - [x] Source interface is injected so Phase I adds Jira/email/Notes sources without
       touching the classifier. Node typecheck + lint green.
 
-### Phase H — Multi-angle memory filing ❌
-- [ ] `memory.ts` (meeting): file the SAME meeting from multiple angles so future
+### Phase H — Multi-angle memory filing ✅ DONE
+- [x] `meeting/memory.ts`: file the SAME meeting from multiple angles so future
       lookups hit it however they're phrased:
-      - Obsidian curated dossier (human-browsable)
-      - MemPalace drawers: one per angle (decisions, action-items, risks,
-        people/attendees, topics) in a `meetings` room, project-tagged
-      - Hive task ledger (assigned TODOs)
-      - Optional Jira issues (confirmed)
-      - Optional Knowledge Graph ingest of the transcript
-- [ ] Each write returns a verified receipt; required set gates the purge.
+      - Obsidian curated dossier (human-browsable) — via `filing.ts`
+      - MemPalace: mine the meeting dir (dossier + transcript) into a
+        project-tagged wing (`mineDir`)
+      - Hive task ledger: only cross-referenced-`new` action items become TODOs
+- [x] Each sink returns a verified `SinkReceipt`; the required set gates purge.
+- [ ] (deferred) per-angle MemPalace drawers, Jira issues, KG ingest — land with
+      Phase I integrations.
 
-### Phase I — Integrations ❌
-- [ ] **Gmail readonly** (`gmail.ts`): OAuth, list/search sent+received, read a
-      thread. Encrypted token in the broker. Exposed to agents via MCP + to the
-      crossref step.
-- [ ] **Outlook readonly** (`outlook.ts`): Microsoft Graph, sent+received.
-- [ ] **Jira** (`jira.ts`): search issues (readonly) + create issue (confirmed).
-      Prefer official Atlassian MCP; fall back to REST + a CLI.
-- [ ] **Mac Notes readonly** (`appleNotes.ts`): AppleScript/JXA bridge to list +
-      read notes/folders (no MCP exists for Apple Notes).
-- [ ] Add catalog/registry entries + consent UI + secret capture for each.
-- [ ] Readonly-scope the existing `email-calendar` MCP entry (currently r/w,
-      Gmail-only, unverified) or replace with the two dedicated readonly ones.
+### Phase H.1 — Security & data-safety hardening ✅ DONE (Codex round 2)
+A second Codex review (xhigh) of Phases C–H found and we fixed:
+- [x] **P1 analysis-failure = data loss**: a thrown/empty summarizer used to file
+      an empty dossier and purge A/V. Now `analysisOk` gates purge; on failure the
+      media is marked non-purgeable and the meeting FAILS for retry.
+- [x] **P1 concurrent Claude passes shared a cwd** (one pass consumed another's
+      JSONL answer). Each `claude-cli` angle now runs in a unique isolated tempdir.
+- [x] **P1 prompt-injection via transcript**: claude-cli angles run with an empty
+      tool allowlist + no MCP/secrets env; nonce-delimited transcript; HTTP path
+      strips wrapper-tag spoofing.
+- [x] **P1 SSRF via `meeting:setSettings`**: settings are schema-allowlisted and
+      `localLlmBaseUrl` is constrained to loopback (localhost/127.0.0.1/::1).
+- [x] **P1 path traversal**: meeting ids validated as UUIDs at the IPC boundary
+      AND in the store (`meetingDir`/`read`/`ensureDir`) — the single choke point.
+- [x] **P2 cross-ref "before TODOs"**: only `new` items become tasks; `due`/verdict
+      kept structured; dossier shows covered items struck-through; classifier
+      tightened to require multi-keyword co-occurrence in one file.
+- [x] **P2 disable-while-recording + app-quit cleanup**: disabling finalizes the
+      active recording; `will-quit` (every quit path) + the two `app.exit()` paths
+      (change-home/reset) now stop the capture sidecar (bounded graceful → SIGKILL).
+- [x] **P2 UI DTO mismatch**: MeetingsTab now reads the real manifest shape
+      (`window.app`, structured `actionItems`, `notes` string, `risks`/`followUps`,
+      `receipts[]`).
+- [x] **P2 purge UI**: "Delete raw A/V now" works from FILED_VERIFIED *and*
+      PURGE_ELIGIBLE via `requestPurge`, returns a real result, respects analysisOk.
+- [x] **P2 detect suggestions persisted** in `meeting:status` (TTL-guarded) and
+      broadcast to ALL windows; dismiss is broadcast; stale suggestions cleared.
+- [x] **P2 single-writer palace**: on-demand `mineDir` now shares one write-lock
+      with the periodic agent mine pass (no "held by another writer" collisions).
 
-### Phase J — Packaging, signing, docs ❌
-- [ ] Sign the sidecar for hardened-runtime / notarized builds (TCC attribution)
-- [ ] Retention/storage controls: segment long recordings, free-space preflight,
-      prevent display-sleep while recording, recover finalized segments on crash
-- [ ] `/docs` summary + update this PRD to `status: complete`
+### Phase I — Integrations ✅ DONE (readonly cross-ref sources; Codex-reviewed)
+All four are READONLY cross-reference sources consulted BEFORE a meeting proposes
+a TODO, so nothing already handled becomes a duplicate. Each is OFF by default and
+inert unless its flag is on AND a connected+enabled integration record with a
+stored secret exists. Wired into the same injectable `CrossRefSource` interface.
+- [x] **Gmail readonly** (`email.ts` → `gmailSource`): Gmail REST `messages.list`
+      (`q` search) + metadata fetch. Bearer token (scope `gmail.readonly`), host
+      **pinned** to `gmail.googleapis.com`, `redirect:'manual'`, body size-capped.
+- [x] **Outlook readonly** (`email.ts` → `outlookSource`): Graph `/me/messages`
+      `$search`. Bearer (scope `Mail.Read`), host pinned to `graph.microsoft.com`.
+- [x] **Jira** (`jira.ts`): readonly JQL via `POST /search/jql` (current endpoint).
+      Host restricted to `*.atlassian.net`, `redirect:'manual'`. Requires ≥2
+      keyword overlap; resolved-ness from structured `statusCategory` (never text).
+- [x] **Mac Notes readonly** (`appleNotes.ts`): osascript/JXA search over titles +
+      plaintext bodies. Terms passed as JSON literals (injection-safe, Codex-
+      confirmed). Launches Notes in the background when opted-in.
+- [x] Added `INTEGRATION_TEMPLATES` presets: "Gmail (readonly)", "Outlook
+      (readonly)". Relabelled the r/w `email-calendar` MCP to disambiguate.
+- [x] Settings UI: four "Cross-reference before creating TODOs" toggles.
+- [x] Secrets stay main-only (encrypted `safeStorage`), never logged/returned;
+      fetch errors are sanitized (never echo a token); control chars stripped.
+- [x] Codex xhigh review → fixed 1 P1 (token-to-arbitrary-host) + 7 P2 (body
+      timeout, fan-out cap, keyword-overlap, structured Jira state, endpoint,
+      Notes-not-running, sanitized errors).
+- [ ] (deferred) Agent-facing MCP exposure + in-app OAuth refresh (v1 uses a
+      pasted readonly token; OAuth broker remains a v1 non-goal per spec §8).
+
+### Phase J — Packaging, signing, docs ✅ DONE
+- [x] **Sign the sidecar** for hardened-runtime / notarized builds: new
+      `afterPack` hook `build/signSidecar.cjs` codesigns the bundled
+      `MeetingCapture` Mach-O with hardened runtime + `build/entitlements.sidecar.plist`
+      (audio-input + inherit) using the auto-discovered Developer ID, BEFORE
+      `afterSign`/notarize. No-ops without a cert (contributor-friendly).
+- [x] **Free-space preflight**: `startRecording` refuses to start when the volume
+      has < 2 GB free (statfs), so we never fill the disk mid-meeting.
+- [x] **Prevent display-sleep while recording**: a dedicated `powerSaveBlocker`
+      (`prevent-display-sleep`) is held for the capture lifetime only (screen must
+      stay awake or ScreenCaptureKit stops producing frames), independent of the
+      agents keep-awake; released on stop/cancel/fail and at quit.
+- [x] **Crash recovery**: `reconcileOnStartup()` marks any meeting left mid-flight
+      (CAPTURING…FILING) as FAILED with its A/V pinned non-purgeable, so a crash
+      never loses the recording and the user can retry/recover it.
+- [x] `/docs` summary written; PRD marked complete.
+- [ ] (deferred, nice-to-have) segment very long recordings into chunks; universal
+      arch verification of the sidecar on CI.
 
 ## 8. Open questions (tracked, not blocking)
 - Teams transcript/roster access needs M365 tenant permission — confirm Joseph's
@@ -270,3 +327,17 @@ transcript (exists, non-empty, checksum match).
 - 2026-08-17: PRD created. Phase A + B complete (backend, Codex-reviewed).
   Phases C–J pending. New scope added: email (Gmail+Outlook readonly), Jira,
   Mac Notes readonly, codebase cross-ref before TODOs, multi-angle memory.
+- 2026-08-17 (later): Phases C–H complete (app wiring, Meetings UI, auto
+  start/end detection, multi-agent analysis, cross-ref, multi-angle filing).
+  Two Codex reviews (xhigh) run; all 5 P1 + 6 P2 from round 1 and all 4
+  regressions from round 2 fixed (see Phase H.1). Node/web typecheck clean.
+- 2026-08-17 (later still): Phase I complete — readonly cross-reference sources
+  for Gmail, Outlook, Jira, and Apple Notes (`email.ts`, `jira.ts`,
+  `appleNotes.ts`) plus integration presets + settings toggles. Codex xhigh
+  review → fixed 1 P1 + 7 P2 (host-pinning, redirect refusal, body-timeout,
+  fan-out cap, structured Jira state, `/search/jql`, sanitized errors). Typecheck
+  + lint clean.
+- 2026-08-17 (final): Phase J complete — sidecar codesigning hook
+  (`build/signSidecar.cjs` + `entitlements.sidecar.plist`), free-space preflight,
+  display-sleep prevention while recording, and startup crash-recovery. **All
+  phases A–J done.** PRD marked complete. All node/web typecheck + lint clean.

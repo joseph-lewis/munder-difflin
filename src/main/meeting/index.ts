@@ -17,12 +17,13 @@
  */
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, statSync, statfsSync } from 'node:fs';
 import { CaptureManager } from './capture';
 import { Transcriber, type WhisperModel } from './transcribe';
 import { MeetingStore, sha256File } from './store';
 import { renderDossier, fileDossier, purgeAv } from './filing';
 import { MeetingDetector } from './detect';
+import { mlog, initMeetingLog, meetingLogPath } from './mlog';
 import type {
   MeetingManifest,
   MeetingSettings,
@@ -35,12 +36,15 @@ import type {
  *  1 the manager works even if this is undefined (files a transcript-only note). */
 export type Summarizer = (transcript: string) => Promise<{
   summary?: string;
-  actionItems?: Array<{ text: string; owner?: string }>;
+  actionItems?: Array<{ text: string; owner?: string; due?: string; verdict?: string; evidence?: string }>;
   decisions?: string[];
   risks?: string[];
   followUps?: string[];
   notes?: string;
   attendees?: string[];
+  /** True when at least one analysis angle produced usable output. When the
+   *  summarizer is present but returns ok:false, the pipeline retains A/V. */
+  ok: boolean;
 } | null>;
 
 export interface MeetingManagerDeps {
@@ -50,6 +54,20 @@ export interface MeetingManagerDeps {
   getSidecarPath: () => string;
   /** Optional LLM summarizer (agent pipeline lands here in a later slice). */
   summarize?: Summarizer;
+  /** Optional multi-angle memory filer (MemPalace mine + hive tasks). Returns
+   *  extra SinkReceipts to append to the manifest. Best-effort. */
+  fileMemory?: (input: {
+    manifest: MeetingManifest;
+    meetingDir: string;
+    actionItems?: Array<{ text: string; owner?: string; due?: string; verdict?: string }>;
+  }) => Promise<import('./types').SinkReceipt[]>;
+  /** Optional profile resolver, wired by the main process. Given the recorded
+   *  window, returns the resolved project + the roster note-takers that should gather
+   *  in the boardroom. Snapshotted onto the manifest at record start so filing + the
+   *  office viz agree, and mid-run config edits don't change a running job. Best-effort
+   *  (a throw/absent resolver just means no project/note-takers — legacy behaviour). */
+  resolveProfile?: (window: { app?: string; title?: string; meetingTitle?: string }) =>
+    import('./types').ProcessingProfile | null;
 }
 
 export class MeetingManager extends EventEmitter {
@@ -62,6 +80,9 @@ export class MeetingManager extends EventEmitter {
 
   constructor(private deps: MeetingManagerDeps) {
     super();
+    // Wire the runtime log first so everything below (and the pipeline) records to
+    // <harnessHome>/meetings/runtime.log for the user to hand back after an E2E.
+    initMeetingLog(deps.getHome);
     this.capture = new CaptureManager(deps.getSidecarPath);
     this.transcriber = new Transcriber(() => ({
       model: (this.deps.getSettings().whisperModel as WhisperModel) || 'base.en'
@@ -83,12 +104,26 @@ export class MeetingManager extends EventEmitter {
     if (this.deps.getSettings().enabled) this.detector.start();
     // Bubble frame-health so the UI can show "audio-only (window minimized)".
     this.capture.on('frames', (n: number) => this.emit('frames', { id: this.activeId, frames: n }));
-    this.capture.on('stream_stopped', (msg: string) => this.emit('stream_stopped', { id: this.activeId, msg }));
+    this.capture.on('stream_stopped', (msg: string) => {
+      mlog.warn('capture stream stopped (window minimized?)', { id: this.activeId, msg });
+      this.emit('stream_stopped', { id: this.activeId, msg });
+    });
     // The CaptureManager is an EventEmitter that may emit 'error' (e.g. sidecar
     // reports a mid-recording failure). An EventEmitter with no 'error' listener
     // throws and crashes the process — so we always absorb it here and re-emit
     // it as a namespaced meeting event instead.
-    this.capture.on('error', (e: Error) => this.emit('capture-error', { id: this.activeId, error: e?.message ?? String(e) }));
+    this.capture.on('error', (e: Error) => {
+      mlog.error('capture error event', { id: this.activeId, error: e?.message ?? String(e) });
+      this.emit('capture-error', { id: this.activeId, error: e?.message ?? String(e) });
+    });
+    // Surface the sidecar's own stderr into the runtime log (helps diagnose
+    // permission / codec failures during an E2E).
+    this.capture.on('stderr', (s: string) => { const t = String(s).trim(); if (t) mlog.warn('sidecar stderr', { msg: t.slice(0, 300) }); });
+    mlog.info('MeetingManager ready', {
+      captureAvailable: this.capture.available(),
+      sidecar: this.capture.sidecar(),
+      logPath: meetingLogPath() ?? '(no home yet)'
+    });
   }
 
   active(): boolean {
@@ -103,11 +138,49 @@ export class MeetingManager extends EventEmitter {
     return m?.window?.windowId ?? null;
   }
 
+  /** Whether a capture is in progress right now. */
+  isRecording(): boolean {
+    return this.activeId !== null;
+  }
+
   /** Re-evaluate whether the auto-detect poll loop should run (call after a
-   *  settings change). Starts it when enabled, stops it when the feature is off. */
+   *  settings change). Starts it when enabled, stops it when the feature is off.
+   *  If the feature was just disabled while a recording is in progress, finalize
+   *  that recording (stop + process) rather than orphaning the native sidecar. */
   syncDetector(): void {
-    if (this.deps.getSettings().enabled) this.detector.start();
-    else this.detector.stop();
+    const enabled = this.deps.getSettings().enabled;
+    if (enabled) {
+      this.detector.start();
+    } else {
+      this.detector.stop();
+      // Disabling mid-recording must not leave the ScreenCaptureKit sidecar
+      // running headless. Stop it gracefully so the capture is finalized and the
+      // downstream pipeline still transcribes/files what was captured.
+      if (this.activeId) void this.stopRecording().catch(() => undefined);
+    }
+  }
+
+  /** App-quit cleanup: stop any in-progress capture so we never leave the native
+   *  sidecar running or a meeting stuck in CAPTURING. Best-effort + bounded so it
+   *  can't hang the quit path. The downstream pipeline (transcribe/file) is left
+   *  to run opportunistically; capture itself is always torn down. */
+  async shutdown(): Promise<void> {
+    this.detector.stop();
+    if (!this.activeId) return;
+    const id = this.activeId;
+    try {
+      // Give the finalize a short budget; if it exceeds it, hard-stop capture.
+      await Promise.race([
+        this.stopRecording(),
+        new Promise((resolve) => setTimeout(resolve, 8000))
+      ]);
+    } catch {
+      /* best-effort */
+    } finally {
+      // Whatever happened, make sure the native process is not left alive.
+      await this.capture.stop().catch(() => undefined);
+      if (this.activeId === id) this.activeId = null;
+    }
   }
 
   status(): {
@@ -146,15 +219,30 @@ export class MeetingManager extends EventEmitter {
     mic: boolean;
     system: boolean;
   }): Promise<{ ok: boolean; meetingId?: string; error?: string }> {
-    if (!this.active()) return { ok: false, error: 'meeting recorder disabled' };
-    if (this.activeId) return { ok: false, error: 'a meeting is already recording' };
-    if (!this.capture.available()) return { ok: false, error: 'capture sidecar unavailable (macOS only / not built)' };
+    mlog.info('startRecording requested', { windowId: opts.windowId, app: opts.app, title: opts.title, mic: opts.mic, system: opts.system });
+    if (!this.active()) { mlog.warn('start refused: recorder disabled'); return { ok: false, error: 'meeting recorder disabled' }; }
+    if (this.activeId) { mlog.warn('start refused: already recording', { activeId: this.activeId }); return { ok: false, error: 'a meeting is already recording' }; }
+    if (!this.capture.available()) { mlog.error('start refused: capture sidecar unavailable', { sidecar: this.capture.sidecar() }); return { ok: false, error: 'capture sidecar unavailable (macOS only / not built)' }; }
 
     const id = randomUUID();
     const dir = this.store.ensureDir(id);
     if (!dir) return { ok: false, error: 'no harnessHome' };
 
+    // Free-space preflight: screen+audio capture can be large (hundreds of MB per
+    // hour). Refuse to start if the volume is critically low, so we never fill the
+    // disk mid-meeting and corrupt the capture (and the rest of the OS).
+    const freeErr = freeSpaceError(dir);
+    if (freeErr) { mlog.error('start refused: low disk', { dir, err: freeErr }); return { ok: false, error: freeErr }; }
+
     const settings = this.deps.getSettings();
+    // Snapshot the processing profile NOW (project + note-takers) so filing + the
+    // office viz agree and a mid-meeting config edit can't change a running job.
+    let profile: import('./types').ProcessingProfile | undefined;
+    try {
+      profile = this.deps.resolveProfile?.({ app: opts.app, title: opts.title, meetingTitle: opts.title }) ?? undefined;
+    } catch (e) {
+      mlog.warn('resolveProfile threw; recording without a project/note-takers', { err: e instanceof Error ? e.message : String(e) });
+    }
     const manifest: MeetingManifest = {
       id,
       title: opts.title || 'Meeting',
@@ -165,8 +253,12 @@ export class MeetingManager extends EventEmitter {
       captured: { screen: true, system: opts.system, mic: opts.mic },
       files: [],
       requiredSinks: settings.requiredSinks,
-      receipts: []
+      receipts: [],
+      profile
     };
+    if (profile) {
+      mlog.info('processing profile', { id, projectId: profile.projectId ?? null, method: profile.projectMethod, noteTakers: (profile.noteTakerIds ?? []).length });
+    }
     this.store.journal({ at: Date.now(), meetingId: id, from: 'INIT', to: 'CAPTURING' });
     // Fail-closed: if we can't durably persist the manifest (full disk, rename
     // error), do NOT start recording — a meeting with no durable state can't be
@@ -176,14 +268,20 @@ export class MeetingManager extends EventEmitter {
       return { ok: false, error: `could not persist meeting state: ${wrote.error}` };
     }
 
+    mlog.info('spawning capture sidecar', { id, dir });
     const started = await this.capture.start({ windowId: opts.windowId, outDir: dir, mic: opts.mic, system: opts.system });
     if (!started.ok) {
+      mlog.error('capture failed to start', { id, error: started.error });
       manifest.error = started.error;
       this.store.transition(manifest, 'FAILED', started.error);
       return { ok: false, error: started.error };
     }
     this.activeId = id;
-    this.emit('recording-started', { id });
+    mlog.info('recording started', { id });
+    // Carry the resolved note-takers so the office viz gathers the RELEVANT agents
+    // (the project's PM + members) instead of the whole floor. Empty/undefined ⇒ the
+    // renderer falls back to gathering available agents (legacy behaviour).
+    this.emit('recording-started', { id, noteTakerIds: profile?.noteTakerIds ?? [], projectId: profile?.projectId ?? null });
     return { ok: true, meetingId: id };
   }
 
@@ -194,9 +292,11 @@ export class MeetingManager extends EventEmitter {
    */
   async stopRecording(): Promise<{ ok: boolean; meetingId?: string; error?: string }> {
     const id = this.activeId;
-    if (!id) return { ok: false, error: 'not recording' };
+    if (!id) { mlog.warn('stop requested but not recording'); return { ok: false, error: 'not recording' }; }
+    mlog.info('stopRecording requested', { id });
     const manifest = this.store.read(id);
     if (!manifest) {
+      mlog.error('stop: manifest missing; stopping capture anyway', { id });
       // The manifest is gone but the native recorder is still capturing — we
       // MUST stop it, or it runs until the process exits and later stop() calls
       // report "not recording". Stop capture, then report the lost state.
@@ -211,6 +311,7 @@ export class MeetingManager extends EventEmitter {
     this.activeId = null;
 
     if (!fin.ok) {
+      mlog.error('capture finalize failed', { id, error: fin.error });
       manifest.error = fin.error;
       this.store.transition(manifest, 'FAILED', fin.error);
       this.emit('failed', { id, error: fin.error });
@@ -218,11 +319,18 @@ export class MeetingManager extends EventEmitter {
     }
 
     manifest.frames = fin.frames ?? 0;
+    manifest.endedAt = Date.now();
+    manifest.durationMs = manifest.endedAt - manifest.createdAt;
     // Record captured files in the manifest with checksums.
     manifest.files = this.captureFilesToManifest(fin);
+    mlog.info('capture finalized', {
+      id, frames: manifest.frames, durationMs: manifest.durationMs,
+      files: manifest.files.map((f) => `${f.kind}:${f.bytes}b`).join(',')
+    });
     // Verify at least one A/V file exists + non-empty.
     const anyMedia = manifest.files.some((f) => f.bytes > 0 && (f.kind === 'video' || f.kind === 'mic-audio' || f.kind === 'system-audio'));
     if (!anyMedia) {
+      mlog.error('no media captured', { id, hint: 'permission denied or window closed instantly?' });
       manifest.error = 'no media captured (permission denied or window closed instantly?)';
       this.store.transition(manifest, 'FAILED', manifest.error);
       this.emit('failed', { id, error: manifest.error });
@@ -264,10 +372,12 @@ export class MeetingManager extends EventEmitter {
   private async runPipeline(id: string): Promise<void> {
     const manifest = this.store.read(id);
     if (!manifest) return;
+    mlog.info('pipeline start', { id });
     try {
       // 1) Transcribe (local, on-device).
       this.store.transition(manifest, 'TRANSCRIBING');
       this.emit('progress', { id, state: 'TRANSCRIBING' });
+      mlog.info('transcribing', { id });
       const dir = this.store.ensureDir(id)!;
       const micTrack = manifest.files.find((f) => f.kind === 'mic-audio')?.path;
       const systemTrack = manifest.files.find((f) => f.kind === 'system-audio')?.path;
@@ -282,11 +392,13 @@ export class MeetingManager extends EventEmitter {
         meLabel: settings.meLabel
       });
       if (!t.ok) {
+        mlog.error('transcription failed', { id, error: t.error });
         manifest.error = `transcription failed: ${t.error}`;
         this.store.transition(manifest, 'FAILED', manifest.error);
         this.emit('failed', { id, error: manifest.error });
         return;
       }
+      mlog.info('transcript ready', { id, allTracksOk: t.allTracksOk, chars: t.markdown?.length ?? 0 });
       // DATA-LOSS GUARD: if a requested channel FAILED to transcribe, protect
       // that channel's raw audio from purge (never delete audio we never turned
       // into text). Mark the corresponding media file non-purgeable so even a
@@ -315,17 +427,60 @@ export class MeetingManager extends EventEmitter {
       this.store.transition(manifest, 'TRANSCRIPT_VERIFIED');
       this.emit('progress', { id, state: 'TRANSCRIPT_VERIFIED' });
 
-      // 2) Analyze (built-in summarizer for slice 1; agent pipeline later).
+      // 2) Analyze (multi-agent summarizer). CRITICAL for data-safety: if a
+      //    summarizer is configured but analysis FAILS (threw, or produced no
+      //    usable output), we must NOT proceed to file an empty dossier and purge
+      //    the A/V — that would irreversibly destroy the only record of a meeting
+      //    we never actually analysed. In that case we retain A/V and FAIL.
       this.store.transition(manifest, 'ANALYZING');
       this.emit('progress', { id, state: 'ANALYZING' });
+      mlog.info('analyzing', { id, summarizerWired: !!this.deps.summarize });
       let outputs: Awaited<ReturnType<Summarizer>> = null;
       if (this.deps.summarize) {
         try {
           outputs = await this.deps.summarize(t.markdown);
         } catch (e) {
+          mlog.error('summarizer threw', { id, error: e instanceof Error ? e.message : String(e) });
           this.emit('warning', { id, msg: `summarizer error: ${e instanceof Error ? e.message : String(e)}` });
+          outputs = null;
         }
+        const analysisOk = !!outputs && outputs.ok === true;
+        manifest.analysisOk = analysisOk;
+        mlog.info('analysis result', { id, analysisOk, actionItems: outputs?.actionItems?.length ?? 0, decisions: outputs?.decisions?.length ?? 0 });
+        if (!analysisOk) {
+          // Retain everything. Mark the media non-purgeable so even a later
+          // manual/eligible purge can't delete it, and FAIL so the user can retry.
+          for (const f of manifest.files) {
+            if (f.kind === 'video' || f.kind === 'system-audio' || f.kind === 'mic-audio' || f.kind === 'wav') {
+              f.purgeable = false;
+            }
+          }
+          manifest.error = 'analysis failed or produced no output; A/V retained for retry';
+          mlog.error('analysis failed; A/V retained', { id });
+          this.store.write(manifest);
+          this.store.transition(manifest, 'FAILED', manifest.error);
+          this.emit('failed', { id, error: manifest.error });
+          return;
+        }
+      } else {
+        // No summarizer wired: a transcript-only dossier is an intentional,
+        // complete result — analysis is "ok" (nothing to fail).
+        manifest.analysisOk = true;
       }
+      // Persist the outputs so the renderer can display them from the manifest
+      // (verdict + evidence included so the UI can show "already covered").
+      if (outputs) {
+        manifest.outputs = {
+          summary: outputs.summary,
+          actionItems: outputs.actionItems,
+          decisions: outputs.decisions,
+          risks: outputs.risks,
+          followUps: outputs.followUps,
+          notes: outputs.notes,
+          attendees: outputs.attendees
+        };
+      }
+      this.store.write(manifest);
       this.store.transition(manifest, 'OUTPUTS_STAGED');
       this.emit('progress', { id, state: 'OUTPUTS_STAGED' });
 
@@ -363,8 +518,29 @@ export class MeetingManager extends EventEmitter {
       manifest.files.push(...filed.noteFiles);
       this.store.write(manifest);
 
+      // 3b) Multi-angle memory filing (MemPalace mine + hive task ledger). Runs
+      //     after the dossier + transcript are on disk so mining sees them.
+      if (this.deps.fileMemory) {
+        try {
+          const memReceipts = await this.deps.fileMemory({
+            manifest,
+            meetingDir: dir,
+            actionItems: outputs?.actionItems
+          });
+          if (memReceipts.length) {
+            manifest.receipts.push(...memReceipts);
+            this.store.write(manifest);
+          }
+        } catch (e) {
+          this.emit('warning', { id, msg: `memory filing error: ${e instanceof Error ? e.message : String(e)}` });
+        }
+      }
+
+      mlog.info('filed dossier', { id, receipts: manifest.receipts.map((r) => `${r.sink}:${r.ok ? 'ok' : 'fail'}`).join(',') });
+
       // 4) Verify every REQUIRED sink returned an ok receipt.
       if (!this.requiredSinksSatisfied(manifest)) {
+        mlog.error('required sink(s) failed; A/V retained', { id });
         manifest.error = 'one or more required sinks failed to file; A/V retained';
         this.store.transition(manifest, 'FAILED', manifest.error);
         this.emit('failed', { id, error: manifest.error });
@@ -372,6 +548,7 @@ export class MeetingManager extends EventEmitter {
       }
       this.store.transition(manifest, 'FILED_VERIFIED');
       this.emit('progress', { id, state: 'FILED_VERIFIED' });
+      mlog.info('filed + verified', { id, purgeAfter: settings.purgeAvAfterFiling });
 
       // 5) Purge A/V (fail-closed) if enabled.
       if (settings.purgeAvAfterFiling) {
@@ -387,6 +564,7 @@ export class MeetingManager extends EventEmitter {
       }
     } catch (e) {
       const err = e instanceof Error ? e.message : String(e);
+      mlog.error('pipeline threw', { id, error: err });
       const m = this.store.read(id);
       if (m && m.state !== 'PURGED') {
         m.error = err;
@@ -409,11 +587,59 @@ export class MeetingManager extends EventEmitter {
       // Drop purged files from the manifest's file list (they're gone).
       manifest.files = manifest.files.filter((f) => !f.purgeable);
       this.store.transition(manifest, 'PURGED');
+      mlog.info('purged A/V', { id, deleted: res.deleted.length });
       this.emit('progress', { id, state: 'PURGED', deleted: res.deleted.length });
     } else {
+      mlog.error('purge incomplete; A/V retained', { id, error: res.error });
       manifest.error = `purge incomplete: ${res.error}`;
       this.store.transition(manifest, 'FAILED', manifest.error);
       this.emit('failed', { id, error: manifest.error });
+    }
+  }
+
+  /**
+   * User-initiated "delete raw A/V now" from the UI. Accepts a meeting in either
+   * FILED_VERIFIED (grace window not yet started / disabled) or PURGE_ELIGIBLE,
+   * verifies the required sinks + analysis, moves it to PURGE_ELIGIBLE if needed,
+   * and runs the fail-closed purge. Returns a REAL result (never a blind ok).
+   */
+  async requestPurge(id: string): Promise<{ ok: boolean; error?: string; deleted?: number }> {
+    const manifest = this.store.read(id);
+    if (!manifest) return { ok: false, error: 'meeting not found' };
+    if (manifest.state === 'PURGED') return { ok: true, deleted: 0 };
+    if (manifest.state !== 'FILED_VERIFIED' && manifest.state !== 'PURGE_ELIGIBLE') {
+      return { ok: false, error: `cannot purge from state ${manifest.state}` };
+    }
+    if (manifest.analysisOk === false) return { ok: false, error: 'analysis failed; A/V retained for retry' };
+    if (!this.requiredSinksSatisfied(manifest)) return { ok: false, error: 'required sinks not satisfied; A/V retained' };
+    // Move to PURGE_ELIGIBLE (with an immediate eligibility) so doPurge's guard passes.
+    if (manifest.state === 'FILED_VERIFIED') {
+      manifest.purgeEligibleAt = Date.now();
+      this.store.transition(manifest, 'PURGE_ELIGIBLE');
+    }
+    await this.doPurge(id);
+    const after = this.store.read(id);
+    if (after?.state === 'PURGED') return { ok: true };
+    return { ok: false, error: after?.error || 'purge did not complete' };
+  }
+
+  /**
+   * Startup crash-recovery. A meeting left mid-flight when the app died (state
+   * CAPTURING / FINALIZING / TRANSCRIBING / ANALYZING / FILING) can't be resumed
+   * safely, but its captured A/V on disk is valuable. Mark such meetings FAILED
+   * (which NEVER auto-purges) and pin their media non-purgeable so the user can
+   * retry processing or recover the recording manually. Idempotent.
+   */
+  reconcileOnStartup(): void {
+    const stuck = new Set(['CAPTURING', 'FINALIZING', 'CAPTURE_VERIFIED', 'TRANSCRIBING', 'TRANSCRIPT_VERIFIED', 'ANALYZING', 'OUTPUTS_STAGED', 'FILING']);
+    for (const m of this.store.list()) {
+      if (!stuck.has(m.state)) continue;
+      for (const f of m.files) {
+        if (f.kind === 'video' || f.kind === 'system-audio' || f.kind === 'mic-audio' || f.kind === 'wav') f.purgeable = false;
+      }
+      m.error = `recovered after an unexpected shutdown while ${m.state}; A/V retained`;
+      this.store.transition(m, 'FAILED', m.error);
+      this.emit('failed', { id: m.id, error: m.error });
     }
   }
 
@@ -486,6 +712,26 @@ function statSafeBytes(path: string): number {
     return statSync(path).size;
   } catch {
     return 0;
+  }
+}
+
+/** Minimum free space required to START a recording. Capture is roughly a few
+ *  hundred MB/hour; 2 GB is a conservative floor that also protects the OS. */
+const MIN_FREE_BYTES = 2 * 1024 * 1024 * 1024;
+
+/** Return a human error if the volume holding `dir` is critically low on space,
+ *  or null if there's enough (or we can't tell — statfs unsupported ⇒ allow). */
+function freeSpaceError(dir: string): string | null {
+  try {
+    const st = statfsSync(dir);
+    const free = st.bavail * st.bsize; // bytes available to an unprivileged user
+    if (free < MIN_FREE_BYTES) {
+      const gb = (free / (1024 * 1024 * 1024)).toFixed(1);
+      return `not enough free disk space to record (${gb} GB free; need ≥ 2 GB). Free up space and try again.`;
+    }
+    return null;
+  } catch {
+    return null; // can't determine (older platform) — don't block recording
   }
 }
 

@@ -61,10 +61,25 @@ export class MemoryManager {
   private binCache: string | null | undefined;
   private mineTimer: NodeJS.Timeout | null = null;
   private initStarted = false;
-  /** True while a mineNow() pass is in flight — serializes palace writers. */
+  /** True while a mineNow() pass is in flight — skips overlapping interval ticks. */
   private mining = false;
+  /** Serialized tail of all palace WRITES (mines). The palace permits exactly one
+   *  writer, so every `mempalace mine` — the periodic agent pass AND on-demand
+   *  meeting `mineDir` — must run through this chain or they collide with a
+   *  "held by another writer" lock error. Reads (search) are not chained. */
+  private writeChain: Promise<void> = Promise.resolve();
   /** agentId → memory.md mtimeMs at last successful mine (skip unchanged). */
   private lastMined = new Map<string, number>();
+
+  /** Enqueue a palace-write task so it runs strictly after any in-flight/queued
+   *  write completes. Returns the task's result. Never lets one task's rejection
+   *  break the chain for the next. */
+  private enqueueWrite<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.writeChain.then(task, task);
+    // Keep the chain alive regardless of this task's outcome.
+    this.writeChain = run.then(() => undefined, () => undefined);
+    return run;
+  }
 
   constructor(
     private getHome: () => string | null,
@@ -190,16 +205,20 @@ export class MemoryManager {
     try { ids = readdirSync(agentsDir); } catch { return; }
     this.mining = true;
     try {
-      for (const id of ids) {
-        const agentDir = join(agentsDir, id);
-        const mem = join(agentDir, 'memory.md');
-        if (!existsSync(mem)) continue;
-        let mtime = 0;
-        try { mtime = statSync(mem).mtimeMs; } catch { continue; }
-        if (this.lastMined.get(id) === mtime) continue; // unchanged — skip the model load
-        this.lastMined.set(id, mtime);
-        await this.mineAgent(agentDir, id); // one writer at a time
-      }
+      // Run the whole agent pass through the shared write-lock so a meeting
+      // mineDir() can't interleave between two agents (single-writer palace).
+      await this.enqueueWrite(async () => {
+        for (const id of ids) {
+          const agentDir = join(agentsDir, id);
+          const mem = join(agentDir, 'memory.md');
+          if (!existsSync(mem)) continue;
+          let mtime = 0;
+          try { mtime = statSync(mem).mtimeMs; } catch { continue; }
+          if (this.lastMined.get(id) === mtime) continue; // unchanged — skip the model load
+          this.lastMined.set(id, mtime);
+          await this.mineAgent(agentDir, id); // one writer at a time
+        }
+      });
     } finally {
       this.mining = false;
     }
@@ -275,6 +294,41 @@ export class MemoryManager {
       });
       proc.on('error', (e) => settle({ ok: false, output: '', error: e.message }));
     });
+  }
+
+  /**
+   * Mine an arbitrary directory into a named wing on demand (e.g. a filed
+   * meeting dossier + transcript). Used by the meeting recorder to file a
+   * meeting from the "memory" angle. Best-effort; resolves with a receipt so the
+   * caller can gate on it. mempalace dedups, so re-mining is safe.
+   */
+  mineDir(dir: string, wing: string): Promise<{ ok: boolean; error?: string }> {
+    // Pre-checks that don't need the lock (fail fast without blocking the chain).
+    const bin = this.bin();
+    if (!this.active() || !bin) return Promise.resolve({ ok: false, error: 'semantic memory not active' });
+    if (!existsSync(dir)) return Promise.resolve({ ok: false, error: `dir not found: ${dir}` });
+    // Serialize behind any in-flight/queued palace write (single-writer palace).
+    return this.enqueueWrite(() => new Promise<{ ok: boolean; error?: string }>((resolve) => {
+      let proc: ReturnType<typeof spawn>;
+      try {
+        proc = spawn(bin, ['mine', dir, '--wing', wing], { env: this.childEnv(), stdio: ['ignore', 'ignore', 'pipe'] });
+      } catch (e) {
+        resolve({ ok: false, error: e instanceof Error ? e.message : String(e) });
+        return;
+      }
+      let err = '';
+      let settled = false;
+      const settle = (r: { ok: boolean; error?: string }): void => { if (!settled) { settled = true; clearTimeout(timer); resolve(r); } };
+      proc.stderr?.on('data', (d) => { err += d.toString(); });
+      const timer = setTimeout(() => {
+        try { proc.kill('SIGTERM'); } catch { /* gone */ }
+        ensureKilled(proc.pid);
+        settle({ ok: false, error: 'mine timed out' });
+      }, MINE_TIMEOUT_MS);
+      timer.unref?.();
+      proc.on('close', (code) => settle(code === 0 ? { ok: true } : { ok: false, error: (err || `mine exited ${code}`).slice(-300).trim() }));
+      proc.on('error', (e) => settle({ ok: false, error: e.message }));
+    }));
   }
 
   /** Semantic search across the shared palace. Returns the CLI's text output. */

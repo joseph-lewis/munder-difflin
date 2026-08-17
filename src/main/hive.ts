@@ -9,10 +9,11 @@
  *     and an append-only event log (log.jsonl)
  *   - a router that drains each agent's outbox into recipients' inboxes
  *
- * Human-in-the-loop is native to each agent's Claude Code session: permission
- * prompts surface in the agent's own terminal (and can be approved remotely via
- * `/remote-control`). The hive keeps no separate approval queue — a message aimed
- * at "human" is routed to the god/orchestrator, the human's proxy on the floor.
+ * Human-in-the-loop is two-layered: (1) per-tool permission prompts are native to
+ * each agent's Claude Code session (approvable remotely via `/remote-control`); and
+ * (2) a message aimed at "human" is a REAL terminal destination — it parks a durable
+ * ASK-ME/approval record for Joseph (NOT an alias for the god). Escalation climbs one
+ * rung at a time: worker → project manager → god → human.
  *   - single-committer git with retry/backoff + stale-lock recovery
  *
  * Everything here runs in the Electron main process.
@@ -21,7 +22,7 @@ import {
   existsSync, mkdirSync, readFileSync, writeFileSync, renameSync,
   readdirSync, statSync, rmSync, appendFileSync, symlinkSync, copyFileSync, chmodSync
 } from 'node:fs';
-import { join, dirname, isAbsolute } from 'node:path';
+import { join, dirname, isAbsolute, sep } from 'node:path';
 import { homedir } from 'node:os';
 import { spawnSync, spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes, createHash } from 'node:crypto';
@@ -52,7 +53,14 @@ export interface HiveMessage {
   conversation: string;
   in_reply_to: string | null;
   from: string;
-  to: string;                 // an agentId, 'god', or 'broadcast'
+  /** An agentId, or a SYMBOLIC target:
+   *   - 'god'       → the orchestrator (Michael).
+   *   - 'broadcast' → every active receivable agent.
+   *   - 'manager' / 'escalate' → ONE hop up the sender's escalation ladder
+   *                  (project PM → reportsTo → god). Resolved per-message.
+   *   - 'human'     → the REAL human endpoint (durable ASK-ME record). Terminal;
+   *                  NOT an alias for god anymore. */
+  to: string;
   act: MessageAct;
   subject: string;
   body: string;
@@ -60,6 +68,10 @@ export interface HiveMessage {
   requires_reply: boolean;
   needs_human: boolean;
   created_at: string;
+  /** Optional project context (stable projectId) so escalation can find the right
+   *  project manager, and so task-origin messages carry their project. Optional for
+   *  full back-compat with existing messages. */
+  projectId?: string;
 }
 
 /** One hive message reshaped for the voice read-layer (`hive:messages`): the
@@ -121,6 +133,47 @@ export interface HiveTask {
    *  once and never persisted), so a GET status lookup can match by hashing the
    *  presented token. Read-only capability: it never widens routing or exposure. */
   webhook?: { tokenHash: string };
+  // ─── Org model (all optional; absent ⇒ legacy behaviour) ───────────────────
+  /** Stable project id (config Project.id) this card belongs to. Drives pull-work
+   *  eligibility (a worker only claims cards whose projectId is in its projects) and
+   *  escalation (which PM owns it). Unset ⇒ not eligible for autonomous pull-work. */
+  projectId?: string;
+  /** Optimistic-concurrency revision. Bumped on every mutation via the transactional
+   *  claimTask/patchTask path; a claim that presents a stale rev is rejected. Absent
+   *  ⇒ treated as 0. Prevents two idle workers double-claiming the same card. */
+  rev?: number;
+  /** Active lease held by the worker currently provisioning/working this card. Set at
+   *  claim time (status → 'doing') and cleared on done/blocked/expiry. `until` is an
+   *  epoch-ms deadline; a dispatcher sweep reclaims a card whose lease expired (a dead
+   *  PTY leaves the card claimable again instead of falsely 'doing' forever). */
+  lease?: { agentId: string; at: number; until: number } | null;
+  /** Where this card came from (audit + dedup). 'meeting' cards carry the source
+   *  meeting id so a re-file can UPSERT instead of duplicating. */
+  source?: { kind: 'meeting' | 'slack' | 'webhook' | 'god' | 'pull' | 'human'; ref?: string };
+  /** Optional due date (ISO), carried through from a meeting action item. */
+  due?: string;
+  /** Raw owner text as originally written (e.g. a transcript name) BEFORE resolution
+   *  to a real agent id — preserved for audit even after `assignee` is resolved. */
+  rawOwner?: string;
+}
+
+/** Organizational rank in the office hierarchy. Distinct from `role` (which is a
+ *  free-text job description shown on the card and used by the Add-Agent UI). This
+ *  drives the escalation ladder + pull-work eligibility, NOT the prompt persona.
+ *   - 'orchestrator': the god (Michael). One per hive. Human's proxy of last resort.
+ *   - 'manager':      a project/release manager (e.g. Jim, Dwight). Workers escalate
+ *                     to their project's manager BEFORE the god. Managers can review
+ *                     PRs and mark cards ready, but never satisfy the human merge gate.
+ *   - 'worker':       a grunt. Pulls eligible project-scoped work when idle, branches,
+ *                     opens PRs. Default when unset (back-compat with the flat model). */
+export type OrgRole = 'orchestrator' | 'manager' | 'worker';
+
+/** Minimal project shape the Hive router needs for escalation. A decoupled mirror
+ *  of config.ts `Project` (injected via setProjectsProvider) so hive.ts never imports
+ *  config.ts. Only the fields escalation cares about. */
+export interface HiveProject {
+  id: string;
+  primaryManagerId?: string | null;
 }
 
 export interface AgentMeta {
@@ -135,6 +188,20 @@ export interface AgentMeta {
   /** Michael's prep assistant — enriches prompts and forwards them to Michael.
    *  Send-only: excluded from broadcast fan-out so it never drains an inbox. */
   isAssistant?: boolean;
+  // ─── Org hierarchy (all optional; absent ⇒ legacy flat behaviour) ──────────
+  /** Rank in the org ladder. Absent ⇒ treated as 'worker' unless `isGod` (then
+   *  'orchestrator'). Does NOT change the persona/prompt; drives escalation + pull. */
+  orgRole?: OrgRole;
+  /** The agent this one escalates to when its project manager can't resolve a block
+   *  (org fallback only). For a worker this is usually left UNSET — the escalation
+   *  router derives the target from the task's PROJECT (project.primaryManagerId)
+   *  first, and only uses `reportsTo` as a fallback when there is no project context.
+   *  A manager's `reportsTo` is typically the god. Cycles are rejected at write time. */
+  reportsTo?: string | null;
+  /** Stable project IDs (see HarnessConfig.projects) this agent belongs to / may pull
+   *  work from. A worker only pulls unassigned cards whose `projectId` is in this set.
+   *  A manager listed as a project's primaryManagerId owns that project's triage. */
+  projects?: string[];
 }
 
 export interface RegistryAgent extends AgentMeta {
@@ -455,8 +522,18 @@ export class HiveManager {
     if (!root) return;
     mkdirSync(join(root, 'agents'), { recursive: true });
 
+    // PROTOCOL.md is SYSTEM-owned (agents read it, never edit it). Refresh it every
+    // bootstrap — like COMMANDS.md — so an existing hive picks up protocol changes
+    // (e.g. the escalation-ladder / 'human' endpoint semantics) instead of keeping
+    // stale text that contradicts the router. Only rewrite when the content actually
+    // changed, to avoid needless churn/commits.
     const protocol = join(root, 'PROTOCOL.md');
-    if (!existsSync(protocol)) writeFileSync(protocol, PROTOCOL_MD, 'utf8');
+    try {
+      const existing = existsSync(protocol) ? readFileSync(protocol, 'utf8') : null;
+      if (existing !== PROTOCOL_MD) writeFileSync(protocol, PROTOCOL_MD, 'utf8');
+    } catch {
+      writeFileSync(protocol, PROTOCOL_MD, 'utf8');
+    }
 
     const registry = join(root, 'registry.json');
     if (!existsSync(registry)) {
@@ -583,6 +660,14 @@ export class HiveManager {
       ...meta,
       capabilities: meta.capabilities ?? [],
       role: meta.role ?? (meta.isGod ? 'orchestrator' : 'agent'),
+      // Org rank: an explicit orgRole wins; else PRESERVE a prior rank across respawn
+      // (a restored manager whose respawn metadata omits orgRole must NOT silently
+      // downgrade to worker); else default (orchestrator for god, worker otherwise).
+      orgRole: meta.orgRole ?? prev?.orgRole ?? (meta.isGod ? 'orchestrator' : 'worker'),
+      // reportsTo: distinguish "not provided" (undefined ⇒ keep prior) from an
+      // EXPLICIT null (⇒ clear it). Using ?? would make null uncleaarable.
+      reportsTo: meta.reportsTo !== undefined ? meta.reportsTo : (prev?.reportsTo ?? null),
+      projects: meta.projects ?? prev?.projects ?? [],
       status: 'idle',
       cwdValid: cwd.valid,
       // A (re)spawn always means a live terminal — clear any prior archived flag.
@@ -1068,7 +1153,7 @@ export class HiveManager {
         + ` MONITOR the floor by reading ${root}/fleet.json (live per-agent tokens, cost, status, last tool, breaker level, inbox backlog) and ${root}/registry.json — note that running 'claude agents' will NOT list your hive's sibling agents. A full Claude Code command reference is at ${root}/COMMANDS.md (slash commands act ONLY on your own session; CLI commands run in your shell and can target the fleet). You periodically receive scheduler / "Heartbeat" standup requests — on each, review every agent via fleet.json, re-engage anyone stalled, over-budget, or breaker-armed, and keep board.md and tasks.json accurate. In tasks.json, ALWAYS set each task's "assignee" to the worker's agent id the moment you dispatch it, and NEVER clear it on status changes — a done card must still say who did the work (the human reads the board by who-did-what). HUMAN FEEDBACK is first-class in the ledger: when a task can only proceed with the human's input — a QUESTION to answer OR an ACTION only the human can perform (create an account, approve a purchase, provide credentials/screenshots, test on their device) — set its status to "blocked" and append the concrete ask to the card's "humanQA" array (push {"q":"...","askedAt":"<iso>"}; phrase actions as clear to-dos; keep every past entry — the history documents the card's decisions). The harness surfaces open questions on the office floor's ASK ME board; the human's answer lands in the same entry ("a") AND arrives as an inbox message to you — read it, act on it, and unblock the card so work continues. Do NOT park human questions in separate files (no HumanQuestion.md) and never sit waiting on the human in your own session. Steward the token budget.`
       : meta.isAssistant
       ? 'You are Michael\'s PREP ASSISTANT. You will be handed short, possibly vague instructions (each begins with "ENRICH TASK:"). For each one: (1) figure out which project it concerns and cd into the most relevant repo — you start in Michael\'s home directory; (2) gather concrete context READ-ONLY (exact file paths, current state, relevant code, conventions, active branch, gotchas) — NEVER modify, create, or delete files; (3) rewrite the instruction into ONE clear, self-contained prompt that Michael can execute autonomously, preserving the user\'s original intent without inventing scope. Then deliver it: write ONE message JSON into your outbox with "to":"god", "act":"request", a short subject, and the finished prompt as the body. Do NOT perform the task yourself — your only output is the improved prompt sent to Michael.'
-      : 'For anything ambiguous, cross-cutting, or needing sign-off, address a message to "god".';
+      : 'ESCALATION LADDER — when you are blocked, ambiguous, or need sign-off, escalate ONE step at a time (do not jump straight to the top): (1) address a message to "manager" (or "escalate") — the harness routes it to YOUR project\'s manager first; (2) if they cannot resolve it, THEY re-escalate to "god" (Michael); (3) only a genuine human decision — approving a merge/deploy, spending money, a destructive/irreversible action, or product intent only the human can settle — should be addressed to "human", which reaches Joseph directly (it is NOT a synonym for god). For routine cross-cutting coordination, "god" is fine.';
     const guardrailsLine = 'Guardrails: a circuit breaker watches the floor — a "Circuit breaker: steer/constrain" message means you are looping or overspending, so STOP repeating, summarize what you tried, and follow it. Be token-frugal (a floor-wide or per-agent token budget can pause you). The shared plan has two parts: board.md (freeform; god is the sole scribe) and tasks.json (structured kanban — todo/doing/blocked/done).';
     const slackLine = meta.isGod
       ? 'SLACK REPLIES: When composing a Slack reply (or writing the `result` field of a Slack-origin kanban card), you MUST: (1) directly address what the user asked — never a bare "done"; (2) include the relevant specifics, outcome, and details; (3) format for Slack mrkdwn — open with a short *bold* headline, use bullet points for multiple items, wrap code/paths in `backtick` blocks, keep it concise (no walls of text). When finishing a Slack-origin task, always write a complete, user-facing, well-formatted `result` on the kanban card — the system posts it verbatim to Slack as the done reply.'
@@ -1105,7 +1190,16 @@ export class HiveManager {
       act,
       subject: partial.subject ?? '',
       body: partial.body ?? '',
-      hops: typeof partial.hops === 'number' ? partial.hops : 0,
+      projectId: partial.projectId,
+      // Hop accounting (loop guard). A brand-new message starts at 0. A REPLY
+      // (in_reply_to set) must NOT reset the counter to 0 — otherwise a two-agent
+      // ping-pong of replies never hits HOP_CAP (observed reply-reset bug). When a
+      // reply doesn't carry an explicit hops value, seed it at 1 so a runaway
+      // reply-chain still accrues toward the cap. Explicit hops always win (the
+      // router bumps + forwards them on escalation/bounce).
+      hops: typeof partial.hops === 'number'
+        ? partial.hops
+        : (partial.in_reply_to ? 1 : 0),
       requires_reply: partial.requires_reply ?? ['request', 'query', 'propose'].includes(act),
       needs_human: partial.needs_human ?? false,
       created_at: partial.created_at ?? new Date().toISOString()
@@ -1136,10 +1230,33 @@ export class HiveManager {
     }
     const reg = this.registry();
     const godId = reg.godId ?? 'god';
-    // The hive has no separate human-approval queue — approvals are native to
-    // each agent's Claude Code session (and approvable remotely). A message aimed
-    // at "human" is handled by the god/orchestrator, the human's proxy here.
-    const resolveTo = (to: string): string => (to === 'human' || to === 'god' ? godId : to);
+
+    // ─── Real human endpoint ──────────────────────────────────────────────────
+    // 'human' is NO LONGER an alias for god. It is a terminal destination: park a
+    // durable ASK-ME/approval record and notify the human observer. This is what
+    // makes a genuine human-approval gate possible (the god can't self-approve as
+    // "the human" anymore). Done BEFORE target resolution so it never self-delivers.
+    if (msg.to === 'human') {
+      this.deliverToHuman(msg);
+      this.emitMessage(msg, ['human']);
+      try { this.routedObserver?.(msg, ['human']); } catch { /* observer error */ }
+      return;
+    }
+
+    // ─── Escalation ladder ────────────────────────────────────────────────────
+    // 'manager'/'escalate' resolve exactly ONE hop up the sender's ladder (project
+    // PM → reportsTo → god). Single-hop by design: the recipient must explicitly
+    // re-escalate to climb higher, so each tier gets a chance to resolve. We rewrite
+    // `to` to the resolved id and BUMP hops so a manager⇄worker ping-pong still hits
+    // the HOP_CAP guard (the reply-reset bug is separately fixed in normalize()).
+    if (msg.to === 'manager' || msg.to === 'escalate') {
+      const up = this.resolveEscalationTarget(msg);
+      msg = { ...msg, to: up, hops: (msg.hops ?? 0) + 1 };
+      this.appendLog({ kind: 'message', from: msg.from, to: up, act: msg.act, subject: `[escalated] ${msg.subject}`, id: msg.id });
+    }
+
+    // 'god' resolves to the orchestrator id. 'human' handled above.
+    const resolveTo = (to: string): string => (to === 'god' ? godId : to);
     const targets = msg.to === 'broadcast'
       // The roster for fan-out is the ACTIVE registry: skip the send-only prep
       // assistant, any archived agent (closed tab), and providers that can't
@@ -1213,6 +1330,157 @@ export class HiveManager {
   private routedObserver: ((msg: HiveMessage, targets: string[]) => void) | null = null;
   setRoutedObserver(cb: ((msg: HiveMessage, targets: string[]) => void) | null): void {
     this.routedObserver = cb;
+  }
+
+  /** Lazily-injected view of the first-class projects (from HarnessConfig.projects).
+   *  Used ONLY by escalation routing to find a task's project manager. Kept as a
+   *  provider (not a hard import of config.ts) so the Hive stays decoupled + testable.
+   *  Absent/empty ⇒ escalation falls back to reportsTo, then the god (legacy flat). */
+  private projectsProvider: (() => HiveProject[]) | null = null;
+  setProjectsProvider(cb: (() => HiveProject[]) | null): void {
+    this.projectsProvider = cb;
+  }
+
+  /** Observer invoked when a message reaches the REAL human endpoint (to:'human'),
+   *  so the main process can persist a durable approval/ask record + surface it on
+   *  the ASK-ME board. Distinct from the god: the human endpoint is terminal — it is
+   *  NOT re-routed to god. Best-effort; a missing observer means the message is still
+   *  logged + parked in the human inbox on disk (see deliverToHuman). */
+  private humanObserver: ((msg: HiveMessage) => void) | null = null;
+  setHumanObserver(cb: ((msg: HiveMessage) => void) | null): void {
+    this.humanObserver = cb;
+  }
+
+  /** Resolve ONE hop up the escalation ladder for a message the sender flagged as
+   *  needing a manager / escalation. Deliberately single-hop (per design review):
+   *  we resolve the sender's DIRECT superior only; the recipient must EXPLICITLY
+   *  re-escalate to go higher. This prevents the router from silently walking the
+   *  whole chain (which skips the "try to resolve at each tier" behaviour and risks
+   *  cycles). Order of resolution:
+   *    1. If the message carries a projectId, use that project's primaryManagerId.
+   *    2. Else use the sender's own agent.projects[0]'s primaryManagerId.
+   *    3. Else the sender's explicit reportsTo.
+   *    4. Else the god (final proxy).
+   *  Returns the god id if nothing better is found, and NEVER returns the sender
+   *  itself (that would self-deliver). Guards against a manager who is missing,
+   *  archived, or equal to the sender by falling through to the next option. */
+  private resolveEscalationTarget(msg: HiveMessage): string {
+    const reg = this.registry();
+    const godId = reg.godId ?? 'god';
+    const sender = reg.agents[msg.from];
+    const projects = this.projectsProvider?.() ?? [];
+    // A usable escalation target is a DIFFERENT, live, non-god agent that actually
+    // holds a manager/orchestrator rank — a worker mis-configured as a project's
+    // primaryManagerId must NOT be treated as a manager (that would route "up" to a
+    // peer). The god is always a usable terminal target (handled separately).
+    const isUsableManager = (id: string | null | undefined): id is string => {
+      if (!id || id === msg.from) return false;
+      const a = reg.agents[id];
+      if (!a || a.archived) return false;
+      if (id === godId) return true;
+      return a.orgRole === 'manager' || a.orgRole === 'orchestrator' || !!a.isGod;
+    };
+
+    // If the SENDER is the god or a manager, they are already at/near the top — a
+    // manager escalates to their own reportsTo (usually god), never sideways to
+    // another project's PM. Short-circuit to reportsTo→god.
+    const senderRank = sender?.orgRole ?? (sender?.isGod ? 'orchestrator' : 'worker');
+    if (senderRank === 'orchestrator' || sender?.isGod) return godId;
+    if (senderRank === 'manager') {
+      return isUsableManager(sender?.reportsTo) ? (sender!.reportsTo as string) : godId;
+    }
+
+    const senderIsManagerHere = (proj: HiveProject): boolean => proj.primaryManagerId === msg.from;
+
+    // (1) explicit projectId on the message → that project's PM.
+    const pid = (msg as { projectId?: string }).projectId;
+    if (pid) {
+      const proj = projects.find((p) => p.id === pid);
+      if (proj && !senderIsManagerHere(proj) && isUsableManager(proj.primaryManagerId)) {
+        return proj.primaryManagerId as string;
+      }
+    }
+    // (2) sender's first project's PM.
+    for (const spid of sender?.projects ?? []) {
+      const proj = projects.find((p) => p.id === spid);
+      if (proj && !senderIsManagerHere(proj) && isUsableManager(proj.primaryManagerId)) {
+        return proj.primaryManagerId as string;
+      }
+    }
+    // (3) explicit reportsTo (must be a real manager/god).
+    if (isUsableManager(sender?.reportsTo)) return sender!.reportsTo as string;
+    // (4) god (final proxy).
+    return godId;
+  }
+
+  /** Terminal delivery to the REAL human. Parks the message in a durable on-disk
+   *  human inbox (survives restarts) AND notifies the humanObserver (ASK-ME board /
+   *  approval record). Unlike god, this is NOT re-routed — the human is the top of
+   *  the ladder. Best-effort disk write; the observer is the primary surface. */
+  private deliverToHuman(msg: HiveMessage): void {
+    const root = this.root();
+    if (root) {
+      try {
+        const inbox = join(root, 'human-inbox');
+        mkdirSync(inbox, { recursive: true });
+        // SECURITY: a message id is caller-supplied (renderer/outbox), so it must
+        // never be trusted as a path component — an id like "../tasks" would escape
+        // human-inbox and overwrite tasks.json. Sanitize to a basename-safe token and
+        // verify the resolved target stays under human-inbox before writing.
+        const safeId = String(msg.id).replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 200) || `msg-${stamp()}-${shortRand()}`;
+        const target = join(inbox, `${safeId}.json`);
+        if (target === inbox || !target.startsWith(inbox + sep)) {
+          throw new Error('human-inbox path escape blocked');
+        }
+        this.atomicWriteJson(target, { ...msg, to: 'human' });
+      } catch { /* best-effort: the observer is the primary surface */ }
+    }
+    this.appendLog({ kind: 'message', from: msg.from, to: 'human', act: msg.act, subject: msg.subject, id: msg.id });
+    try { this.humanObserver?.({ ...msg, to: 'human' }); } catch { /* observer error */ }
+  }
+
+  /** List parked, UNANSWERED human asks (durable ASK-ME board). Reads the on-disk
+   *  human-inbox so it survives restarts. Answered asks are archived under
+   *  human-inbox/.done and excluded. Never throws. */
+  listHumanAsks(): Array<HiveMessage & { answered?: boolean }> {
+    const root = this.root();
+    if (!root) return [];
+    const dir = join(root, 'human-inbox');
+    if (!existsSync(dir)) return [];
+    const out: Array<HiveMessage & { answered?: boolean }> = [];
+    try {
+      for (const f of readdirSync(dir)) {
+        if (!f.endsWith('.json')) continue;
+        try {
+          const m = JSON.parse(readFileSync(join(dir, f), 'utf8')) as HiveMessage;
+          out.push(m);
+        } catch { /* skip a corrupt entry */ }
+      }
+    } catch { /* dir vanished */ }
+    // Oldest first (ask order).
+    return out.sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
+  }
+
+  /** Acknowledge/answer a parked human ask: move it to human-inbox/.done with the
+   *  optional answer recorded. Idempotent; safe if the file is already gone. */
+  ackHumanAsk(id: string, answer?: string): { ok: boolean; error?: string } {
+    const root = this.root();
+    if (!root) return { ok: false, error: 'no hive root' };
+    const safeId = String(id).replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 200);
+    const dir = join(root, 'human-inbox');
+    const src = join(dir, `${safeId}.json`);
+    const doneDir = join(dir, '.done');
+    if (!src.startsWith(dir + sep) || !existsSync(src)) return { ok: true }; // nothing to ack
+    try {
+      mkdirSync(doneDir, { recursive: true });
+      const m = JSON.parse(readFileSync(src, 'utf8')) as HiveMessage;
+      this.atomicWriteJson(join(doneDir, `${safeId}.json`), { ...m, answered: true, answer: answer ?? '', answeredAt: new Date().toISOString() });
+      rmSync(src, { force: true });
+      this.appendLog({ kind: 'message', from: 'human', to: (m.from ?? 'god'), act: 'inform', subject: `[answered] ${m.subject}`, id: safeId });
+      return { ok: true };
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : String(e) };
+    }
   }
 
   /** Tell the renderer a message was routed, with its resolved recipients, so
@@ -1323,6 +1591,164 @@ export class HiveManager {
     this.writeJson(join(root, 'tasks.json'), { tasks });
     this.appendLog({ kind: 'tasks', count: tasks.length });
     this.commit(`hive: tasks (${tasks.length})`);
+  }
+
+  /** Read the task ledger as a typed array (empty on any error). Internal helper for
+   *  the transactional mutators below — the public `tasks()` returns `unknown` for the
+   *  renderer read-path. */
+  private readTaskList(): HiveTask[] {
+    const root = this.root();
+    if (!root) return [];
+    const raw = this.readJson<{ tasks?: HiveTask[] }>(join(root, 'tasks.json'), { tasks: [] });
+    return Array.isArray(raw?.tasks) ? raw.tasks : [];
+  }
+
+  /**
+   * Two-phase, revision-checked task CLAIM — the concurrency primitive that lets
+   * idle workers pull work WITHOUT double-claiming. Reads the current ledger, finds
+   * the card, and refuses the claim (returns {ok:false}) if ANY of these hold:
+   *   - the card is gone;
+   *   - the caller presented a stale `expectRev` (someone else mutated it first);
+   *   - the card is not claimable: not 'todo', or already leased to a LIVE agent whose
+   *     lease has not expired.
+   * On success it flips status→'doing', sets assignee + a fresh lease, bumps rev, and
+   * atomically writes the whole ledger back. Because main is the SINGLE writer here
+   * (renderer/agents never write tasks.json directly in the org-model paths), the
+   * read-modify-write is safe within the main process. The rev check defends against
+   * a second claim racing on a ledger snapshot taken before this write landed.
+   *
+   * @param leaseMs how long the claim is valid before a sweep may reclaim it.
+   */
+  claimTask(
+    taskId: string,
+    agentId: string,
+    opts: { expectRev?: number; leaseMs?: number } = {}
+  ): { ok: true; task: HiveTask } | { ok: false; reason: 'missing' | 'stale-rev' | 'not-claimable' } {
+    const root = this.root();
+    if (!root) return { ok: false, reason: 'missing' };
+    const tasks = this.readTaskList();
+    const i = tasks.findIndex((t) => t.id === taskId);
+    if (i < 0) return { ok: false, reason: 'missing' };
+    const cur = tasks[i];
+    const rev = cur.rev ?? 0;
+    if (opts.expectRev !== undefined && opts.expectRev !== rev) return { ok: false, reason: 'stale-rev' };
+    const now = Date.now();
+    const lessee = cur.lease ? this.registry().agents[cur.lease.agentId] : undefined;
+    const leaseLive = !!cur.lease && cur.lease.until > now && !!lessee && !lessee.archived;
+    // Claimable if EITHER:
+    //   - it's a fresh 'todo' with no live lease; OR
+    //   - it's 'doing' but its lease is dead/expired (a crashed or closed worker) —
+    //     reclaiming it here is what stops a dead PTY stranding the card forever.
+    // A 'doing' card with a LIVE lease, or a blocked/done card, is never claimable.
+    const claimable = (cur.status === 'todo' && !leaseLive)
+      || (cur.status === 'doing' && !!cur.lease && !leaseLive);
+    if (!claimable) return { ok: false, reason: 'not-claimable' };
+    const leaseMs = Math.max(30_000, opts.leaseMs ?? 15 * 60_000);
+    const next: HiveTask = {
+      ...cur,
+      status: 'doing',
+      assignee: agentId,
+      rev: rev + 1,
+      lease: { agentId, at: now, until: now + leaseMs }
+    };
+    tasks[i] = next;
+    this.writeTasks(tasks);
+    this.appendLog({ kind: 'task_claim', taskId, agentId, rev: next.rev });
+    return { ok: true, task: next };
+  }
+
+  /** Revision-checked partial update of a single card (status/result/lease/etc.).
+   *  Rejects a stale `expectRev`. Bumps rev + rewrites atomically. Clearing the lease
+   *  (e.g. on done/blocked) is done by passing `lease: null`. */
+  patchTask(
+    taskId: string,
+    patch: Partial<HiveTask>,
+    opts: { expectRev?: number } = {}
+  ): { ok: true; task: HiveTask } | { ok: false; reason: 'missing' | 'stale-rev' } {
+    const tasks = this.readTaskList();
+    const i = tasks.findIndex((t) => t.id === taskId);
+    if (i < 0) return { ok: false, reason: 'missing' };
+    const cur = tasks[i];
+    const rev = cur.rev ?? 0;
+    if (opts.expectRev !== undefined && opts.expectRev !== rev) return { ok: false, reason: 'stale-rev' };
+    const next: HiveTask = { ...cur, ...patch, id: cur.id, rev: rev + 1 };
+    tasks[i] = next;
+    this.writeTasks(tasks);
+    this.appendLog({ kind: 'task_patch', taskId, rev: next.rev });
+    return { ok: true, task: next };
+  }
+
+  /** Reclaim cards whose lease expired or whose lessee is dead/archived — a
+   *  dispatcher-sweep helper so a crashed worker never strands a 'doing' card. Returns
+   *  the ids reset back to 'todo'. Idempotent + safe to call on a timer. */
+  reapExpiredLeases(): string[] {
+    const tasks = this.readTaskList();
+    const now = Date.now();
+    const reg = this.registry();
+    const reset: string[] = [];
+    for (const t of tasks) {
+      if (t.status !== 'doing' || !t.lease) continue;
+      const lessee = reg.agents[t.lease.agentId];
+      const dead = !lessee || lessee.archived;
+      const expired = t.lease.until <= now;
+      if (dead || expired) {
+        t.status = 'todo';
+        t.lease = null;
+        t.rev = (t.rev ?? 0) + 1;
+        reset.push(t.id);
+      }
+    }
+    if (reset.length) {
+      this.writeTasks(tasks);
+      this.appendLog({ kind: 'task_reap', ids: reset.join(',') });
+    }
+    return reset;
+  }
+
+  /** Deterministic upsert of a task by id — the meeting-filing primitive that stops a
+   *  re-file from duplicating action items. If a card with `task.id` exists it is
+   *  patched in place (preserving status/assignee the team may have changed); else it
+   *  is appended. Returns whether it inserted or updated. */
+  upsertTask(task: HiveTask): { inserted: boolean } {
+    const tasks = this.readTaskList();
+    const i = tasks.findIndex((t) => t.id === task.id);
+    if (i < 0) {
+      tasks.push({ ...task, rev: task.rev ?? 0 });
+      this.writeTasks(tasks);
+      return { inserted: true };
+    }
+    // Preserve human/team-driven progression. A card already in flight (doing/blocked/
+    // done) has OPERATIONAL fields the team owns — status, assignee, lease, createdAt.
+    // A re-file must NOT touch those (or we get contradictions like status:doing,
+    // assignee:dwight, lease.agentId:kevin). Only refresh the meeting-derived METADATA
+    // (title/description/due/rawOwner/source/projectId). A fresh 'todo' card is fully
+    // replaceable (nobody's working it yet).
+    const cur = tasks[i];
+    const inFlight = cur.status === 'done' || cur.status === 'doing' || cur.status === 'blocked';
+    if (inFlight) {
+      tasks[i] = {
+        ...cur,
+        // meeting metadata only — operational fields (status/assignee/lease/createdAt) kept
+        title: task.title ?? cur.title,
+        description: task.description ?? cur.description,
+        due: task.due ?? cur.due,
+        rawOwner: task.rawOwner ?? cur.rawOwner,
+        projectId: task.projectId ?? cur.projectId,
+        source: task.source ?? cur.source,
+        rev: (cur.rev ?? 0) + 1
+      };
+    } else {
+      tasks[i] = {
+        ...cur,
+        ...task,
+        status: task.status,
+        assignee: task.assignee ?? cur.assignee,
+        createdAt: cur.createdAt, // never rewrite the original creation time
+        rev: (cur.rev ?? 0) + 1
+      };
+    }
+    this.writeTasks(tasks);
+    return { inserted: false };
   }
   memory(id: string): string {
     const p = join(this.agentDir(id), 'memory.md');
@@ -1945,13 +2371,18 @@ The harness fills in \`id\`, \`from\`, \`hops\`, and timestamps.
 ## Rules of the road
 - Only \`request\`, \`query\`, and \`propose\` expect a reply. \`inform\` and \`done\` are terminal —
   don't reply to them, or two agents will loop forever.
-- For anything ambiguous, cross-cutting, or needing sign-off, message \`god\` — the
-  god agent clarifies answers for you so you rarely need the human directly.
-- There is NO separate human-approval queue. Human-in-the-loop is native to Claude
-  Code: a tool you run that needs permission prompts in your own session (the human
-  can approve it remotely from their phone via \`/remote-control\`). If you genuinely
-  need a human decision, raise it with \`god\` (a message \`"to": "human"\` is routed to
-  the god/orchestrator, the human's proxy on the floor).
+- ESCALATION LADDER — escalate ONE rung at a time; don't jump to the top:
+  1. \`"to": "manager"\` (or \`"escalate"\`) → the harness routes to YOUR project's
+     manager first (project.primaryManagerId). If you belong to no project, it falls
+     back to your \`reportsTo\`, then \`god\`.
+  2. If your manager can't resolve it, THEY re-escalate to \`god\` (Michael).
+  3. \`"to": "god"\` → the orchestrator, for routine cross-cutting coordination/sign-off.
+  4. \`"to": "human"\` → a REAL, terminal human decision (Joseph). Use ONLY for things
+     only the human can settle: approving a merge/deploy, spending money, a
+     destructive/irreversible action, or product intent. It is NOT a synonym for god —
+     it lands on the human's ASK-ME board, not in god's inbox.
+- Tool-permission prompts remain native to Claude Code (approvable remotely via
+  \`/remote-control\`); the ladder above is for delegated decisions, not per-tool gating.
 - \`board.md\` is the shared plan. Don't edit it directly — \`propose\` changes to \`god\`,
   who is its sole scribe.
 - Re-reading a message you already moved to \`.done/\` is a no-op. Don't reprocess.

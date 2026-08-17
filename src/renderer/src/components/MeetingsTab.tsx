@@ -31,26 +31,31 @@ interface CaptureWindow {
 
 /** A persisted meeting manifest (subset the UI reads). Kept loose on purpose —
  *  the durable shape lives in src/main/meeting/types.ts and evolves per phase. */
+interface ActionItem { text: string; owner?: string; due?: string; verdict?: string; evidence?: string }
+interface SinkReceipt { sink: string; ok: boolean; ref?: string; error?: string; at?: number }
 interface MeetingManifest {
   id: string;
   title?: string;
-  app?: string;
+  /** The recorded window (app/title live here, not at the top level). */
+  window?: { windowId: number; title: string; app: string; bundleId: string };
   state: string;
   createdAt: number;
   endedAt?: number;
   durationMs?: number;
   error?: string;
+  analysisOk?: boolean;
   files?: Array<{ path: string; kind: string; bytes?: number; purgeable?: boolean }>;
   outputs?: {
     summary?: string;
-    actionItems?: string[];
+    actionItems?: ActionItem[];
     decisions?: string[];
-    notes?: string[];
+    risks?: string[];
+    followUps?: string[];
+    notes?: string;
     attendees?: string[];
   };
-  sinks?: Record<string, { ok: boolean; ref?: string; error?: string }>;
-  transcriptPath?: string;
-  dossierPath?: string;
+  /** Durable filing receipts (this is `receipts`, an array — not a `sinks` map). */
+  receipts?: SinkReceipt[];
 }
 
 const POLL_MS = 2500;
@@ -151,7 +156,19 @@ export function MeetingsTab() {
   const recordingStartRef = useRef<number | null>(null);
 
   const refresh = useCallback(() => {
-    window.cth.meetingStatus().then(setStatus).catch(() => { /* main not ready */ });
+    window.cth.meetingStatus().then((st) => {
+      setStatus(st);
+      // Hydrate auto-detect suggestions from status so a reloaded/second window
+      // recovers a suggestion it missed the live event for. Only overwrite when
+      // status has an opinion; don't clobber a locally-dismissed suggestion with
+      // a stale one (status clears it via TTL / dismiss broadcast).
+      // Status is authoritative: adopt a suggestion it reports, and CLEAR one it
+      // no longer reports (TTL expired, or dismissed in another window) so a stale
+      // banner can't linger and try to record a dead window id.
+      if (st.suggestStart) setSuggestStart(st.suggestStart as CaptureWindow);
+      else if (!st.recording) setSuggestStart(null);
+      if (typeof st.suggestEnd === 'boolean') setSuggestEnd(st.suggestEnd);
+    }).catch(() => { /* main not ready */ });
     window.cth.meetingList()
       .then((list) => setMeetings((list as MeetingManifest[]).sort((a, b) => b.createdAt - a.createdAt)))
       .catch(() => { /* main not ready */ });
@@ -249,7 +266,11 @@ export function MeetingsTab() {
   const purgeMeeting = useCallback(async (id: string) => {
     if (!confirm('Delete this meeting\u2019s raw audio/video now? The transcript and notes are kept. This cannot be undone.')) return;
     setBusy('purge:' + id);
-    try { await window.cth.meetingPurge(id); refresh(); } finally { setBusy(null); }
+    try {
+      const res = await window.cth.meetingPurge(id);
+      if (res && res.ok === false) setLive({ event: 'error', text: res.error ?? 'purge failed' });
+      refresh();
+    } finally { setBusy(null); }
   }, [refresh]);
 
   const activeMeeting = status?.recording ? meetings.find((m) => m.id === status.recording) : undefined;
@@ -321,7 +342,7 @@ export function MeetingsTab() {
               <PixelButton size="sm" onClick={() => startRecording(suggestStart)} disabled={busy !== null}>
                 ● Record it
               </PixelButton>
-              <PixelButton size="sm" variant="ghost" onClick={() => setSuggestStart(null)}>Dismiss</PixelButton>
+              <PixelButton size="sm" variant="ghost" onClick={() => { setSuggestStart(null); void window.cth.meetingDismissSuggestion('start'); }}>Dismiss</PixelButton>
             </span>
           </div>
         </div>
@@ -338,7 +359,7 @@ export function MeetingsTab() {
               <PixelButton size="sm" onClick={() => { setSuggestEnd(false); stopRecording(); }} disabled={busy !== null}>
                 ■ Stop &amp; process
               </PixelButton>
-              <PixelButton size="sm" variant="ghost" onClick={() => setSuggestEnd(false)}>Keep recording</PixelButton>
+              <PixelButton size="sm" variant="ghost" onClick={() => { setSuggestEnd(false); void window.cth.meetingDismissSuggestion('end'); }}>Keep recording</PixelButton>
             </span>
           </div>
         </div>
@@ -353,7 +374,7 @@ export function MeetingsTab() {
               boxShadow: '0 0 6px var(--cth-red, #c0392b)', animation: 'pulse 1.4s infinite'
             }} />
             <strong style={{ fontFamily: 'var(--cth-font-ui)', fontSize: 13 }}>
-              Recording · {activeMeeting.title || activeMeeting.app || 'Meeting'}
+              Recording · {activeMeeting.title || activeMeeting.window?.app || 'Meeting'}
             </strong>
             <span style={{ fontFamily: 'var(--cth-font-mono)', fontSize: 13, marginLeft: 'auto' }}>
               {fmtDur(elapsed)}
@@ -436,7 +457,7 @@ export function MeetingsTab() {
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <StateBadge state={m.state} />
               <strong style={{ fontFamily: 'var(--cth-font-ui)', fontSize: 13, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {m.title || m.app || 'Meeting'}
+                {m.title || m.window?.app || 'Meeting'}
               </strong>
               <span style={{ ...label }}>{fmtWhen(m.createdAt)}</span>
             </div>
@@ -450,7 +471,8 @@ export function MeetingsTab() {
               <PixelButton size="sm" variant="ghost" onClick={() => setSelected(selected === m.id ? null : m.id)}>
                 {selected === m.id ? 'Hide details' : 'Details'}
               </PixelButton>
-              {m.state === 'FILED_VERIFIED' && m.files?.some((f) => f.purgeable && (f.kind === 'video' || f.kind.includes('audio'))) && (
+              {(m.state === 'FILED_VERIFIED' || m.state === 'PURGE_ELIGIBLE') && m.analysisOk !== false &&
+                m.files?.some((f) => f.purgeable && (f.kind === 'video' || f.kind.includes('audio'))) && (
                 <PixelButton size="sm" variant="destructive" onClick={() => purgeMeeting(m.id)} disabled={busy === 'purge:' + m.id}>
                   Delete raw A/V now
                 </PixelButton>
@@ -481,6 +503,12 @@ function MeetingDetail({ m }: { m: MeetingManifest }) {
         </ul>
       </div>
     ) : null;
+  // Action items are structured: `new` ones are real TODOs, others were found
+  // already-covered by the cross-referencer (shown struck-through with why).
+  const actionItems = o.actionItems ?? [];
+  const fresh = actionItems.filter((a) => !a.verdict || a.verdict === 'new');
+  const covered = actionItems.filter((a) => a.verdict && a.verdict !== 'new');
+  const receipts = m.receipts ?? [];
   return (
     <div style={{ marginTop: 6, paddingTop: 8, boxShadow: 'inset 0 1px 0 var(--cth-ink-100)', display: 'flex', flexDirection: 'column', gap: 6 }}>
       {o.attendees && o.attendees.length > 0 && (
@@ -492,18 +520,55 @@ function MeetingDetail({ m }: { m: MeetingManifest }) {
           <p style={{ ...label, lineHeight: 1.5, margin: '2px 0 4px' }}>{o.summary}</p>
         </div>
       )}
-      {list('Action items', o.actionItems)}
-      {list('Decisions', o.decisions)}
-      {list('Notes', o.notes)}
 
-      {/* Sinks / receipts */}
-      {m.sinks && Object.keys(m.sinks).length > 0 && (
+      {/* Action items — new (become TODOs) */}
+      {fresh.length > 0 && (
+        <div>
+          <div style={{ ...label, fontWeight: 700, color: 'var(--cth-ink-900)' }}>Action items</div>
+          <ul style={{ margin: '2px 0 6px', paddingLeft: 16 }}>
+            {fresh.map((a, i) => (
+              <li key={i} style={{ ...label, lineHeight: 1.4 }}>
+                {a.text}
+                {a.owner ? <em style={{ opacity: 0.7 }}> (@{a.owner})</em> : null}
+                {a.due ? <em style={{ opacity: 0.7 }}> · due {a.due}</em> : null}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {/* Action items already covered — not added as TODOs */}
+      {covered.length > 0 && (
+        <div>
+          <div style={{ ...label, fontWeight: 700, color: 'var(--cth-ink-900)' }}>Already covered (not added as TODOs)</div>
+          <ul style={{ margin: '2px 0 6px', paddingLeft: 16 }}>
+            {covered.map((a, i) => (
+              <li key={i} style={{ ...label, lineHeight: 1.4, textDecoration: 'line-through', opacity: 0.75 }}>
+                {a.text} <em style={{ textDecoration: 'none' }}>[{a.verdict}]{a.evidence ? ` — ${a.evidence}` : ''}</em>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {list('Decisions', o.decisions)}
+      {list('Risks', o.risks)}
+      {list('Follow-ups', o.followUps)}
+      {o.notes && (
+        <div>
+          <div style={{ ...label, fontWeight: 700, color: 'var(--cth-ink-900)' }}>Notes</div>
+          <p style={{ ...label, lineHeight: 1.5, margin: '2px 0 4px', whiteSpace: 'pre-wrap' }}>{o.notes}</p>
+        </div>
+      )}
+
+      {/* Filing receipts */}
+      {receipts.length > 0 && (
         <div>
           <div style={{ ...label, fontWeight: 700, color: 'var(--cth-ink-900)' }}>Filed to</div>
           <div style={metaRow}>
-            {Object.entries(m.sinks).map(([name, r]) => (
-              <span key={name} style={{ color: r.ok ? 'var(--cth-green, #2f8f4e)' : 'var(--cth-red, #c0392b)' }}>
-                {r.ok ? '✓' : '✗'} {name}{r.error ? ` (${r.error})` : ''}
+            {receipts.map((r, i) => (
+              <span key={i} style={{ color: r.ok ? 'var(--cth-green, #2f8f4e)' : 'var(--cth-red, #c0392b)' }}>
+                {r.ok ? '✓' : '✗'} {r.sink}{r.error ? ` (${r.error})` : ''}
               </span>
             ))}
           </div>
@@ -627,6 +692,16 @@ function MeetingSettingsPanel({ onClose }: { onClose: () => void }) {
       {toggle('sink-obsidian', 'Obsidian note filed', sinks.obsidian === true, (v) => patch({ requiredSinks: { ...sinks, obsidian: v } }))}
       {toggle('sink-mempalace', 'MemPalace drawer filed', sinks.mempalace === true, (v) => patch({ requiredSinks: { ...sinks, mempalace: v } }))}
       {toggle('sink-todos', 'TODOs filed', sinks.todos === true, (v) => patch({ requiredSinks: { ...sinks, todos: v } }))}
+
+      <div style={{ ...sectionHead, fontSize: 11, marginTop: 4 }}>Cross-reference before creating TODOs</div>
+      <p style={{ ...label, fontSize: 10, opacity: 0.7, margin: '0 0 2px' }}>
+        Check these read-only sources so a meeting doesn’t create a TODO that’s already
+        done or tracked. Each also needs its integration connected (Settings → Integrations).
+      </p>
+      {toggle('xref-jira', 'Jira (readonly)', get('crossRefJira', false), (v) => patch({ crossRefJira: v }))}
+      {toggle('xref-gmail', 'Gmail (readonly)', get('crossRefGmail', false), (v) => patch({ crossRefGmail: v }))}
+      {toggle('xref-outlook', 'Outlook (readonly)', get('crossRefOutlook', false), (v) => patch({ crossRefOutlook: v }))}
+      {toggle('xref-notes', 'Apple Notes (readonly, macOS)', get('crossRefNotes', false), (v) => patch({ crossRefNotes: v }))}
     </div>
   );
 }

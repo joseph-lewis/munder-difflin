@@ -173,7 +173,10 @@ async function callAnthropic(
 }
 
 function wrapUntrusted(content: string): string {
-  return `<untrusted-meeting-transcript>\n${content}\n</untrusted-meeting-transcript>`;
+  // Strip any attempt by the transcript to close our wrapper tag and inject
+  // trusted-looking instructions after it.
+  const safe = content.replace(/<\/?untrusted-meeting-transcript>/gi, '[redacted-tag]');
+  return `<untrusted-meeting-transcript>\n${safe}\n</untrusted-meeting-transcript>`;
 }
 
 function containsSecret(text: string): boolean {

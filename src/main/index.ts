@@ -9,6 +9,7 @@ import { randomBytes, createHash, timingSafeEqual } from 'node:crypto';
 import { join, resolve, sep, basename, dirname } from 'node:path';
 import { request as httpsRequest } from 'node:https';
 import { PtyManager, type SpawnOptions } from './pty';
+import { applyAgentCredGuard } from './agentEnvGuard';
 import { resolveCommand as resolveCliCommand } from './shellEnv';
 import { initAutoUpdater } from './updater';
 import { RealtimeFloorWatcher } from './realtimeFloorWatcher';
@@ -32,6 +33,11 @@ import { MeetingManager } from './meeting';
 import type { MeetingSettings } from './meeting/types';
 import { analyzeMeeting, ALL_ANGLES, type AngleAssignment } from './meeting/analyze';
 import { crossReference, codebaseSource, mempalaceSource } from './meeting/crossref';
+import { jiraSource, type JiraRecordLite } from './meeting/jira';
+import { gmailSource, outlookSource, type EmailRecordLite } from './meeting/email';
+import { appleNotesSource } from './meeting/appleNotes';
+import { fileMemoryAngles } from './meeting/memory';
+import { resolveOwner, resolveMeetingProject, type ResolvableAgent, type ResolvableProject } from './meeting/resolve';
 import { MemoryReflector, type ReflectSettings } from './reflect';
 import { PersistStore } from './db';
 import { readAgentUsage, readContextTokens, seedSessionTranscript, resolveSessionCwd } from './transcript';
@@ -175,11 +181,25 @@ async function enableCodexRemoteForSpawn(
     }
 
     const socket = join(alias, CODEX_REMOTE_SOCKET_RELATIVE);
-    const env: NodeJS.ProcessEnv = {
+    let env: NodeJS.ProcessEnv = {
       ...process.env,
       ...(opts.env ?? {}),
       CODEX_HOME: alias
     };
+    // Apply the same GitHub credential suppression as the agent PTY: the codex
+    // remote daemon is an agent-associated subprocess and would otherwise inherit
+    // the user's live GH_TOKEN/SSH_AUTH_SOCK/etc. HOME (and CODEX_HOME, set above)
+    // are preserved so provider auth still works. (Codex-review follow-up.)
+    const daemonHive = opts.env?.HIVE_ROOT;
+    if (daemonHive) {
+      try {
+        env = applyAgentCredGuard(env, daemonHive, agentId, opts.env?.AGENT_NAME).env;
+        env.CODEX_HOME = alias; // guard doesn't touch CODEX_HOME, but be explicit
+      } catch (e) {
+        console.error('[codex-remote] cred guard failed; minimal scrub:', e);
+        for (const k of ['GH_TOKEN', 'GITHUB_TOKEN', 'SSH_AUTH_SOCK', 'GIT_ASKPASS', 'SSH_ASKPASS', 'GIT_SSH_COMMAND']) delete env[k];
+      }
+    }
     // shellEnv's resolver mirrors PtyManager's (which is private + returns
     // {path, found}); the daemon just needs the best executable path.
     const executable = resolveCliCommand(opts.command);
@@ -300,7 +320,10 @@ function meetingSettings(): MeetingSettings {
     obsidianFolder: m.obsidianFolder || 'Meetings',
     meLabel: m.meLabel || 'Me',
     processingAgentIds: Array.isArray(m.processingAgentIds) ? m.processingAgentIds : [],
-    autoDetect: m.autoDetect === true
+    // Auto-detect defaults ON: once the recorder is enabled, we want the office to
+    // NOTICE a meeting starting and offer to record it (confirm-first — it only
+    // suggests, never records silently). Explicit `false` still disables it.
+    autoDetect: m.autoDetect !== false
   };
 }
 /** Resolve the endpoint URL + wire + key for an 'http' analysis angle provider. */
@@ -328,19 +351,21 @@ function resolveHttpProvider(provider: string): { wire: 'openai' | 'anthropic'; 
 /** Build the per-angle analysis assignments from config. Defaults to running
  *  every angle on the local Claude Code CLI (no API key needed) when the user
  *  hasn't customised assignments. */
-function buildAnalysisAssignments(cwd: string): AngleAssignment[] {
+function buildAnalysisAssignments(): AngleAssignment[] {
   const cfg = readConfig();
   const custom = cfg.meeting?.analysisAngles;
   const command = buildClaudeCommand();
-  const env = memory.env(); // shared MemPalace env so passes can recall context
+  // NOTE: claude-cli angles run in an isolated temp cwd created per-pass inside
+  // analyze.ts (no repo, no MCP, no MemPalace env) because the transcript is
+  // untrusted. We deliberately do NOT hand them the harness home or memory env.
   const claudeModel = cfg.defaultModel || 'claude-sonnet-4-6';
   if (!custom || custom.length === 0) {
-    return ALL_ANGLES.map((angle) => ({ angle, backend: 'claude-cli' as const, model: claudeModel, command, cwd, env }));
+    return ALL_ANGLES.map((angle) => ({ angle, backend: 'claude-cli' as const, model: claudeModel, command }));
   }
   const out: AngleAssignment[] = [];
   for (const a of custom) {
     if (a.backend === 'claude-cli') {
-      out.push({ angle: a.angle, backend: 'claude-cli', model: a.model || claudeModel, command, cwd, env });
+      out.push({ angle: a.angle, backend: 'claude-cli', model: a.model || claudeModel, command });
     } else {
       const p = resolveHttpProvider(a.provider || 'openai');
       if (!p || !p.apiKey) continue; // skip an http angle with no key rather than fail
@@ -356,17 +381,143 @@ function buildClaudeCommand(): string {
   return (readConfig().defaultCommand ?? 'claude').trim() || 'claude';
 }
 
+/** Only these local hostnames may receive a full meeting transcript (SSRF guard
+ *  for the 'ollama' provider). No public/LAN hosts — the point of a local model
+ *  is that the transcript never leaves the machine. */
+function isLoopbackBaseUrl(url: string): boolean {
+  try {
+    const u = new URL(url);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    const h = u.hostname.toLowerCase();
+    return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]';
+  } catch { return false; }
+}
+
+/** Schema-allowlist the renderer-editable meeting settings. Rejects unknown
+ *  keys, coerces types, and constrains the SSRF-sensitive `localLlmBaseUrl` to a
+ *  loopback address. Prevents a compromised renderer from redirecting transcript
+ *  egress or injecting arbitrary config through this generic setter. */
+function sanitizeMeetingSettings(
+  patch: Record<string, unknown>
+): { ok: true; value: Record<string, unknown> } | { ok: false; error: string } {
+  const out: Record<string, unknown> = {};
+  const bools = ['enabled', 'autoDetect', 'purgeAvAfterFiling',
+    'crossRefJira', 'crossRefGmail', 'crossRefOutlook', 'crossRefNotes'];
+  for (const k of bools) if (k in patch) out[k] = patch[k] === true;
+  // Integration-record id overrides — slug-shaped, bounded.
+  for (const k of ['jiraIntegrationId', 'gmailIntegrationId', 'outlookIntegrationId']) {
+    if (k in patch) {
+      if (typeof patch[k] !== 'string' || !/^[a-z0-9][a-z0-9-]{0,39}$/.test(patch[k] as string)) return { ok: false, error: `invalid ${k}` };
+      out[k] = patch[k];
+    }
+  }
+  if ('purgeGraceMs' in patch) {
+    const n = Number(patch.purgeGraceMs);
+    if (!Number.isFinite(n) || n < 0 || n > 86_400_000) return { ok: false, error: 'invalid purgeGraceMs' };
+    out.purgeGraceMs = Math.floor(n);
+  }
+  if ('whisperModel' in patch) {
+    const allowed = ['tiny.en', 'base.en', 'small.en', 'medium.en', 'large-v3', 'tiny', 'base', 'small', 'medium'];
+    if (typeof patch.whisperModel !== 'string' || !allowed.includes(patch.whisperModel)) return { ok: false, error: 'invalid whisperModel' };
+    out.whisperModel = patch.whisperModel;
+  }
+  for (const k of ['meLabel', 'obsidianFolder']) {
+    if (k in patch) {
+      if (typeof patch[k] !== 'string' || (patch[k] as string).length > 120) return { ok: false, error: `invalid ${k}` };
+      out[k] = patch[k];
+    }
+  }
+  if ('requiredSinks' in patch && patch.requiredSinks && typeof patch.requiredSinks === 'object') {
+    const rs = patch.requiredSinks as Record<string, unknown>;
+    out.requiredSinks = {
+      obsidian: rs.obsidian === true, todos: rs.todos === true,
+      mempalace: rs.mempalace === true, localDossier: rs.localDossier !== false
+    };
+  }
+  if ('crossRefRepoPaths' in patch) {
+    if (!Array.isArray(patch.crossRefRepoPaths)) return { ok: false, error: 'invalid crossRefRepoPaths' };
+    out.crossRefRepoPaths = patch.crossRefRepoPaths.filter((x): x is string => typeof x === 'string').slice(0, 50);
+  }
+  if ('localLlmBaseUrl' in patch) {
+    const u = patch.localLlmBaseUrl;
+    if (typeof u !== 'string' || !isLoopbackBaseUrl(u)) return { ok: false, error: 'localLlmBaseUrl must be a loopback (localhost/127.0.0.1) URL' };
+    out.localLlmBaseUrl = u;
+  }
+  if ('analysisAngles' in patch) {
+    if (!Array.isArray(patch.analysisAngles)) return { ok: false, error: 'invalid analysisAngles' };
+    const angles = new Set(['summary', 'action-items', 'decisions', 'risks', 'follow-ups', 'knowledge']);
+    const backends = new Set(['claude-cli', 'http']);
+    const providers = new Set(['openai', 'anthropic', 'openrouter', 'groq', 'ollama']);
+    const clean: Array<Record<string, unknown>> = [];
+    for (const a of patch.analysisAngles) {
+      if (!a || typeof a !== 'object') return { ok: false, error: 'invalid angle entry' };
+      const e = a as Record<string, unknown>;
+      if (!angles.has(String(e.angle)) || !backends.has(String(e.backend))) return { ok: false, error: 'invalid angle/backend' };
+      if (typeof e.model !== 'string' || e.model.length > 120) return { ok: false, error: 'invalid angle model' };
+      if (e.backend === 'http' && !providers.has(String(e.provider))) return { ok: false, error: 'invalid angle provider' };
+      clean.push({ angle: e.angle, backend: e.backend, model: e.model, provider: e.provider });
+    }
+    out.analysisAngles = clean;
+  }
+  // processingAgentIds (hive roster ids) — string array, bounded.
+  if ('processingAgentIds' in patch) {
+    if (!Array.isArray(patch.processingAgentIds)) return { ok: false, error: 'invalid processingAgentIds' };
+    out.processingAgentIds = patch.processingAgentIds.filter((x): x is string => typeof x === 'string').slice(0, 50);
+  }
+  // obsidianVaultPath is set only via the native folder picker (meeting:pickVault),
+  // never through this generic setter — reject it here.
+  if ('obsidianVaultPath' in patch) return { ok: false, error: 'obsidianVaultPath is set via the folder picker' };
+  return { ok: true, value: out };
+}
+
 const meeting = new MeetingManager({
   getHome: () => readConfig().harnessHome,
   getSettings: meetingSettings,
   getSidecarPath: meetingSidecarPath,
+  // Resolve the meeting's project + note-taker agents at record start (snapshotted
+  // onto the manifest). Note-takers = the resolved project's PM + its members, so the
+  // office viz gathers the RELEVANT employees. Conservative: an unresolved project
+  // yields no note-takers (renderer falls back to available agents).
+  resolveProfile: (win) => {
+    try {
+      const cfg = readConfig();
+      const projSnaps: ResolvableProject[] = (cfg.projects ?? []).map((p) => ({
+        id: p.id, name: p.name,
+        aliases: [p.githubRepo ?? '', p.repoRoot ? p.repoRoot.split('/').pop() ?? '' : ''].filter(Boolean),
+        primaryManagerId: p.primaryManagerId ?? null
+      }));
+      const proj = resolveMeetingProject(
+        { windowApp: win.app, windowTitle: win.title, title: win.meetingTitle },
+        projSnaps
+      );
+      const reg = hive.registry();
+      let noteTakerIds: string[] = [];
+      if (proj.projectId) {
+        // The project's PM + every roster agent that belongs to this project (and is
+        // live). Deduped, PM first. Skip the god (Michael doesn't take notes).
+        const pm = projSnaps.find((p) => p.id === proj.projectId)?.primaryManagerId ?? null;
+        const members = Object.values(reg.agents)
+          .filter((a) => !a.archived && !a.isGod && (a.projects ?? []).includes(proj.projectId as string))
+          .map((a) => a.id);
+        noteTakerIds = [...new Set([...(pm ? [pm] : []), ...members])];
+      }
+      return {
+        agentIds: [],
+        projectId: proj.projectId,
+        projectMethod: proj.method,
+        noteTakerIds
+      };
+    } catch {
+      return null;
+    }
+  },
   // Multi-agent analysis: dispatch each angle to its assigned model (Claude CLI
   // by default; GPT/Codex/Anthropic/Ollama per config), then merge. The
   // transcript is treated as untrusted input inside analyzeMeeting.
   summarize: async (transcript: string) => {
     const home = readConfig().harnessHome;
     if (!home) return null;
-    const assignments = buildAnalysisAssignments(home);
+    const assignments = buildAnalysisAssignments();
     if (assignments.length === 0) return null;
     const meLabel = meetingSettings().meLabel || 'Me';
     const res = await analyzeMeeting({ transcript, meLabel, assignments });
@@ -376,23 +527,63 @@ const meeting = new MeetingManager({
     // configured repos) + MemPalace semantic memory. (Jira/email/Notes join in
     // Phase I.) Items classified `new` stay as TODOs; the rest get an annotation
     // so the dossier shows they're already covered, with evidence.
-    let actionItems = res.actionItems ?? [];
+    // Keep the verdict STRUCTURED (not inline text). `new` items are real TODOs;
+    // covered items keep their verdict + evidence for display but are NOT handed
+    // to the task sink. `due` is preserved.
+    let actionItems: Array<{ text: string; owner?: string; due?: string; verdict?: string }> =
+      (res.actionItems ?? []).map((a) => ({ text: a.text, owner: a.owner, due: a.due, verdict: 'new' }));
     try {
-      const repoPaths = readConfig().meeting?.crossRefRepoPaths ?? [];
+      const mcfg = readConfig().meeting ?? {};
+      const repoPaths = mcfg.crossRefRepoPaths ?? [];
+      // Resolve an *enabled* integration record by id for the readonly sources.
+      // A record is only accepted if it uses a token-bearing auth type (bearer/
+      // header) with a stored secret — so a mis-typed or none-auth record can't
+      // silently become a target. Host pinning lives in each source module.
+      const enabledRecord = (id: string): (JiraRecordLite & EmailRecordLite) | undefined => {
+        const r = integrations.getRecord(id);
+        if (!r || !r.enabled) return undefined;
+        if (r.authType !== 'bearer' && r.authType !== 'header') return undefined;
+        if (!r.secretRef || !integrations.hasSecret(r.secretRef)) return undefined;
+        return { id: r.id, baseUrl: r.baseUrl, authType: r.authType, authHeader: r.authHeader, secretRef: r.secretRef, enabled: r.enabled };
+      };
+      const jiraRec = enabledRecord(mcfg.jiraIntegrationId || 'jira');
+      const gmailRec = enabledRecord(mcfg.gmailIntegrationId || 'gmail');
+      const outlookRec = enabledRecord(mcfg.outlookIntegrationId || 'outlook');
       const sources = [
         codebaseSource(repoPaths),
-        mempalaceSource((q) => memory.search(q).then((r) => ({ ok: r.ok, output: r.output })))
+        mempalaceSource((q) => memory.search(q).then((r) => ({ ok: r.ok, output: r.output }))),
+        jiraSource({ getRecord: () => jiraRec, getSecret: integrations.getSecret }, mcfg.crossRefJira === true && !!jiraRec),
+        gmailSource({ getRecord: () => gmailRec, getSecret: integrations.getSecret }, mcfg.crossRefGmail === true && !!gmailRec),
+        outlookSource({ getRecord: () => outlookRec, getSecret: integrations.getSecret }, mcfg.crossRefOutlook === true && !!outlookRec),
+        appleNotesSource(mcfg.crossRefNotes === true)
       ];
-      const xref = await crossReference(actionItems.map((a) => ({ text: a.text, owner: a.owner })), sources);
-      actionItems = xref.map((r) => {
-        if (r.verdict === 'new') return { text: r.text, owner: r.owner };
-        const why = r.evidence.map((e) => e.detail).join('; ');
-        // Annotate non-new items inline so the dossier surfaces "already covered".
-        return { text: `${r.text}  _[${r.verdict}${why ? `: ${why}` : ''}]_`, owner: r.owner };
-      });
+      // Bound the fan-out: a transcript could yield many action items, each hitting
+      // every source. Cap the number we cross-reference (the rest stay `new`).
+      const MAX_XREF_ITEMS = 40;
+      const candidates = (res.actionItems ?? []).map((a) => ({ text: a.text, owner: a.owner, due: a.due }));
+      const toCheck = candidates.slice(0, MAX_XREF_ITEMS);
+      const overflow = candidates.slice(MAX_XREF_ITEMS);
+      const xref = [
+        ...(await crossReference(toCheck, sources)),
+        ...overflow.map((a) => ({ text: a.text, owner: a.owner, due: a.due, verdict: 'new' as const, evidence: [] }))
+      ];
+      actionItems = xref.map((r) => ({
+        text: r.text,
+        owner: r.owner,
+        due: r.due,
+        verdict: r.verdict,
+        evidence: r.evidence.map((e) => e.detail).join('; ') || undefined
+      }));
     } catch {
-      // Cross-ref is best-effort; on any failure keep the raw action items.
+      // Cross-ref is best-effort; on any failure keep the raw action items as new.
     }
+
+    // Analysis is "ok" if at least one angle produced usable output. A summary,
+    // any action items, decisions, risks, follow-ups, or notes all count.
+    const producedSomething =
+      !!res.summary || (res.actionItems?.length ?? 0) > 0 || (res.decisions?.length ?? 0) > 0 ||
+      (res.risks?.length ?? 0) > 0 || (res.followUps?.length ?? 0) > 0 || !!res.notes ||
+      res.provenance.some((p) => p.ok);
 
     return {
       summary: res.summary,
@@ -401,10 +592,94 @@ const meeting = new MeetingManager({
       risks: res.risks,
       followUps: res.followUps,
       notes: res.notes,
-      attendees: res.attendees
+      attendees: res.attendees,
+      ok: producedSomething
     };
+  },
+  // Multi-angle memory filing: mine the meeting dir into MemPalace + write fresh
+  // action items into the hive task ledger. Returns receipts for the purge gate.
+  fileMemory: async (input) => {
+    return fileMemoryAngles(
+      {
+        mineDir: (dir, wing) => memory.mineDir(dir, wing),
+        addHiveTasks: (tasks) => {
+          if (!hive.enabled()) return { ok: false, error: 'hive disabled' };
+          try {
+            const now = new Date().toISOString();
+            const cfg = readConfig();
+            // Snapshot the live roster + projects ONCE for resolution.
+            const reg = hive.registry();
+            const agents: ResolvableAgent[] = Object.values(reg.agents).map((a) => ({
+              id: a.id, name: a.name, orgRole: a.orgRole, projects: a.projects, archived: a.archived
+            }));
+            const projSnaps: ResolvableProject[] = (cfg.projects ?? []).map((p) => ({
+              id: p.id, name: p.name, aliases: [p.githubRepo ?? '', p.repoRoot ? p.repoRoot.split('/').pop() ?? '' : ''].filter(Boolean), primaryManagerId: p.primaryManagerId ?? null
+            }));
+            // Resolve the meeting's project ONCE (independent of any owner). Prefer an
+            // explicit project stamped on the manifest profile; else fuzzy window/title.
+            const proj = resolveMeetingProject({
+              preferredProjectId: (input.manifest.profile as { projectId?: string } | undefined)?.projectId ?? null,
+              windowApp: input.manifest.window?.app,
+              windowTitle: input.manifest.window?.title,
+              title: input.manifest.title
+            }, projSnaps);
+            const projectId = proj.projectId ?? undefined;
+            // Validate the configured PM against the LIVE roster: it must be a real,
+            // non-archived, non-god agent. A stale/god PM id must NOT be written as an
+            // assignee (that's how "Joseph" could end up assigned to Michael).
+            const pmRaw = projectId ? projSnaps.find((p) => p.id === projectId)?.primaryManagerId ?? undefined : undefined;
+            const pmAgent = pmRaw ? reg.agents[pmRaw] : undefined;
+            const pm = (pmAgent && !pmAgent.archived && !pmAgent.isGod) ? pmRaw : undefined;
+
+            const ids: string[] = [];
+            tasks.forEach((t, i) => {
+              // DETERMINISTIC id: meeting id + item index ⇒ a re-file UPSERTS the same
+              // card instead of duplicating it (Codex: idempotent meeting filing).
+              const id = `mtg-${input.manifest.id.slice(0, 12)}-${i}`;
+              const owner = resolveOwner(t.owner, agents, projectId);
+              // Assignee policy:
+              //   - resolved agent  → that agent id.
+              //   - HUMAN (Joseph)  → leave UNASSIGNED (it's the human's own item; it
+              //                       must not be handed to a PM/agent).
+              //   - unresolved/ambiguous → route to the project's PM triage (or leave
+              //                       unassigned if there's no valid PM).
+              // NEVER write a raw transcript name as the assignee (it isn't an agent id).
+              const assignee = owner.kind === 'agent'
+                ? owner.agentId
+                : owner.kind === 'human'
+                  ? undefined
+                  : (pm ?? undefined);
+              hive.upsertTask({
+                id,
+                title: t.title,
+                description: `From meeting "${input.manifest.title || 'Meeting'}" (${t.source})`
+                  + (owner.kind === 'agent' ? '' : owner.kind === 'human' ? ' — owner: Joseph (human)' : ` — owner unresolved ("${owner.rawOwner}"); routed to PM triage`),
+                assignee,
+                rawOwner: t.owner || undefined,
+                projectId,
+                status: 'todo',
+                dependsOn: [],
+                priority: 3,
+                createdAt: now,
+                due: t.due,
+                source: { kind: 'meeting', ref: input.manifest.id }
+              });
+              ids.push(id);
+            });
+            return { ok: true, ids };
+          } catch (e) {
+            return { ok: false, error: e instanceof Error ? e.message : String(e) };
+          }
+        },
+        wing: 'munder-difflin'
+      },
+      input
+    );
   }
 });
+// Crash recovery: a meeting left mid-flight by an unexpected shutdown is marked
+// FAILED (A/V retained, never auto-purged) so the user can retry / recover it.
+try { meeting.reconcileOnStartup(); } catch (e) { console.error('[meeting] reconcileOnStartup:', e); }
 // Sweep meetings whose purge grace window has elapsed (fail-closed purge only
 // fires from PURGE_ELIGIBLE with all required sinks verified).
 setInterval(() => { try { meeting.sweepPurgeEligible(); } catch { /* best-effort */ } }, 60_000).unref?.();
@@ -2484,7 +2759,11 @@ function findCodexHomeForSession(sessionId: string, siblingsRoot: string): strin
 
 /** Spawn options shared by the `pty:spawn` IPC handler and the god-triggered
  *  ephemeral-worker watcher. */
-type AgentSpawnOptions = SpawnOptions & { hive?: AgentMeta; isolate?: boolean; resume?: boolean; requireResume?: boolean; resumeSessionId?: string; provider?: AgentProvider; noAutoInstall?: boolean };
+// `isolate`: true → fail-CLOSED worktree isolation (abort spawn if it fails, so
+// the agent never lands on the shared/protected checkout). 'best-effort' → try
+// to isolate but fall back to the shared cwd on failure (legacy behaviour, opt-in
+// only). false/undefined → no isolation.
+type AgentSpawnOptions = SpawnOptions & { hive?: AgentMeta; isolate?: boolean | 'best-effort'; resume?: boolean; requireResume?: boolean; resumeSessionId?: string; provider?: AgentProvider; noAutoInstall?: boolean };
 
 ipcMain.handle('pty:spawn', async (evt, opts: AgentSpawnOptions) => {
   if (!opts || typeof opts.id !== 'string' || typeof opts.cwd !== 'string' || typeof opts.command !== 'string') {
@@ -2582,25 +2861,37 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
   }
   // Git isolation: when requested and the cwd is a real repo, give this agent
   // its own worktree on an `agent/<id>` branch so it can't clobber other agents'
-  // (or the user's) working tree. Best-effort — a failure falls back to the
-  // shared cwd rather than blocking the spawn.
-  // NOTE (tracked, not yet hardened): the restore flow passes isolate:false and
-  // re-enters the existing worktree by cwd, so it never reaches here. But a stale
-  // `isolate:true` recipe spawned against an already-existing worktree path would
-  // make addWorktree below conflict (path/branch exists) and fall back to the base
-  // cwd — reuse-existing-worktree handling here is the follow-up.
-  if (opts.isolate === true && await isRepo(opts.cwd)) {
+  // (or the user's) working tree — AND so it never sits on the protected branch.
+  //
+  // FAIL-CLOSED (security): when isolation is explicitly requested against a real
+  // repo, a worktree failure must ABORT the spawn — we must NOT fall back to the
+  // shared cwd, because the shared checkout is (typically) on `main`, and dropping
+  // an agent there is exactly the "agent can push to main" hole this whole gate
+  // exists to close. The prior behaviour logged and continued on the shared cwd;
+  // that is the fail-OPEN bug Codex flagged. If a caller truly wants best-effort
+  // isolation it can pass `isolate:'best-effort'` (string) instead of `true`.
+  //
+  // NOTE: the restore flow passes isolate:false and re-enters the existing
+  // worktree by cwd, so it never reaches here. `addWorktree` now re-attaches to
+  // the agent's OWN existing branch on respawn (never base), so a stale
+  // isolate:true recipe against an existing worktree path re-attaches instead of
+  // landing on base.
+  const isolateBestEffort = opts.isolate === 'best-effort';
+  if ((opts.isolate === true || isolateBestEffort) && await isRepo(opts.cwd)) {
+    let isolated = false;
+    let isoErr = 'unknown';
     try {
       const origCwd = opts.cwd;
       const wtRoot = join(readConfig().harnessHome ?? origCwd, 'worktrees');
       // The id is renderer-supplied (validated only as a string). Slugify it so a
       // crafted id can't inject path separators, then assert the resolved path
       // stays under the worktrees root (defends against bare '..' that slugify
-      // leaves intact). If it would escape, bail isolation → fall back to cwd.
+      // leaves intact).
       const seg = (opts.hive?.id ?? opts.id).replace(/[^A-Za-z0-9._-]/g, '-');
       const wtPath = join(wtRoot, seg);
       if (!resolve(wtPath).startsWith(resolve(wtRoot) + sep)) {
-        console.error('[worktree] refusing unsafe worktree path for id:', opts.hive?.id ?? opts.id);
+        isoErr = `refusing unsafe worktree path for id: ${opts.hive?.id ?? opts.id}`;
+        console.error('[worktree]', isoErr);
       } else {
         const br = await getBranch(origCwd);
         const baseBranch = 'current' in br && br.current ? br.current : 'main';
@@ -2609,12 +2900,23 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
           opts.cwd = wtPath;
           worktreePaths.set(opts.id, wtPath);
           worktreeOrigins.set(opts.id, origCwd);
+          isolated = true;
         } else {
-          console.error('[worktree] addWorktree failed:', wt.error);
+          isoErr = wt.error ?? 'addWorktree failed';
+          console.error('[worktree] addWorktree failed:', isoErr);
         }
       }
     } catch (e) {
+      isoErr = e instanceof Error ? e.message : String(e);
       console.error('[worktree] isolation failed:', e);
+    }
+    if (!isolated && !isolateBestEffort) {
+      // Fail closed: do NOT spawn on the shared checkout (likely `main`).
+      return {
+        ok: false,
+        error:
+          `git isolation failed — refusing to spawn on the shared checkout to keep the agent off the protected branch: ${isoErr}`
+      };
     }
   }
   // Proxy-tier CLIs (qwen/crush) route their LLM traffic through a loopback sidecar
@@ -3077,6 +3379,9 @@ ipcMain.handle('config:changeHome', async (_evt, payload: unknown) => {
   // (Identical recovery path to resetAll — relaunch is the clean re-bind.)
   allowQuit = true;
   writeConfig({ harnessHome: newHome });
+  // app.exit() below skips will-quit, so stop the capture sidecar here (bounded,
+  // synchronous) or we'd orphan it and leave a meeting stuck in CAPTURING.
+  try { meeting.detector.stop(); meeting.capture.killSync(); } catch (e) { console.error('[changeHome] meeting.killSync:', e); }
   try { ptyManager.killAll(); } catch (e) { console.error('[changeHome] killAll:', e); }
   app.relaunch();
   app.exit(0);
@@ -3292,21 +3597,78 @@ ipcMain.handle('kg:addFiles', async (evt) => {
 });
 
 // ─── IPC: meeting recorder ──────────────────────────────────────────────────
+// Latest auto-detect suggestions, kept so a window that opens/reloads after the
+// event still sees the current suggestion via meeting:status. Cleared once acted
+// on (recording started/stopped) or dismissed by the user. TTL guards staleness.
+const SUGGEST_TTL_MS = 90_000;
+let lastSuggestStart: { at: number; window: unknown } | null = null;
+let lastSuggestEnd: { at: number } | null = null;
+
+// A DEDICATED display-sleep blocker held ONLY while a meeting is recording — the
+// screen must stay awake or ScreenCaptureKit stops producing frames. Independent
+// of the agents keep-awake so stopping one never affects the other.
+let meetingKeepAwakeId: number | null = null;
+function setMeetingKeepAwake(on: boolean): void {
+  try {
+    if (on && meetingKeepAwakeId === null) {
+      meetingKeepAwakeId = powerSaveBlocker.start('prevent-display-sleep');
+      console.log('[power] keep-awake ON (prevent-display-sleep) — meeting recording');
+    } else if (!on && meetingKeepAwakeId !== null) {
+      if (powerSaveBlocker.isStarted(meetingKeepAwakeId)) powerSaveBlocker.stop(meetingKeepAwakeId);
+      meetingKeepAwakeId = null;
+      console.log('[power] keep-awake off — meeting recording ended');
+    }
+  } catch (e) { console.error('[power] meeting keep-awake:', e); }
+}
 // Forward manager lifecycle events to every live window so the Meetings tab can
 // react in real time (recording state, frame-health, progress, failures).
 for (const ev of ['recording-started', 'recording-stopped', 'cancelled', 'progress', 'failed', 'warning', 'frames', 'stream_stopped', 'capture-error', 'suggest-start', 'suggest-end']) {
   meeting.on(ev, (payload: unknown) => {
-    const wc = liveWebContents();
-    if (wc) {
-      try { wc.send('meeting:event', { event: ev, payload }); } catch { /* window gone */ }
+    // Remember the latest auto-detect suggestion so a window opening AFTER the
+    // event still sees it via meeting:status (events are fire-and-forget).
+    if (ev === 'suggest-start') lastSuggestStart = { at: Date.now(), window: payload };
+    else if (ev === 'recording-started' || ev === 'cancelled') lastSuggestStart = null;
+    if (ev === 'suggest-end') lastSuggestEnd = { at: Date.now() };
+    else if (ev === 'recording-stopped' || ev === 'recording-started') lastSuggestEnd = null;
+    // Hold a display-sleep blocker for the lifetime of the capture only.
+    if (ev === 'recording-started') setMeetingKeepAwake(true);
+    else if (ev === 'recording-stopped' || ev === 'cancelled' || ev === 'failed' || ev === 'capture-error') setMeetingKeepAwake(false);
+    // Broadcast to EVERY live window, not just the primary — any floor may have
+    // the Meetings tab open.
+    for (const w of allWindows) {
+      if (w.isDestroyed() || w.webContents.isDestroyed()) continue;
+      try { w.webContents.send('meeting:event', { event: ev, payload }); } catch { /* window gone */ }
     }
   });
 }
-ipcMain.handle('meeting:status', () => meeting.status());
+ipcMain.handle('meeting:status', () => {
+  const base = meeting.status();
+  // Suggestions expire (TTL) and are meaningless once recording, so only surface
+  // a suggest-start when idle and a suggest-end when recording.
+  const now = Date.now();
+  const freshStart = lastSuggestStart && now - lastSuggestStart.at < SUGGEST_TTL_MS ? lastSuggestStart.window : null;
+  const freshEnd = lastSuggestEnd && now - lastSuggestEnd.at < SUGGEST_TTL_MS;
+  return {
+    ...base,
+    suggestStart: !base.recording ? freshStart : null,
+    suggestEnd: base.recording ? !!freshEnd : false
+  };
+});
+// The user dismissed a suggestion in one window — clear it for all windows.
+ipcMain.handle('meeting:dismissSuggestion', (_evt, which: unknown) => {
+  if (which === 'start') lastSuggestStart = null;
+  else if (which === 'end') lastSuggestEnd = null;
+  else { lastSuggestStart = null; lastSuggestEnd = null; }
+  return { ok: true };
+});
 ipcMain.handle('meeting:listWindows', () => meeting.listWindows());
 ipcMain.handle('meeting:list', () => meeting.store.list());
+// Meeting ids are randomUUID()s. Validate strictly before any of them reaches a
+// filesystem path (defence against `..`/separators escaping <home>/meetings).
+const isMeetingId = (v: unknown): v is string =>
+  typeof v === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v);
 ipcMain.handle('meeting:get', (_evt, id: unknown) =>
-  (typeof id === 'string' && id ? meeting.store.read(id) : null));
+  (isMeetingId(id) ? meeting.store.read(id) : null));
 ipcMain.handle('meeting:start', (_evt, opts: unknown) => {
   const o = (opts ?? {}) as Record<string, unknown>;
   if (typeof o.windowId !== 'number') return { ok: false, error: 'windowId required' };
@@ -3322,14 +3684,16 @@ ipcMain.handle('meeting:start', (_evt, opts: unknown) => {
 ipcMain.handle('meeting:stop', () => meeting.stopRecording());
 ipcMain.handle('meeting:cancel', () => meeting.cancelRecording());
 ipcMain.handle('meeting:purge', (_evt, id: unknown) => {
-  if (typeof id !== 'string' || !id) return { ok: false, error: 'id required' };
-  return meeting.doPurge(id).then(() => ({ ok: true }));
+  if (!isMeetingId(id)) return Promise.resolve({ ok: false, error: 'invalid meeting id' });
+  return meeting.requestPurge(id);
 });
 ipcMain.handle('meeting:getSettings', () => readConfig().meeting ?? {});
 ipcMain.handle('meeting:setSettings', (_evt, patch: unknown) => {
   if (!patch || typeof patch !== 'object') return { ok: false, error: 'invalid settings' };
+  const v = sanitizeMeetingSettings(patch as Record<string, unknown>);
+  if (!v.ok) return { ok: false, error: v.error };
   const cur = readConfig().meeting ?? {};
-  writeConfig({ meeting: { ...cur, ...(patch as Record<string, unknown>) } });
+  writeConfig({ meeting: { ...cur, ...v.value } });
   meeting.transcriber.resetCache();
   meeting.syncDetector(); // enable/disable the auto-detect poll loop on the fly
   return { ok: true, meeting: readConfig().meeting };
@@ -3423,6 +3787,10 @@ function teardownAndQuit(): void {
   try { reflector.stop(); } catch (e) { console.error('[quit] reflector.stop:', e); }
   try { persist.close(); } catch (e) { console.error('[quit] persist.close:', e); }
   try { hive.stopAllProxyBridges(); } catch (e) { console.error('[quit] stopAllProxyBridges:', e); }
+  // Stop the meeting detector poll now; the capture sidecar itself is finalized
+  // gracefully in the will-quit handler (which app.quit() below triggers), so we
+  // don't SIGKILL it here and corrupt in-flight media.
+  try { meeting.detector.stop(); } catch (e) { console.error('[quit] meeting.detector.stop:', e); }
   try { ptyManager.killAll(); } catch (e) { console.error('[quit] killAll:', e); }
   app.quit();
 }
@@ -3459,6 +3827,40 @@ const closingTime = new ClosingTimeController(
   control
 );
 hive.setRoutedObserver((msg, targets) => closingTime.onRouted(msg, targets));
+// Escalation routing needs the live project→PM map. Provide it lazily from config
+// so the Hive stays decoupled (it never imports config.ts). Absent/empty projects
+// ⇒ escalation falls back to reportsTo then god (legacy flat behaviour).
+hive.setProjectsProvider(() =>
+  (readConfig().projects ?? []).map((p) => ({ id: p.id, primaryManagerId: p.primaryManagerId ?? null }))
+);
+// Real human endpoint: a message to 'human' parks a durable ASK-ME/approval record
+// and surfaces it on the floor. This is what makes the human merge/deploy gate real
+// (the god can no longer self-approve as "the human"). Best-effort renderer nudge.
+hive.setHumanObserver((msg) => {
+  try {
+    const wc = liveWebContents();
+    wc?.send('hive:humanAsk', {
+      id: msg.id,
+      from: msg.from,
+      subject: msg.subject,
+      body: msg.body,
+      projectId: msg.projectId ?? null,
+      at: msg.created_at
+    });
+  } catch { /* best-effort: the durable on-disk human-inbox record is the source of truth */ }
+});
+// Human ASK-ME endpoint: list + acknowledge parked human escalations. Durable
+// source is hive/human-inbox on disk (survives restarts); these back the renderer
+// board so an escalated decision is never silently lost on reload.
+ipcMain.handle('hive:humanAskList', () => {
+  if (!hive.enabled()) return [];
+  return hive.listHumanAsks();
+});
+ipcMain.handle('hive:humanAskAck', (_e, id: unknown, answer: unknown) => {
+  if (!hive.enabled()) return { ok: false, error: 'hive disabled' };
+  if (typeof id !== 'string' || !id) return { ok: false, error: 'invalid id' };
+  return hive.ackHumanAsk(id, typeof answer === 'string' ? answer : undefined);
+});
 ipcMain.handle('app:startClosingTime', () => closingTime.start());
 ipcMain.handle('app:cancelClosingTime', () => closingTime.cancel());
 
@@ -3493,6 +3895,9 @@ ipcMain.handle('app:resetAll', () => {
   // sessions and memory are gone.
   try { roster.archive(); }
   catch (e) { console.error('[reset] roster.archive:', e); }
+  // Stop the meeting capture sidecar before app.exit() (which skips will-quit),
+  // so a reset while recording doesn't orphan the native recorder.
+  try { meeting.detector.stop(); meeting.capture.killSync(); } catch (e) { console.error('[reset] meeting.killSync:', e); }
   // Back to first-run defaults, then relaunch clean so all in-memory services
   // re-bootstrap from scratch and the renderer lands on onboarding.
   resetConfig();
@@ -4820,8 +5225,13 @@ app.on('will-quit', (e) => {
   analyticsFlushed = true;
   e.preventDefault();
   const finish = (): void => app.quit();
+  // will-quit fires on EVERY real quit path (Cmd-Q, dock-quit, teardownAndQuit's
+  // app.quit()) except app.exit() — so this is the one place to guarantee the
+  // meeting capture sidecar is finalized/stopped before the process dies, no
+  // matter how quit was triggered. Bounded so a stuck sidecar can't wedge quit.
+  try { setMeetingKeepAwake(false); } catch { /* noop */ }
   Promise.race([
-    analytics.endSession(),
-    new Promise<void>((r) => setTimeout(r, 1200))
+    Promise.allSettled([analytics.endSession(), meeting.shutdown()]).then(() => undefined),
+    new Promise<void>((r) => setTimeout(r, 9000))
   ]).then(finish, finish);
 });

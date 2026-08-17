@@ -58,7 +58,8 @@ export interface RequiredSinks {
 }
 
 /** The processing profile: which agents/models handle this meeting. Snapshotted
- *  at analysis start so mid-run config edits don't change a running job. */
+ *  at record/analysis start so mid-run config edits don't change a running job, and
+ *  so meeting task-filing + the office visualization know the project + note-takers. */
 export interface ProcessingProfile {
   /** Agent ids (from the hive roster) assigned to process the transcript. */
   agentIds: string[];
@@ -66,6 +67,15 @@ export interface ProcessingProfile {
    *  summarization pass using the configured provider/model. */
   fallbackProvider?: string;
   fallbackModel?: string;
+  /** Resolved stable project id for this meeting (see resolve.ts). Drives action-item
+   *  routing + which agents gather in the boardroom. Null/absent ⇒ unresolved intake. */
+  projectId?: string | null;
+  /** How the projectId was resolved (audit): explicit vs fuzzy vs none. */
+  projectMethod?: 'preferred' | 'alias' | 'none';
+  /** Roster agent ids chosen to "attend"/take notes on the floor — the project's
+   *  manager + its members (relevance by project). Distinct from `agentIds` (analysis
+   *  models) and from transcript attendees (real people who spoke). */
+  noteTakerIds?: string[];
 }
 
 export interface MeetingManifest {
@@ -84,6 +94,24 @@ export interface MeetingManifest {
   profile?: ProcessingProfile;
   /** Frame health at stop: 0 frames ⇒ audio-only (minimized window). */
   frames?: number;
+  /** Wall-clock recording duration (ms), stamped at stop. */
+  durationMs?: number;
+  /** When the recording ended (stop pressed / auto-stopped). */
+  endedAt?: number;
+  /** The analysis outputs (persisted so the renderer can display them without
+   *  re-reading the dossier). Populated at OUTPUTS_STAGED. */
+  outputs?: {
+    summary?: string;
+    actionItems?: Array<{ text: string; owner?: string; due?: string; verdict?: string; evidence?: string }>;
+    decisions?: string[];
+    risks?: string[];
+    followUps?: string[];
+    notes?: string;
+    attendees?: string[];
+  };
+  /** Whether analysis actually produced usable outputs (≥1 successful angle).
+   *  When analysis is expected but this is false, the A/V is NEVER purged. */
+  analysisOk?: boolean;
   /** Human-readable last error when state === FAILED. */
   error?: string;
   /** Retention grace: A/V becomes purge-eligible only after FILED_VERIFIED;

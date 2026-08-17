@@ -24,7 +24,7 @@ export function renderDossier(input: {
   manifest: MeetingManifest;
   date: string; // YYYY-MM-DD
   summary?: string;
-  actionItems?: Array<{ text: string; owner?: string }>;
+  actionItems?: Array<{ text: string; owner?: string; due?: string; verdict?: string; evidence?: string }>;
   decisions?: string[];
   risks?: string[];
   followUps?: string[];
@@ -49,15 +49,26 @@ export function renderDossier(input: {
   lines.push(summary?.trim() || '_No summary produced._');
   lines.push('');
   lines.push('## Action Items');
-  if (actionItems && actionItems.length) {
-    for (const a of actionItems) {
+  const fresh = (actionItems ?? []).filter((a) => !a.verdict || a.verdict === 'new');
+  const covered = (actionItems ?? []).filter((a) => a.verdict && a.verdict !== 'new');
+  if (fresh.length) {
+    for (const a of fresh) {
       const owner = a.owner ? ` _(@${a.owner})_` : '';
-      lines.push(`- [ ] ${a.text}${owner}`);
+      const due = a.due ? ` _(due ${a.due})_` : '';
+      lines.push(`- [ ] ${a.text}${owner}${due}`);
     }
   } else {
     lines.push('_None captured._');
   }
   lines.push('');
+  if (covered.length) {
+    lines.push('## Already Covered (not added as TODOs)');
+    for (const a of covered) {
+      const why = a.evidence ? ` — ${a.evidence}` : '';
+      lines.push(`- ~~${a.text}~~ _[${a.verdict}]_${why}`);
+    }
+    lines.push('');
+  }
   lines.push('## Decisions');
   if (decisions && decisions.length) {
     for (const d of decisions) lines.push(`- ${d}`);

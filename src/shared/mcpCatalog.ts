@@ -134,8 +134,8 @@ export const MCP_CATALOG: McpCatalogEntry[] = [
   },
   {
     id: 'email-calendar',
-    label: 'Email & Calendar',
-    description: 'Read/send mail and read/write calendar events. Requires account credentials.',
+    label: 'Email & Calendar (read/write MCP)',
+    description: 'Full read/WRITE mail + calendar via MCP (can SEND mail / edit events). Requires account credentials. For READ-ONLY mail cross-referencing in the Meeting Recorder, use the "Gmail (readonly)" / "Outlook (readonly)" REST integrations instead.',
     // TODO-verify provider package (Gmail/Google Calendar assumed).
     spec: { command: 'npx', args: ['-y', '@modelcontextprotocol/server-gsuite'], env: { GOOGLE_OAUTH_TOKEN: '' } },
     tier: 'secret',

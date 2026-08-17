@@ -25,6 +25,10 @@ export interface CrossRefEvidence {
   detail: string;          // short human-readable evidence line
   ref?: string;            // path / url / id
   strength: 'weak' | 'strong';
+  /** Structured state for authoritative sources (jira). Derived from a machine
+   *  field (statusCategory), NOT parsed from `detail` — so an issue titled
+   *  "Handle closed accounts" is never miscategorised as done. */
+  resolved?: boolean;
 }
 
 export interface CrossRefResult {
@@ -65,47 +69,60 @@ export function keywordsFor(text: string): string[] {
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 
-/** ripgrep one term across repos; resolves the count of matching files (capped). */
-function rgCount(term: string, repoPaths: string[]): Promise<number> {
+/** ripgrep a term across repos; resolve the SET of files that matched (capped).
+ *  Returning paths (not just a count) lets us test whether several distinct
+ *  keywords CO-OCCUR in the same file — a much stronger signal than "each
+ *  keyword appears somewhere in the repo". */
+function rgFiles(term: string, repoPaths: string[]): Promise<Set<string>> {
   return new Promise((resolve) => {
     const dirs = repoPaths.filter((p) => p && existsSync(p));
-    if (dirs.length === 0 || !term) { resolve(0); return; }
-    // --files-with-matches + --max-count keeps this cheap; -i case-insensitive.
-    const args = ['--files-with-matches', '--fixed-strings', '--ignore-case', '--max-count', '1', term, ...dirs];
+    if (dirs.length === 0 || !term) { resolve(new Set()); return; }
+    const args = ['--files-with-matches', '--fixed-strings', '--ignore-case', term, ...dirs];
     let out = '';
     let done = false;
-    const finish = (n: number): void => { if (!done) { done = true; resolve(n); } };
+    const finish = (s: Set<string>): void => { if (!done) { done = true; resolve(s); } };
     let proc: ReturnType<typeof spawn>;
     try {
       proc = spawn('rg', args, { stdio: ['ignore', 'pipe', 'ignore'] });
-    } catch { finish(0); return; }
-    const timer = setTimeout(() => { try { proc.kill('SIGKILL'); } catch { /* noop */ } finish(0); }, 8000);
-    proc.stdout?.on('data', (d: Buffer) => { out += d.toString(); if (out.length > 100_000) { try { proc.kill(); } catch { /* noop */ } } });
-    proc.on('error', () => { clearTimeout(timer); finish(0); });
+    } catch { finish(new Set()); return; }
+    const timer = setTimeout(() => { try { proc.kill('SIGKILL'); } catch { /* noop */ } finish(new Set()); }, 8000);
+    proc.stdout?.on('data', (d: Buffer) => { out += d.toString(); if (out.length > 500_000) { try { proc.kill(); } catch { /* noop */ } } });
+    proc.on('error', () => { clearTimeout(timer); finish(new Set()); });
     proc.on('close', () => {
       clearTimeout(timer);
-      const files = out.split('\n').filter((l) => l.trim()).length;
-      finish(files);
+      finish(new Set(out.split('\n').map((l) => l.trim()).filter(Boolean)));
     });
   });
 }
 
-/** Codebase source: greps the configured repos for the item's keywords. Multiple
- *  distinctive keywords matching in the same repos is a strong "maybe already
- *  addressed" signal; a single common keyword is weak. */
+/** Codebase source: greps the configured repos for the item's keywords and,
+ *  crucially, checks whether MULTIPLE distinctive keywords CO-OCCUR in the same
+ *  file. Co-occurrence of ≥3 keywords (or ≥2 when the item only has 2-3 keywords)
+ *  in one file is a strong "this area exists in code" signal; scattered single
+ *  keywords are weak/ignored to avoid false "likely done" on common words. */
 export function codebaseSource(repoPaths: string[]): CrossRefSource {
   return {
     name: 'codebase',
     check: async (item) => {
       const kws = keywordsFor(item.text);
-      if (kws.length === 0 || repoPaths.length === 0) return [];
-      const counts = await Promise.all(kws.map((k) => rgCount(k, repoPaths)));
-      const hitKws = kws.filter((_, i) => counts[i] > 0);
-      if (hitKws.length === 0) return [];
-      const strong = hitKws.length >= Math.min(3, kws.length);
+      if (kws.length < 2 || repoPaths.length === 0) return [];
+      const fileSets = await Promise.all(kws.map((k) => rgFiles(k, repoPaths)));
+      // Count, per file, how many DISTINCT keywords matched it.
+      const perFile = new Map<string, number>();
+      for (const set of fileSets) {
+        for (const f of set) perFile.set(f, (perFile.get(f) ?? 0) + 1);
+      }
+      let bestFile = '';
+      let bestCount = 0;
+      for (const [f, c] of perFile) { if (c > bestCount) { bestCount = c; bestFile = f; } }
+      // Require real co-occurrence, scaled to how many keywords the item has.
+      const threshold = kws.length >= 4 ? 3 : 2;
+      if (bestCount < threshold) return [];
+      const strong = bestCount >= Math.min(4, kws.length) || (bestCount >= 3 && kws.length <= 4);
       return [{
         source: 'codebase',
-        detail: `found ${hitKws.length}/${kws.length} keywords in code: ${hitKws.join(', ')}`,
+        detail: `${bestCount}/${kws.length} keywords co-occur in ${bestFile.split('/').slice(-2).join('/')}`,
+        ref: bestFile,
         strength: strong ? 'strong' : 'weak'
       }];
     }
@@ -147,9 +164,10 @@ export function classify(evidence: CrossRefEvidence[]): CrossRefVerdict {
   }
   const hasStrong = evidence.some((e) => e.strength === 'strong');
   // Jira is authoritative for "tracked"; code is authoritative for "done".
+  // Use the STRUCTURED `resolved` flag (from statusCategory), never text parsing.
   if (bySource.has('jira')) {
     const jira = bySource.get('jira')!;
-    if (jira.some((e) => /closed|done|resolved/i.test(e.detail))) return 'likely-done';
+    if (jira.some((e) => e.resolved === true)) return 'likely-done';
     return 'already-tracked';
   }
   if (bySource.get('codebase')?.some((e) => e.strength === 'strong')) return 'likely-done';

@@ -746,7 +746,12 @@ const api = {
   meetingStatus: (): Promise<{
     enabled: boolean; captureAvailable: boolean; transcribeAvailable: boolean;
     recording: string | null; sidecar: string;
+    /** Latest auto-detect suggestion (survives window reload; TTL-guarded). */
+    suggestStart?: unknown | null; suggestEnd?: boolean;
   }> => ipcRenderer.invoke('meeting:status'),
+  /** Clear a persisted auto-detect suggestion for all windows ('start'|'end'). */
+  meetingDismissSuggestion: (which: 'start' | 'end'): Promise<{ ok: boolean }> =>
+    ipcRenderer.invoke('meeting:dismissSuggestion', which),
   meetingListWindows: (): Promise<{ ok: boolean; windows: unknown[]; suggestedId?: number; error?: string }> =>
     ipcRenderer.invoke('meeting:listWindows'),
   meetingList: (): Promise<unknown[]> => ipcRenderer.invoke('meeting:list'),
@@ -771,6 +776,23 @@ const api = {
     ipcRenderer.on('meeting:event', listener);
     return () => ipcRenderer.removeListener('meeting:event', listener);
   },
+
+  // ─── Human ASK-ME endpoint (escalation ladder top rung) ────────────────────
+  /** Fires when an agent escalates a decision to the real human (to:'human'). The
+   *  durable source of truth is hive/human-inbox on disk; this is the live nudge. */
+  onHumanAsk: (
+    cb: (ask: { id: string; from: string; subject: string; body: string; projectId: string | null; at: string }) => void
+  ): (() => void) => {
+    const listener = (_e: unknown, data: { id: string; from: string; subject: string; body: string; projectId: string | null; at: string }): void => cb(data);
+    ipcRenderer.on('hive:humanAsk', listener);
+    return () => ipcRenderer.removeListener('hive:humanAsk', listener);
+  },
+  /** List parked human asks (hydrates the ASK-ME board on load / after reload). */
+  humanAskList: (): Promise<Array<{ id: string; from: string; subject: string; body: string; projectId: string | null; at: string; answered?: boolean }>> =>
+    ipcRenderer.invoke('hive:humanAskList'),
+  /** Acknowledge/answer a parked human ask (removes it from the board; durable). */
+  humanAskAck: (id: string, answer?: string): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('hive:humanAskAck', id, answer),
 
   // ─── Composer attachments (images + files, sent to agents by PATH) ─────────
   /** Open an OS picker for images/files; returns chosen absolute paths + names. */

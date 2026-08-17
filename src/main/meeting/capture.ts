@@ -309,4 +309,25 @@ export class CaptureManager extends EventEmitter {
       this.proc = null;
     }
   }
+
+  /** Last-resort synchronous kill for a quit path that cannot await. Sends
+   *  SIGTERM (asks the sidecar to finalize) and, only if it's still alive after a
+   *  short bounded spin, escalates to SIGKILL. Prefer the async `stop()` — this
+   *  exists so an emergency/last-ditch teardown never orphans the child. */
+  killSync(graceMs = 4000): void {
+    if (!this.proc) return;
+    const proc = this.proc;
+    try { proc.kill('SIGTERM'); } catch { /* gone */ }
+    // Bounded busy-wait: give the sidecar's 250ms poll + finishWriting() a chance
+    // to flush before we SIGKILL. This blocks the (already-quitting) main thread
+    // briefly, which is acceptable on the emergency path.
+    const deadline = Date.now() + Math.max(0, graceMs);
+    const { execFileSync } = require('node:child_process') as typeof import('node:child_process');
+    while (Date.now() < deadline) {
+      if (proc.exitCode !== null || proc.signalCode !== null) break; // child gone
+      if (proc.pid == null) break;
+      try { execFileSync('/bin/sleep', ['0.1']); } catch { break; }
+    }
+    this.hardStop();
+  }
 }

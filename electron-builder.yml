@@ -11,6 +11,12 @@ publish:
   owner: chaitanyagiri
   repo: munder-difflin
 
+# Sign the Meeting Recorder Swift sidecar (a standalone Mach-O in extraResources
+# that electron-builder's app-signing pass does NOT cover) with hardened runtime
+# + its own entitlements. Runs BEFORE afterSign/notarize so the notary doesn't
+# reject an unsigned nested executable. No-ops without a Developer ID identity.
+afterPack: build/signSidecar.cjs
+
 # Notarize + staple after signing, but only when APPLE_* creds are in the env
 # (the hook no-ops otherwise, so contributor builds still work). Root-level hook.
 afterSign: build/notarize.cjs

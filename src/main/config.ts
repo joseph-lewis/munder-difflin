@@ -209,6 +209,56 @@ export interface MeetingConfig {
   /** Base URL for a local Ollama/LM Studio server (OpenAI-compatible), e.g.
    *  http://localhost:11434/v1. Used when an angle's provider is 'ollama'. */
   localLlmBaseUrl?: string;
+  // ── Readonly cross-reference integrations (Phase I) ──
+  // Each is OFF by default. A source is only consulted when its flag is true AND
+  // the referenced integration record exists + is enabled + has a stored secret.
+  /** Consult Jira (readonly JQL) before proposing a TODO. */
+  crossRefJira?: boolean;
+  /** Consult Gmail (readonly) before proposing a TODO. */
+  crossRefGmail?: boolean;
+  /** Consult Outlook/Graph (readonly) before proposing a TODO. */
+  crossRefOutlook?: boolean;
+  /** Consult Apple Notes (readonly, macOS) before proposing a TODO. */
+  crossRefNotes?: boolean;
+  /** Integration-record ids to use for each provider (defaults: 'jira' / 'gmail'
+   *  / 'outlook'). Lets a user point at a differently-named record. */
+  jiraIntegrationId?: string;
+  gmailIntegrationId?: string;
+  outlookIntegrationId?: string;
+}
+
+/** A first-class project the office works on. Projects are the unit of ownership
+ *  for the org hierarchy: each has a primary manager (PM), a canonical repo root +
+ *  default branch (for PR work), and a dispatch policy for autonomous pull-work.
+ *
+ *  IMPORTANT: projects are identified by a STABLE `id`, never by a cwd/repo path
+ *  (paths move; ids don't). Agents reference `id`s in AgentMeta.projects, and tasks
+ *  carry a `projectId`. This is what makes escalation ("who's the PM for this task's
+ *  project?") and pull-work ("which cards may this worker claim?") deterministic. */
+export interface Project {
+  /** Stable slug, e.g. 'busminder'. Lowercased; never changes once created. */
+  id: string;
+  /** Human-facing name, e.g. 'BusMinder'. */
+  name: string;
+  /** Absolute repo root used for branch/worktree/PR operations. May be empty for a
+   *  non-code project (then pull-work/PR flow is disabled for it). */
+  repoRoot?: string;
+  /** Default/base branch PRs target and branch off (fetched fresh; never a dirty
+   *  local checkout). Defaults to 'main' when unset. */
+  defaultBranch?: string;
+  /** owner/repo on GitHub (for `gh` PR ops). Optional; inferred from origin if unset. */
+  githubRepo?: string;
+  /** Agent id of the project/release manager. Workers escalate here BEFORE the god,
+   *  and unresolved meeting action items land in this manager's triage. */
+  primaryManagerId?: string | null;
+  /** Optional additional reviewer agent ids (advisory review, not the human gate). */
+  reviewerIds?: string[];
+  /** How grunts get work for THIS project:
+   *   - 'assigned-only': workers act only when a card is pushed to them (safest).
+   *   - 'pull-when-idle': idle workers may lease an eligible unassigned card, but the
+   *                       PR still needs PM/human approval before it ships (default).
+   *   - 'auto':          fully autonomous claim + work; still human-gated at merge. */
+  dispatchPolicy?: 'assigned-only' | 'pull-when-idle' | 'auto';
 }
 
 export interface HarnessConfig {
@@ -305,6 +355,9 @@ export interface HarnessConfig {
   circuitBreaker?: CircuitBreakerConfig;
   /** Enterprise Knowledge Graph (multimodal context for agents). Default OFF. */
   knowledgeGraph?: KnowledgeGraphConfig;
+  /** First-class projects (org hierarchy unit; see Project). Empty ⇒ legacy flat
+   *  behaviour: no per-project managers, no pull-work, escalation goes straight to god. */
+  projects?: Project[];
   /** Meeting recorder (screen + audio capture → transcribe → analyse → file →
    *  safe-delete). Default OFF (dark until the user enables it). */
   meeting?: MeetingConfig;
@@ -455,6 +508,7 @@ const DEFAULTS: HarnessConfig = {
   recentHives: [],
   registeredRepos: [],
   autoMode: true,
+  projects: [],
   defaultCommand: 'claude',
   godProvider: 'claude',
   godModel: 'claude-opus-4-8',
