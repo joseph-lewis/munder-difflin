@@ -8,6 +8,13 @@ import { expandTilde } from './fs';
 import { captureFromLoginShell, userShellPath } from './shellEnv';
 import { applyAgentCredGuard } from './agentEnvGuard';
 
+/** Tracks whether the most recent agent spawn had full git/gh credential
+ *  suppression in place. Read by the UI to show an HONEST guardrail label
+ *  ("best-effort guardrails active" — never "Enforced"). Undefined until the
+ *  first isolated agent spawns. */
+let lastCredSuppressed: boolean | undefined;
+export function getLastCredSuppressed(): boolean | undefined { return lastCredSuppressed; }
+
 /** APPEND the hive's bundled-node dir (`<HIVE_ROOT>/bin/runtime`, which holds a
  *  shim literally named `node`) to a child's PATH.
  *
@@ -361,6 +368,7 @@ export class PtyManager {
         try {
           const guarded = applyAgentCredGuard(childEnv, hiveRoot, agentId, opts.env?.AGENT_NAME);
           childEnv = guarded.env;
+          lastCredSuppressed = guarded.suppressed;
           // Re-apply the computed PATH LAST (scrub preserves it, but be explicit).
           childEnv.PATH = userPath;
         } catch (e) {

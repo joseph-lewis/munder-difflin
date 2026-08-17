@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { CommitGraph } from './git/CommitGraph';
+import { PrPanel } from './git/PrPanel';
 import { PixelButton } from './PixelButton';
 import { Icon } from './Icon';
 
@@ -17,6 +18,8 @@ interface GitStatus { staged: GitStatusEntry[]; unstaged: GitStatusEntry[]; untr
 
 export interface GitTabProps {
   cwd: string;
+  /** project id — enables the human-only PR panel (open PRs + merge button). */
+  projectId?: string;
 }
 
 function statusLabel(code: string): string {
@@ -38,7 +41,7 @@ function statusColor(code: string): string {
   return 'var(--cth-ink-500)';
 }
 
-export function GitTab({ cwd }: GitTabProps) {
+export function GitTab({ cwd, projectId }: GitTabProps) {
   const [isRepo, setIsRepo] = useState<boolean | null>(null);
   const [branch, setBranch] = useState<string | null>(null);
   const [detached, setDetached] = useState(false);
@@ -142,8 +145,15 @@ export function GitTab({ cwd }: GitTabProps) {
         }}>{error}</div>
       )}
 
-      {/* Body — scrollable, contains status + branches + graph */}
+      {/* Body — scrollable, contains PRs + status + branches + graph */}
       <div style={{ flex: 1, minHeight: 0, overflow: 'auto' }}>
+        {/* Pull requests (human-only merge) */}
+        {projectId && (
+          <Section title="pull requests">
+            <PrPanel projectId={projectId} />
+          </Section>
+        )}
+
         {/* Status */}
         <Section title="status">
           {status && (

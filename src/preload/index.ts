@@ -610,6 +610,8 @@ const api = {
 
   // ─── Git / PRs (human-only merge + PR panel reads) ───────────────────────
   git: {
+    guardStatus: (): Promise<{ brokerRunning: boolean; credSuppressed: boolean; tier: 'unknown' | 'active' | 'degraded' }> =>
+      ipcRenderer.invoke('git:guardStatus'),
     prList: (
       projectId: string,
       state?: string

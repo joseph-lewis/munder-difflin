@@ -8,7 +8,7 @@ import {
 import { randomBytes, createHash, timingSafeEqual } from 'node:crypto';
 import { join, resolve, sep, basename, dirname } from 'node:path';
 import { request as httpsRequest } from 'node:https';
-import { PtyManager, type SpawnOptions } from './pty';
+import { PtyManager, type SpawnOptions, getLastCredSuppressed } from './pty';
 import { applyAgentCredGuard } from './agentEnvGuard';
 import { GitContextRegistry, agentBranchName } from './gitContext';
 import { GitBroker } from './gitBroker';
@@ -3369,6 +3369,19 @@ function repoForProject(projectId: string): string | null {
   const p = (readConfig().projects ?? []).find((x) => x.id === projectId);
   return p?.githubRepo && /^[^/\s]+\/[^/\s]+$/.test(p.githubRepo) ? p.githubRepo : null;
 }
+
+ipcMain.handle('git:guardStatus', async () => {
+  // Honest tiered label for the UI. "best-effort" is the ceiling without an OS
+  // sandbox; we NEVER claim "Enforced".
+  const suppressed = getLastCredSuppressed();
+  return {
+    brokerRunning: !!gitBroker && gitBroker.running(),
+    credSuppressed: suppressed === true,
+    // tier: 'active' once at least one agent spawned with full suppression;
+    // 'unknown' before any isolated spawn; 'degraded' if a spawn ran without it.
+    tier: suppressed === undefined ? 'unknown' : suppressed ? 'active' : 'degraded'
+  };
+});
 
 ipcMain.handle('git:prList', async (_evt, projectId: string, state?: string) => {
   const repo = typeof projectId === 'string' ? repoForProject(projectId) : null;

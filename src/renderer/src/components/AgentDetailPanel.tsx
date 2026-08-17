@@ -190,7 +190,7 @@ export function AgentDetailPanel({ agent }: AgentDetailPanelProps) {
         )}
 
         {sidebarTab === 'git' && (
-          <GitTab cwd={agent.cwd} />
+          <GitTab cwd={agent.cwd} projectId={agent.project} />
         )}
 
         {sidebarTab === 'messages' && (
