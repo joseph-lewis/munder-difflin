@@ -70,6 +70,7 @@ import * as integrations from './integrations';
 import { validateBaseUrl, buildAuthHeaders, resolveUpstreamUrl, secretRefFor, INTEGRATION_TEMPLATES } from '../shared/integrations';
 import * as mcpImport from './mcpImport';
 import { userMcpSecretRef } from '../shared/userMcp';
+import * as projects from './projects';
 import { RosterStore } from './roster';
 import { ControlRegistry } from './control';
 import { fetchHireManifest, readHireManifestFile } from './hire';
@@ -84,7 +85,7 @@ import {
   canReceiveInbox,
   type AgentProvider
 } from '../shared/agentProvider';
-import { ReviewGateController, type GateTask, type DiffSnapshot } from './reviewGate';
+import { ReviewGateController, effectivePolicy, type GateTask, type DiffSnapshot } from './reviewGate';
 import { buildMissingCliScript, chooseInstallRung } from './cliInstall';
 import { detectNodeVersion, nodeIsUsable, resolveNodeInstaller } from './nodeInstall';
 import {
@@ -1928,6 +1929,16 @@ const TERMINAL_SLACK_ERRORS = new Set<string>([
   'not_in_channel', 'is_archived', 'restricted_action', 'org_login_required',
 ]);
 
+/** Whether a task's project has an ACTIVE review gate (reviewerIds + policy != off).
+ *  Used to gate completion consumers on the accepted-done predicate correctly during
+ *  the brief window before the gate observer stamps a review record onto a done card. */
+function isGatedTask(task: Pick<HiveTask, 'projectId'>): boolean {
+  if (!task.projectId) return false;
+  const proj = (readConfig().projects ?? []).find((p) => p.id === task.projectId);
+  if (!proj) return false;
+  return effectivePolicy(proj.reviewerIds, proj.reviewPolicy) !== 'off';
+}
+
 /** The single in-thread summary for a finished task. Sourced from the task's
  *  result/description (falling back to the title), trimmed Slack-friendly. */
 function slackDoneSummary(task: HiveTask): string {
@@ -1957,8 +1968,9 @@ async function pollSlackDoneTasks(): Promise<void> {
   if (slackDoneBaseline === null) {
     // Gate on ACCEPTED completion (review passed/skipped or legacy ungated), not a
     // raw 'done' — a card done-but-pending-review must not fire the Slack summary
-    // until its reviewer clears it.
-    slackDoneBaseline = new Set(tasks.filter((t) => isAcceptedDone(t)).map((t) => t.id));
+    // until its reviewer clears it. `gated` closes the pre-stamp window for a gated
+    // project (a bare 'done' in a gated project is not yet accepted).
+    slackDoneBaseline = new Set(tasks.filter((t) => isAcceptedDone(t, { gated: isGatedTask(t) })).map((t) => t.id));
     return;
   }
   const baseline = slackDoneBaseline;
@@ -1966,7 +1978,7 @@ async function pollSlackDoneTasks(): Promise<void> {
   slackDonePolling = true;
   try {
     for (const t of tasks) {
-      if (!isAcceptedDone(t)) continue; // gated: wait for review to clear
+      if (!isAcceptedDone(t, { gated: isGatedTask(t) })) continue; // gated: wait for review to clear
       if (baseline.has(t.id) || notified.has(t.id)) continue; // already handled
       const slack = t.slack;
       if (!slack || !slack.channel || !slack.thread_ts) continue; // non-Slack-origin → leave alone
@@ -2337,7 +2349,13 @@ function lookupWebhookStatus(token: string): WebhookTaskStatus | null {
     const have = Buffer.from(h);
     // Both are fixed-length sha-256 hex; compare in constant time defensively.
     if (have.length === wanted.length && timingSafeEqual(have, wanted)) {
-      return { status: t.status, title: t.title, result: t.result };
+      // A done-but-not-yet-accepted card (review pending/failed) must not report
+      // 'done' with its result to the external caller — surface it as still in
+      // progress until the review gate clears it.
+      const accepted = isAcceptedDone(t, { gated: isGatedTask(t) });
+      const status = (t.status === 'done' && !accepted) ? 'doing' : t.status;
+      const result = accepted ? t.result : undefined;
+      return { status, title: t.title, result };
     }
   }
   return null;
@@ -2372,7 +2390,7 @@ function pollWebhookDoneTasks(): void {
     tasks = Array.isArray(ledger?.tasks) ? ledger.tasks : [];
   } catch { return; } // unreadable/missing tasks.json → skip this tick
   const done = tasks.filter((t) =>
-    isAcceptedDone(t) && (t.webhook != null || t.id.startsWith('webhook-')));
+    isAcceptedDone(t, { gated: isGatedTask(t) }) && (t.webhook != null || t.id.startsWith('webhook-')));
   if (done.length === 0) return;
   const recorded = webhookOutboundRecorded ?? (webhookOutboundRecorded = seedWebhookOutbound());
   const fresh = done.filter((t) => !recorded.has(t.id));
@@ -3870,6 +3888,25 @@ ipcMain.handle('hive:setArchived', (_evt, id: unknown, archived: unknown) => {
   hive.setArchived(id, archived === true);
   return { ok: true };
 });
+// Update an agent's org metadata (rank / report-chain / projects / model / floater).
+// Validated + persisted in hive.updateAgentMeta (rejects cycles, protected god, etc.).
+ipcMain.handle('hive:updateAgentMeta', (_evt, id: unknown, patch: unknown) => {
+  if (typeof id !== 'string') return { ok: false, reason: 'invalid id' };
+  if (!hive.enabled()) return { ok: false, reason: 'hive disabled (no harnessHome)' };
+  const p = (patch ?? {}) as Record<string, unknown>;
+  const clean: Parameters<typeof hive.updateAgentMeta>[1] = {};
+  if (typeof p.orgRole === 'string') clean.orgRole = p.orgRole as import('./hive').OrgRole;
+  if (p.reportsTo === null || typeof p.reportsTo === 'string') clean.reportsTo = p.reportsTo as string | null;
+  if (Array.isArray(p.projects)) clean.projects = p.projects.filter((x): x is string => typeof x === 'string');
+  if (p.model === null || typeof p.model === 'string') clean.model = p.model as string | null;
+  if (typeof p.canWorkAnyProject === 'boolean') clean.canWorkAnyProject = p.canWorkAnyProject;
+  return hive.updateAgentMeta(id, clean);
+});
+// ─── IPC: projects registry (validated CRUD over config.projects) ────────────
+ipcMain.handle('projects:list', () => projects.listProjects());
+ipcMain.handle('projects:upsert', (_evt, project: unknown) => projects.upsertProject(project));
+ipcMain.handle('projects:remove', (_evt, id: unknown) =>
+  typeof id === 'string' ? projects.removeProject(id) : { ok: false });
 
 // ─── IPC: semantic memory (MemPalace CLI) ───────────────────────────────────
 ipcMain.handle('hive:memoryStatus', () => { memory.resetBinCache(); return memory.status(); });
@@ -4207,6 +4244,10 @@ function computeReviewDiff(task: GateTask): DiffSnapshot | null {
   const baseSha = (mb.ok && mb.out.trim()) ? mb.out.trim() : baseRef;
   const nameStatusR = readonlyGit(cwd, ['diff', '--name-status', `${baseSha}..${headSha}`]);
   const patchR = readonlyGit(cwd, ['diff', `${baseSha}..${headSha}`]);
+  // FAIL-CLOSED: if EITHER git read failed we cannot trust the review input — return
+  // null so the gate parks the card as a diff_error (never review/accept a partial
+  // or empty result that a failed command produced).
+  if (!nameStatusR.ok || !patchR.ok) return null;
   const nameStatus = nameStatusR.out ?? '';
   let patch = patchR.out ?? '';
   const truncated = Buffer.byteLength(patch, 'utf8') > REVIEW_DIFF_MAX_BYTES;
@@ -4228,6 +4269,12 @@ const reviewGate = new ReviewGateController({
   liveIds: () => new Set(ptyToAgent.values()),
   receivable: (provider) => canReceiveInbox(provider as AgentProvider | undefined),
   computeDiff: computeReviewDiff,
+  currentHead: (task) => {
+    const ctx = task.assignee ? gitContexts.getByAgent(task.assignee) : undefined;
+    if (!ctx || !ctx.worktreePath || !existsSync(ctx.worktreePath)) return null;
+    const head = readonlyGit(ctx.worktreePath, ['rev-parse', 'HEAD']);
+    return head.ok && head.out.trim() ? head.out.trim() : null;
+  },
   openReview: (taskId, pin) => hive.openReview(taskId, pin),
   markPending: (taskId, attemptId, reviewerId, requestMessageId) => hive.markReviewPending(taskId, attemptId, reviewerId, requestMessageId),
   markSkipped: (taskId, pin, reason) => { hive.markReviewSkipped(taskId, pin, reason); },

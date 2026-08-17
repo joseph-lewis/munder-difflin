@@ -34,6 +34,7 @@ function harness(opts = {}) {
     liveIds: () => new Set(opts.liveIds ?? ['kevin-1', 'oscar-1']),
     receivable: () => true,
     computeDiff: () => (opts.diff === null ? null : diff),
+    currentHead: () => (opts.currentHead !== undefined ? opts.currentHead : (opts.diff === null ? null : diff.headSha)),
     openReview: (id, pin) => {
       const t = find(id); if (!t) return { ok: false };
       t.review = { required: true, state: 'awaiting', attemptId: 'att-1', headSha: pin.headSha, diffHash: pin.diffHash, fixRounds: t.review?.fixRounds ?? 0, infraAttempts: 0 };
@@ -137,4 +138,34 @@ test('an ungated project (no reviewerIds) is never touched by the gate', () => {
   h.ctrl.tick();
   assert.equal(h.find('T1').review, undefined, 'no review record created');
   assert.equal(h.sends.length, 0);
+});
+
+test('onRouted discards a PASS when HEAD drifted under review (stale_head)', () => {
+  const h = harness({ tasks: [done('T1')], currentHead: 'DIFFERENT_HEAD' });
+  h.ctrl.tick(); // pending, pinned headSha 'h1'
+  const req = h.sends.find((s) => s.to === 'oscar-1');
+  const sendsBefore = h.sends.length;
+  h.ctrl.onRouted({ from: 'oscar-1', in_reply_to: req.id, body: 'VERDICT: PASS' });
+  const t = h.find('T1');
+  assert.notEqual(t.review.state, 'pass', 'a PASS for a drifted head must not accept');
+  assert.ok(h.sends.length > sendsBefore, 're-dispatched a fresh review');
+});
+
+test('tick re-dispatches a pending review that timed out', () => {
+  const h = harness({ tasks: [done('T1')] });
+  h.ctrl.tick(); // → pending with requestedAt now
+  const t = h.find('T1');
+  // Force the pending request into the distant past.
+  t.review.requestedAt = Date.now() - (60 * 60 * 1000);
+  const sendsBefore = h.sends.length;
+  h.ctrl.tick();
+  assert.ok(h.sends.length > sendsBefore, 'a stuck pending review is re-dispatched after the timeout');
+});
+
+test('tick does NOT re-dispatch a fresh pending review (still within timeout)', () => {
+  const h = harness({ tasks: [done('T1')] });
+  h.ctrl.tick();
+  const sendsBefore = h.sends.length;
+  h.ctrl.tick(); // immediately again — still pending, not timed out
+  assert.equal(h.sends.length, sendsBefore, 'no duplicate dispatch while waiting');
 });

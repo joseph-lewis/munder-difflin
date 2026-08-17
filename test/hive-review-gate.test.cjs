@@ -187,6 +187,23 @@ test('openReview is idempotent for the same passed head', async (t) => {
   assert.equal(hive.tasks().tasks[0].review.state, 'pass', 'a passed head is not re-reviewed');
 });
 
+test('fixRounds are CUMULATIVE across a repair commit (new HEAD does not reset budget)', async (t) => {
+  const { hive } = await floor(t);
+  hive.writeTasks([doneCard('T1')]);
+  // Round 1: review on head h1 → FAIL → reopen (fixRounds=1).
+  const a1 = hive.openReview('T1', { headSha: 'h1' });
+  hive.markReviewPending('T1', a1.attemptId, 'oscar-1', 'req-1');
+  hive.recordReviewVerdict('T1', { attemptId: a1.attemptId, requestMessageId: 'req-1', reviewerId: 'oscar-1', pass: false, findings: 'x' }, { maxRounds: 1 });
+  assert.equal(hive.tasks().tasks[0].review.fixRounds, 1);
+  // Worker makes a REPAIR COMMIT → NEW head h2 → back to done → re-review.
+  hive.patchTask('T1', { status: 'done' });
+  const a2 = hive.openReview('T1', { headSha: 'h2' }); // different head!
+  assert.equal(hive.tasks().tasks[0].review.fixRounds, 1, 'the repair did not reset the budget');
+  hive.markReviewPending('T1', a2.attemptId, 'oscar-1', 'req-2');
+  const res = hive.recordReviewVerdict('T1', { attemptId: a2.attemptId, requestMessageId: 'req-2', reviewerId: 'oscar-1', pass: false, findings: 'still bad' }, { maxRounds: 1 });
+  assert.equal(res.disposition, 'blocked', 'second failure exhausts the budget despite the new head');
+});
+
 test('a NEW head after a pass mints a fresh attempt (re-review)', async (t) => {
   const { hive } = await floor(t);
   hive.writeTasks([doneCard('T1')]);

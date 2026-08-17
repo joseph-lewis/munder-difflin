@@ -1,0 +1,164 @@
+import { useCallback, useEffect, useState } from 'react';
+
+/**
+ * Projects settings — create/edit the office's Projects (Settings → Connections).
+ * A Project ties work to a repo + manager + reviewers + dispatch policy, which is
+ * what makes escalation and (later) autonomous pull-work deterministic. All writes
+ * go through the validated main path (window.cth.projectsUpsert/Remove).
+ */
+
+interface Project {
+  id: string;
+  name: string;
+  repoRoot?: string;
+  defaultBranch?: string;
+  githubRepo?: string;
+  primaryManagerId?: string | null;
+  reviewerIds?: string[];
+  dispatchPolicy?: 'assigned-only' | 'pull-when-idle' | 'auto';
+}
+
+const DISPATCH: Array<{ id: NonNullable<Project['dispatchPolicy']>; label: string }> = [
+  { id: 'assigned-only', label: 'Assigned only (safest — workers act only on pushed cards)' },
+  { id: 'pull-when-idle', label: 'Pull when idle (idle workers may lease eligible cards)' },
+  { id: 'auto', label: 'Auto (fully autonomous claim; still human-gated at merge)' }
+];
+
+const labelStyle: React.CSSProperties = {
+  fontFamily: 'var(--cth-font-display)', fontSize: 8, lineHeight: '12px',
+  color: 'var(--cth-ink-500)', textTransform: 'uppercase'
+};
+const input: React.CSSProperties = {
+  width: '100%', padding: '5px 8px', background: 'var(--cth-paper-100)', border: 'none',
+  boxShadow: 'inset 0 0 0 1px var(--cth-ink-300)', fontSize: 12, fontFamily: 'var(--cth-font-mono)'
+};
+const field: React.CSSProperties = { display: 'flex', flexDirection: 'column', gap: 3 };
+const btn: React.CSSProperties = {
+  padding: '5px 12px 3px', background: 'var(--cth-lemon)', boxShadow: 'inset 0 0 0 1px var(--cth-ink-900)',
+  border: 'none', fontFamily: 'var(--cth-font-display)', fontSize: 8, lineHeight: '14px',
+  color: 'var(--cth-ink-900)', cursor: 'pointer', textTransform: 'uppercase'
+};
+const ghost: React.CSSProperties = { ...btn, background: 'transparent', boxShadow: 'inset 0 0 0 1px var(--cth-ink-500)', color: 'var(--cth-ink-700)' };
+
+const blankDraft = (): Project => ({ id: '', name: '', defaultBranch: 'main', dispatchPolicy: 'pull-when-idle' });
+
+export function ProjectsSettings() {
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [draft, setDraft] = useState<Project | null>(null);
+  const [isNew, setIsNew] = useState(false);
+  const [err, setErr] = useState('');
+  const [note, setNote] = useState('');
+
+  const refresh = useCallback(async () => {
+    try { setProjects(await window.cth.projectsList()); } catch { /* not ready */ }
+  }, []);
+  useEffect(() => { void refresh(); }, [refresh]);
+
+  const flash = (m: string) => { setNote(m); setTimeout(() => setNote(''), 1800); };
+  const startNew = () => { setDraft(blankDraft()); setIsNew(true); setErr(''); };
+  const startEdit = (p: Project) => { setDraft({ ...p }); setIsNew(false); setErr(''); };
+  const cancel = () => { setDraft(null); setErr(''); };
+  const patch = (p: Partial<Project>) => setDraft((d) => (d ? { ...d, ...p } : d));
+
+  const save = async () => {
+    if (!draft) return;
+    setErr('');
+    const res = await window.cth.projectsUpsert(draft);
+    if (!res.ok) { setErr(res.error || 'Could not save'); return; }
+    flash(isNew ? 'Project created' : 'Project updated');
+    setDraft(null);
+    await refresh();
+  };
+
+  const remove = async (id: string) => {
+    await window.cth.projectsRemove(id);
+    flash('Removed');
+    await refresh();
+  };
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+      <div>
+        <div style={{ ...labelStyle, marginBottom: 6 }}>Projects</div>
+        <span style={{ fontSize: 12, lineHeight: '16px', color: 'var(--cth-ink-500)' }}>
+          A project ties work to a repo, a manager, reviewers, and a dispatch policy. Meeting TODOs and
+          escalation route by project; workers pull work only from projects they belong to.
+        </span>
+      </div>
+
+      {draft ? (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, padding: '10px', background: 'var(--cth-paper-100)', boxShadow: 'inset 0 0 0 1px var(--cth-ink-300)' }}>
+          <div style={field}>
+            <span style={labelStyle}>Name</span>
+            <input style={input} value={draft.name} placeholder="e.g. BusMinder"
+              onChange={(e) => patch({ name: e.target.value, ...(isNew ? { id: e.target.value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) } : {}) })} />
+          </div>
+          <div style={field}>
+            <span style={labelStyle}>Id {isNew ? '' : '(fixed)'}</span>
+            <input style={{ ...input, opacity: isNew ? 1 : 0.6 }} value={draft.id} readOnly={!isNew}
+              onChange={(e) => patch({ id: e.target.value })} />
+          </div>
+          <div style={field}>
+            <span style={labelStyle}>Repo root (absolute path)</span>
+            <input style={input} value={draft.repoRoot ?? ''} placeholder="/Users/you/src/Projects/BusMinder"
+              onChange={(e) => patch({ repoRoot: e.target.value })} />
+          </div>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <div style={{ ...field, flex: 1 }}>
+              <span style={labelStyle}>Default branch</span>
+              <input style={input} value={draft.defaultBranch ?? ''} placeholder="main"
+                onChange={(e) => patch({ defaultBranch: e.target.value })} />
+            </div>
+            <div style={{ ...field, flex: 1 }}>
+              <span style={labelStyle}>GitHub repo (owner/repo)</span>
+              <input style={input} value={draft.githubRepo ?? ''} placeholder="owner/repo"
+                onChange={(e) => patch({ githubRepo: e.target.value })} />
+            </div>
+          </div>
+          <div style={field}>
+            <span style={labelStyle}>Project manager (agent id)</span>
+            <input style={input} value={draft.primaryManagerId ?? ''} placeholder="e.g. jim  (workers escalate here first)"
+              onChange={(e) => patch({ primaryManagerId: e.target.value || null })} />
+          </div>
+          <div style={field}>
+            <span style={labelStyle}>Dispatch policy</span>
+            <select style={{ ...input, fontFamily: 'var(--cth-font-mono)' }} value={draft.dispatchPolicy ?? 'pull-when-idle'}
+              onChange={(e) => patch({ dispatchPolicy: e.target.value as Project['dispatchPolicy'] })}>
+              {DISPATCH.map((d) => <option key={d.id} value={d.id}>{d.label}</option>)}
+            </select>
+          </div>
+          {err && <span style={{ fontSize: 12, color: 'var(--cth-danger, #c0392b)' }}>{err}</span>}
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button type="button" style={btn} onClick={() => void save()}>{isNew ? 'Create' : 'Save'}</button>
+            <button type="button" style={ghost} onClick={cancel}>Cancel</button>
+          </div>
+        </div>
+      ) : (
+        <button type="button" style={{ ...btn, alignSelf: 'flex-start' }} onClick={startNew}>+ Add project</button>
+      )}
+
+      {projects.length > 0 && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+          {projects.map((p) => (
+            <div key={p.id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, padding: '7px 10px', background: 'var(--cth-paper-100)', boxShadow: 'inset 0 0 0 1px var(--cth-ink-300)' }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 1, minWidth: 0 }}>
+                <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--cth-ink-900)' }}>
+                  {p.name} <code style={{ fontFamily: 'var(--cth-font-mono)', fontSize: 11, color: 'var(--cth-ink-500)', fontWeight: 400 }}>{p.id}</code>
+                </span>
+                <span style={{ fontSize: 11, color: 'var(--cth-ink-500)', fontFamily: 'var(--cth-font-mono)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {p.dispatchPolicy ?? 'pull-when-idle'}{p.primaryManagerId ? ` · PM: ${p.primaryManagerId}` : ''}{p.repoRoot ? ` · ${p.repoRoot}` : ''}
+                </span>
+              </div>
+              <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                <button type="button" style={ghost} onClick={() => startEdit(p)}>edit</button>
+                <button type="button" style={ghost} onClick={() => void remove(p.id)}>remove</button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {note && <span style={{ fontSize: 12, color: 'var(--cth-mint)' }}>{note}</span>}
+    </div>
+  );
+}

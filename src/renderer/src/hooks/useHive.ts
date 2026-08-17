@@ -898,6 +898,9 @@ export function useHive(config: HarnessConfig | null): void {
         command: rec.command,
         provider: rec.provider as Agent['provider'],
         isGod: false,
+        orgRole: (rec as { orgRole?: 'orchestrator' | 'manager' | 'worker' }).orgRole,
+        projects: (rec as { projects?: string[] }).projects,
+        model: (rec as { model?: string }).model,
         recentTextTs: Date.now()
       };
       useStore.getState().addAgent(agent);

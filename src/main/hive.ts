@@ -230,11 +230,21 @@ export interface HiveTask {
  *  reviewerIds) is accepted purely on `status:'done'`. A card WITH a review record
  *  is accepted only when the gate cleared it ('pass') or smart-policy waived it
  *  ('skipped'). 'awaiting'/'pending'/'fail'/'blocked' are NOT accepted. */
-export function isAcceptedDone(task: Pick<HiveTask, 'status' | 'review'>): boolean {
+export function isAcceptedDone(
+  task: Pick<HiveTask, 'status' | 'review'>,
+  opts?: { gated?: boolean }
+): boolean {
   if (task.status !== 'done') return false;
   const r = task.review;
-  if (!r || !r.required) return true; // legacy / ungated card
-  return r.state === 'pass' || r.state === 'skipped';
+  if (r && r.required) return r.state === 'pass' || r.state === 'skipped';
+  // No review record yet. If the CALLER knows this card's project requires review
+  // (`gated:true`), a bare 'done' is NOT yet accepted — it's in the brief window
+  // before the gate observer stamps it. This closes the race where an irreversible
+  // consumer (Slack/webhook) could fire in the 5s before review opens. When the
+  // caller doesn't know (or the project is ungated), a bare 'done' is accepted
+  // (legacy / flat behaviour).
+  if (opts?.gated) return false;
+  return true;
 }
 
 /** Organizational rank in the office hierarchy. Distinct from `role` (which is a
@@ -282,6 +292,12 @@ export interface AgentMeta {
    *  work from. A worker only pulls unassigned cards whose `projectId` is in this set.
    *  A manager listed as a project's primaryManagerId owns that project's triage. */
   projects?: string[];
+  /** Explicit per-agent model override. When set it wins over the orgRole/role tier
+   *  default (see config.modelForRole precedence). Unset ⇒ tier default applies. */
+  model?: string;
+  /** Cross-project floater: when true, a worker may pull eligible unassigned cards
+   *  from ANY project (not just those in `projects`). Managers/god are unaffected. */
+  canWorkAnyProject?: boolean;
 }
 
 export interface RegistryAgent extends AgentMeta {
@@ -789,6 +805,10 @@ export class HiveManager {
       // EXPLICIT null (⇒ clear it). Using ?? would make null uncleaarable.
       reportsTo: meta.reportsTo !== undefined ? meta.reportsTo : (prev?.reportsTo ?? null),
       projects: meta.projects ?? prev?.projects ?? [],
+      // Per-agent model override + floater flag: preserved across respawn unless the
+      // spawn metadata explicitly provides them.
+      model: meta.model ?? prev?.model,
+      canWorkAnyProject: meta.canWorkAnyProject ?? prev?.canWorkAnyProject,
       status: 'idle',
       cwdValid: cwd.valid,
       // A (re)spawn always means a live terminal — clear any prior archived flag.
@@ -995,6 +1015,67 @@ export class HiveManager {
       this.appendLog({ kind: 'archive', agentId: id, archived });
       this.commit(`hive: ${archived ? 'archive' : 'unarchive'} ${id}`);
     } catch { /* best-effort — never crash a lifecycle handler */ }
+  }
+
+  /**
+   * Update an agent's ORG metadata (rank/report-chain/projects/model/floater) with
+   * validation. This is the single authoritative mutation path for hierarchy edits
+   * from the UI. Rejects:
+   *   - unknown agent;
+   *   - an invalid orgRole;
+   *   - changing the GOD's rank away from orchestrator (protected);
+   *   - a reportsTo that points at itself or forms a cycle in the report chain;
+   *   - a reportsTo that names an unknown agent.
+   * Applies only the provided fields (undefined = leave as-is; `reportsTo: null`
+   * clears it). Persists + commits. Returns ok/reason so the IPC can surface errors.
+   */
+  updateAgentMeta(
+    id: string,
+    patch: {
+      orgRole?: OrgRole;
+      reportsTo?: string | null;
+      projects?: string[];
+      model?: string | null;
+      canWorkAnyProject?: boolean;
+    }
+  ): { ok: true } | { ok: false; reason: string } {
+    const root = this.root();
+    if (!root) return { ok: false, reason: 'no hive' };
+    const reg = this.registry();
+    const agent = reg.agents[id];
+    if (!agent) return { ok: false, reason: 'unknown agent' };
+
+    if (patch.orgRole !== undefined) {
+      if (!['orchestrator', 'manager', 'worker'].includes(patch.orgRole)) return { ok: false, reason: 'invalid orgRole' };
+      if (agent.isGod && patch.orgRole !== 'orchestrator') return { ok: false, reason: 'the boss is always the orchestrator' };
+      if (!agent.isGod && patch.orgRole === 'orchestrator') return { ok: false, reason: 'only the boss can be the orchestrator' };
+    }
+
+    if (patch.reportsTo !== undefined && patch.reportsTo !== null) {
+      if (patch.reportsTo === id) return { ok: false, reason: 'an agent cannot report to itself' };
+      if (!reg.agents[patch.reportsTo]) return { ok: false, reason: 'reportsTo names an unknown agent' };
+      // Walk the proposed chain to detect a cycle: follow reportsTo from the target;
+      // if we come back to `id`, the edit would create a loop.
+      let cursor: string | null | undefined = patch.reportsTo;
+      const seen = new Set<string>([id]);
+      let hops = 0;
+      while (cursor && hops++ < 64) {
+        if (seen.has(cursor)) return { ok: false, reason: 'that would create a reporting cycle' };
+        seen.add(cursor);
+        cursor = reg.agents[cursor]?.reportsTo ?? null;
+      }
+    }
+
+    if (patch.orgRole !== undefined) agent.orgRole = patch.orgRole;
+    if (patch.reportsTo !== undefined) agent.reportsTo = patch.reportsTo;
+    if (patch.projects !== undefined) agent.projects = patch.projects.filter((p) => typeof p === 'string');
+    if (patch.model !== undefined) agent.model = patch.model === null ? undefined : (patch.model.trim() || undefined);
+    if (patch.canWorkAnyProject !== undefined) agent.canWorkAnyProject = patch.canWorkAnyProject;
+    agent.lastSeen = Date.now();
+    this.writeJson(join(root, 'registry.json'), reg);
+    this.appendLog({ kind: 'org_update', agentId: id });
+    try { this.commit(`hive: org update ${id}`); } catch { /* non-fatal */ }
+    return { ok: true };
   }
 
   /**
@@ -1988,6 +2069,13 @@ export class HiveManager {
     // re-open (e.g. observer restart while still awaiting/pending) preserves it.
     const sameHead = !!prev && prev.headSha === pin.headSha && !!pin.headSha;
     const attemptId = sameHead && prev?.attemptId ? prev.attemptId : `rev-${stamp()}-${shortRand()}`;
+    // fixRounds is CUMULATIVE across the whole review cycle of a task, NOT reset when
+    // HEAD changes: a worker's repair commit produces a NEW head, so resetting on
+    // head-change would let a fail→commit→done loop run forever without ever hitting
+    // budget_exhausted (Codex P2). We only forget the count if the previous review had
+    // already PASSED/been SKIPPED (a genuinely new body of work after acceptance).
+    const priorSettled = prev?.state === 'pass' || prev?.state === 'skipped';
+    const carryRounds = prev && !priorSettled ? (prev.fixRounds ?? 0) : 0;
     const review: TaskReview = {
       required: true,
       state: 'awaiting',
@@ -1995,7 +2083,7 @@ export class HiveManager {
       baseSha: pin.baseSha,
       headSha: pin.headSha,
       diffHash: pin.diffHash,
-      fixRounds: sameHead ? (prev?.fixRounds ?? 0) : 0,
+      fixRounds: carryRounds,
       infraAttempts: sameHead ? (prev?.infraAttempts ?? 0) : 0,
       requestedAt: prev?.requestedAt,
       // carry forward reviewer/findings history only within the same head

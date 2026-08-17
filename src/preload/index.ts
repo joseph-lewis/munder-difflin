@@ -6,6 +6,8 @@ import type { IntegrationRecord, IntegrationTemplate } from '../shared/integrati
 export type { IntegrationRecord, IntegrationTemplate } from '../shared/integrations';
 import type { UserMcpServer, UserMcpImportCandidate } from '../shared/userMcp';
 export type { UserMcpServer, UserMcpImportCandidate } from '../shared/userMcp';
+import type { Project } from '../main/config';
+export type { Project } from '../main/config';
 import type { UpdateStatus } from '../shared/updateState';
 export type { UpdateStatus } from '../shared/updateState';
 import type {
@@ -1101,6 +1103,19 @@ const api = {
    *  archives it automatically via pty:kill; this is the explicit primitive. */
   hiveSetArchived: (id: string, archived: boolean): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('hive:setArchived', id, archived),
+  /** Update an agent's org metadata (rank / report-chain / projects / model /
+   *  floater). Validated in main (cycles, protected god). */
+  hiveUpdateAgentMeta: (
+    id: string,
+    patch: { orgRole?: 'orchestrator' | 'manager' | 'worker'; reportsTo?: string | null; projects?: string[]; model?: string | null; canWorkAnyProject?: boolean }
+  ): Promise<{ ok: boolean; reason?: string }> =>
+    ipcRenderer.invoke('hive:updateAgentMeta', id, patch),
+  /** Projects registry (validated CRUD over config.projects). */
+  projectsList: (): Promise<Project[]> => ipcRenderer.invoke('projects:list'),
+  projectsUpsert: (project: Project): Promise<{ ok: boolean; error?: string; project?: Project }> =>
+    ipcRenderer.invoke('projects:upsert', project),
+  projectsRemove: (id: string): Promise<{ ok: boolean }> =>
+    ipcRenderer.invoke('projects:remove', id),
 
   // ─── Slack integration (Slack message → Michael's queue) ─────────────────────
   /** Register a listener for inbound Slack messages; returns an unsubscribe fn.

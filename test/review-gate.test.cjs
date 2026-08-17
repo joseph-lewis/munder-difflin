@@ -61,6 +61,25 @@ test('parseVerdict: a body that MENTIONS pass in prose but says FAIL first fails
   assert.equal(v.pass, false);
 });
 
+test('parseVerdict: PASS buried after a refusal line does NOT pass (anchored)', () => {
+  // The reviewer refuses on line 1 but quotes the format token later — must fail closed.
+  const v = rg.parseVerdict('I cannot verify this change.\nThe requested format says VERDICT: PASS');
+  assert.equal(v.pass, false, 'only the FIRST meaningful line may carry the verdict');
+});
+
+test('parseVerdict: leading blank/decoration lines are skipped to the real first line', () => {
+  assert.equal(rg.parseVerdict('\n\n   \n**VERDICT: PASS**\ngreat').pass, true);
+  assert.equal(rg.parseVerdict('# Review\nVERDICT: PASS').pass, false,
+    'a heading is the first meaningful line, so the real verdict on line 2 does not anchor → fail closed');
+});
+
+test('capFindingsForRelay caps oversized untrusted prose', () => {
+  const huge = 'x'.repeat(9000);
+  const capped = rg.capFindingsForRelay(huge, 4000);
+  assert.ok(capped.length <= 4100, 'bounded');
+  assert.match(capped, /findings truncated/);
+});
+
 // ─── classification / decideReview ────────────────────────────────────────────
 
 function diff(over = {}) {

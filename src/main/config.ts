@@ -777,25 +777,40 @@ export interface RoleHint {
   isGod?: boolean;
   role?: string;
   capabilities?: string[];
+  /** Org rank (orchestrator/manager/worker). When set, it drives the tier default
+   *  ahead of the free-text role/capability keyword sniff. */
+  orgRole?: 'orchestrator' | 'manager' | 'worker';
+  /** Explicit per-agent model override — always wins when set. */
+  model?: string;
 }
 
-/** Default model for an agent given its role (Lane A #6.4): Opus for the god,
- *  Haiku for narrow helpers (triage / routing / verification / formatting),
- *  Sonnet for general workers. Returns a model id (matching AGENT_MODELS) or
- *  undefined to fall back to the CLI default. This is only a DEFAULT — an
- *  explicit per-agent model selection always wins. */
+/** Default model for an agent (precedence, per Codex plan office-ux-4411):
+ *    1. explicit per-agent `model` override — always wins;
+ *    2. `orgRole` tier default (orchestrator→god model, manager→worker model,
+ *       worker→helper if the role text is a narrow helper else worker model);
+ *    3. legacy free-text role/capability keyword sniff (back-compat when orgRole
+ *       is unset);
+ *  else the provider default (undefined). Returns a model id (matching
+ *  AGENT_MODELS) or undefined to fall back to the CLI default. */
 export function modelForRole(
   meta: RoleHint,
   config?: Pick<HarnessConfig, 'godProvider' | 'godModel'>
 ): string | undefined {
-  if (meta.isGod) {
+  // 1. Explicit per-agent override always wins (non-god; god uses godModel).
+  if (!meta.isGod && meta.model && meta.model.trim()) return meta.model.trim();
+  if (meta.isGod || meta.orgRole === 'orchestrator') {
     // GOD engine is selectable: an explicit godModel wins, else the chosen
     // provider's recommended orchestrator model, else the legacy Opus default.
     const preset = providerPreset(config?.godProvider ?? 'claude');
     return config?.godModel ?? preset.recommendedOrchestratorModel ?? MODEL_GOD;
   }
   const hay = `${meta.role ?? ''} ${(meta.capabilities ?? []).join(' ')}`.toLowerCase();
-  if (/\b(triage|rout|verif|lint|format|summar|classif|label)/.test(hay)) return MODEL_HELPER;
+  const isHelperText = /\b(triage|rout|verif|lint|format|summar|classif|label)/.test(hay);
+  // 2. orgRole tier default.
+  if (meta.orgRole === 'manager') return MODEL_WORKER;      // managers run the general model
+  if (meta.orgRole === 'worker') return isHelperText ? MODEL_HELPER : MODEL_WORKER;
+  // 3. Legacy keyword sniff (orgRole unset).
+  if (isHelperText) return MODEL_HELPER;
   return MODEL_WORKER;
 }
 

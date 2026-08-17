@@ -13,6 +13,7 @@ import { ThreadsPanel } from './ThreadsPanel';
 import { ToolWaterfall } from './ToolWaterfall';
 import { AgentControlStrip } from './AgentControlStrip';
 import { GitTab } from './GitTab';
+import { OrgRolePanel } from './OrgRolePanel';
 import { Icon } from './Icon';
 import { useStore, type Agent } from '@/store/store';
 import { usePtyParser } from '@/hooks/usePtyParser';
@@ -148,6 +149,9 @@ export function AgentDetailPanel({ agent }: AgentDetailPanelProps) {
 
       {/* #7C — operator control (pause / halt / steer) for live agents */}
       {isReal && <AgentControlStrip agentId={agent.id} />}
+
+      {/* Org role / delegation editor (non-god). */}
+      <OrgRolePanel agent={agent} />
 
       {/* Tabs */}
       <SidebarTabs current={sidebarTab} accent={agent.accent} onChange={setSidebarTab} />

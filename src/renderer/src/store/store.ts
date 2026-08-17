@@ -87,6 +87,15 @@ export interface Agent {
    *  (in the store's `archivedAgents` list + the hive registry) but flagged and
    *  kept off the floor; only live-PTY agents are 'active'. */
   archived?: boolean;
+  /** Org rank (orchestrator/manager/worker) — drives the role badge + escalation +
+   *  pull-work eligibility. Absent ⇒ orchestrator for the god, else worker. */
+  orgRole?: 'orchestrator' | 'manager' | 'worker';
+  /** Escalation fallback target (agent id) when no project manager resolves a block. */
+  reportsTo?: string | null;
+  /** Stable project ids this agent belongs to / may pull work from. */
+  projects?: string[];
+  /** Cross-project floater: a worker may pull eligible cards from ANY project. */
+  canWorkAnyProject?: boolean;
   /** Hive protocol to TYPE into this agent's TUI as its first turn, set at spawn
    *  for `seedDelivery:'type-into-tui'` providers (Crush) whose bare TUI rejects a
    *  positional seed. useHive types it once after boot-grace then clears it.
