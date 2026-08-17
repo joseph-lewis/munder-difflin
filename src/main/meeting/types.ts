@@ -111,6 +111,9 @@ export interface MeetingSettings {
   requiredSinks: RequiredSinks;
   /** Whisper model. */
   whisperModel: string;
+  /** Label for the user's own (mic) channel in transcripts, e.g. 'Joseph (Me)'.
+   *  Defaults to 'Me' when unset. */
+  meLabel?: string;
   /** Obsidian vault path for filing notes (main-process direct write). */
   obsidianVaultPath?: string;
   /** Sub-folder in the vault for meeting notes. Default 'Meetings'. */

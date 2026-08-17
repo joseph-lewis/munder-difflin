@@ -18,7 +18,6 @@
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { existsSync, statSync } from 'node:fs';
-import { basename } from 'node:path';
 import { CaptureManager } from './capture';
 import { Transcriber, type WhisperModel } from './transcribe';
 import { MeetingStore, sha256File } from './store';
@@ -67,6 +66,11 @@ export class MeetingManager extends EventEmitter {
     // Bubble frame-health so the UI can show "audio-only (window minimized)".
     this.capture.on('frames', (n: number) => this.emit('frames', { id: this.activeId, frames: n }));
     this.capture.on('stream_stopped', (msg: string) => this.emit('stream_stopped', { id: this.activeId, msg }));
+    // The CaptureManager is an EventEmitter that may emit 'error' (e.g. sidecar
+    // reports a mid-recording failure). An EventEmitter with no 'error' listener
+    // throws and crashes the process — so we always absorb it here and re-emit
+    // it as a namespaced meeting event instead.
+    this.capture.on('error', (e: Error) => this.emit('capture-error', { id: this.activeId, error: e?.message ?? String(e) }));
   }
 
   active(): boolean {
@@ -131,7 +135,13 @@ export class MeetingManager extends EventEmitter {
       receipts: []
     };
     this.store.journal({ at: Date.now(), meetingId: id, from: 'INIT', to: 'CAPTURING' });
-    this.store.write(manifest);
+    // Fail-closed: if we can't durably persist the manifest (full disk, rename
+    // error), do NOT start recording — a meeting with no durable state can't be
+    // processed or reliably stopped. Better to refuse than to capture blind.
+    const wrote = this.store.write(manifest);
+    if (!wrote.ok) {
+      return { ok: false, error: `could not persist meeting state: ${wrote.error}` };
+    }
 
     const started = await this.capture.start({ windowId: opts.windowId, outDir: dir, mic: opts.mic, system: opts.system });
     if (!started.ok) {
@@ -154,8 +164,13 @@ export class MeetingManager extends EventEmitter {
     if (!id) return { ok: false, error: 'not recording' };
     const manifest = this.store.read(id);
     if (!manifest) {
+      // The manifest is gone but the native recorder is still capturing — we
+      // MUST stop it, or it runs until the process exits and later stop() calls
+      // report "not recording". Stop capture, then report the lost state.
+      await this.capture.stop().catch(() => undefined);
       this.activeId = null;
-      return { ok: false, error: 'manifest missing' };
+      this.emit('failed', { id, error: 'manifest missing; capture stopped' });
+      return { ok: false, meetingId: id, error: 'manifest missing (capture stopped)' };
     }
 
     this.store.transition(manifest, 'FINALIZING');
@@ -224,18 +239,34 @@ export class MeetingManager extends EventEmitter {
       const micTrack = manifest.files.find((f) => f.kind === 'mic-audio')?.path;
       const systemTrack = manifest.files.find((f) => f.kind === 'system-audio')?.path;
       const videoTrack = manifest.files.find((f) => f.kind === 'video')?.path;
+      const settings = this.deps.getSettings();
       const t = await this.transcriber.transcribe({
         outDir: dir,
         micTrack,
         systemTrack,
         // Fall back to the video's audio track if no separate audio was captured.
-        mixedTrack: !micTrack && !systemTrack ? videoTrack : undefined
+        mixedTrack: !micTrack && !systemTrack ? videoTrack : undefined,
+        meLabel: settings.meLabel
       });
       if (!t.ok) {
         manifest.error = `transcription failed: ${t.error}`;
         this.store.transition(manifest, 'FAILED', manifest.error);
         this.emit('failed', { id, error: manifest.error });
         return;
+      }
+      // DATA-LOSS GUARD: if a requested channel FAILED to transcribe, protect
+      // that channel's raw audio from purge (never delete audio we never turned
+      // into text). Mark the corresponding media file non-purgeable so even a
+      // later FILED_VERIFIED purge leaves it on disk for re-processing.
+      if (!t.allTracksOk) {
+        const protectKind = (kind: ManifestFile['kind']): void => {
+          const f = manifest.files.find((x) => x.kind === kind);
+          if (f) f.purgeable = false;
+        };
+        if (micTrack && t.tracks.me === false) protectKind('mic-audio');
+        if (systemTrack && t.tracks.them === false) protectKind('system-audio');
+        if (!micTrack && !systemTrack && t.tracks.mixed === false) protectKind('video');
+        this.emit('warning', { id, msg: `partial transcription; protected failed channel(s) from purge: ${t.error}` });
       }
       const transcriptPath = await this.transcriber.writeTranscript(dir, t.markdown);
       const tSha = sha256File(transcriptPath);
@@ -268,21 +299,25 @@ export class MeetingManager extends EventEmitter {
       // 3) File (main-process direct write + read-back).
       this.store.transition(manifest, 'FILING');
       this.emit('progress', { id, state: 'FILING' });
-      const settings = this.deps.getSettings();
-      const date = new Date(manifest.createdAt).toISOString().slice(0, 10);
-      const dossier = renderDossier({
-        manifest,
-        date,
-        summary: outputs?.summary,
-        actionItems: outputs?.actionItems,
-        decisions: outputs?.decisions,
-        notes: outputs?.notes,
-        attendees: outputs?.attendees,
-        transcriptRef: basename(transcriptPath)
-      });
+      // Local calendar date (NOT UTC) — a meeting after midnight local time must
+      // file under the user's date, not the previous UTC day.
+      const date = localDate(manifest.createdAt);
       const filed = fileDossier({
         meetingDir: dir,
-        dossierMarkdown: dossier,
+        // Rendered once per destination so each note's transcript [[link]]
+        // resolves in THAT destination (local basename vs in-vault copy).
+        renderNote: (transcriptLinkTarget: string) =>
+          renderDossier({
+            manifest,
+            date,
+            summary: outputs?.summary,
+            actionItems: outputs?.actionItems,
+            decisions: outputs?.decisions,
+            notes: outputs?.notes,
+            attendees: outputs?.attendees,
+            transcriptRef: transcriptLinkTarget
+          }),
+        transcriptPath,
         obsidianVaultPath: settings.obsidianVaultPath,
         obsidianFolder: settings.obsidianFolder || 'Meetings',
         date,
@@ -417,6 +452,13 @@ function statSafeBytes(path: string): number {
   } catch {
     return 0;
   }
+}
+
+/** Local (not UTC) calendar date as YYYY-MM-DD. */
+function localDate(ms: number): string {
+  const d = new Date(ms);
+  const pad = (n: number): string => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
 export * from './types';

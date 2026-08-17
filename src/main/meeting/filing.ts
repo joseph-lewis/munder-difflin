@@ -8,7 +8,7 @@
  * Nothing here trusts a timer or an agent's word: every write is read back and
  * checksummed before it counts as a receipt.
  */
-import { existsSync, mkdirSync, writeFileSync, readFileSync, rmSync, lstatSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync, readFileSync, copyFileSync, rmSync, lstatSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 import type { MeetingManifest, SinkReceipt, ManifestFile } from './types';
@@ -74,11 +74,22 @@ export function renderDossier(input: {
   return lines.join('\n');
 }
 
-/** Write the dossier into the meeting dir AND (if configured) the Obsidian
- *  vault, reading each back to verify. Returns receipts for each sink. */
+/**
+ * Write the dossier into the meeting dir AND (if configured) the Obsidian vault,
+ * reading each back to verify. When filing to an external vault we also COPY the
+ * transcript next to the note under a unique name, so the note's [[link]]
+ * resolves inside the vault (Obsidian can't link to a file outside it, and a
+ * bare "transcript.md" collides across meetings).
+ *
+ * `renderNote(transcriptLinkTarget)` is called once per destination so each note
+ * embeds a link that resolves in THAT destination.
+ */
 export function fileDossier(input: {
   meetingDir: string;
-  dossierMarkdown: string;
+  /** Renders the dossier given the transcript link target (a vault-relative
+   *  note name for Obsidian, or the basename for the local copy). */
+  renderNote: (transcriptLinkTarget: string) => string;
+  transcriptPath?: string; // absolute path to transcript.md in the meeting dir
   obsidianVaultPath?: string;
   obsidianFolder: string;
   date: string;
@@ -87,35 +98,46 @@ export function fileDossier(input: {
 }): { receipts: SinkReceipt[]; noteFiles: ManifestFile[] } {
   const receipts: SinkReceipt[] = [];
   const noteFiles: ManifestFile[] = [];
-  const wanted = sha256(input.dossierMarkdown);
+  const idShort = input.meetingId.slice(0, 8);
+  const baseName = `${input.date}-${slug(input.title || 'meeting')}-${idShort}`;
 
   // 1) Local dossier (always) — the durable source of truth in the meeting dir.
+  //    Its transcript link is the local basename (they sit side by side).
+  const localMd = input.renderNote('transcript.md');
+  const localWanted = sha256(localMd);
   const localPath = join(input.meetingDir, 'dossier.md');
   try {
-    writeFileSync(localPath, input.dossierMarkdown, 'utf8');
+    writeFileSync(localPath, localMd, 'utf8');
     const back = readFileSync(localPath, 'utf8');
-    const ok = sha256(back) === wanted;
-    receipts.push({ sink: 'local-dossier', ok, ref: localPath, sha256: wanted, at: Date.now(), error: ok ? undefined : 'read-back mismatch' });
-    if (ok) noteFiles.push({ path: localPath, bytes: Buffer.byteLength(back), sha256: wanted, purgeable: false, kind: 'note' });
+    const ok = sha256(back) === localWanted;
+    receipts.push({ sink: 'local-dossier', ok, ref: localPath, sha256: localWanted, at: Date.now(), error: ok ? undefined : 'read-back mismatch' });
+    if (ok) noteFiles.push({ path: localPath, bytes: Buffer.byteLength(back), sha256: localWanted, purgeable: false, kind: 'note' });
   } catch (e) {
     receipts.push({ sink: 'local-dossier', ok: false, ref: localPath, at: Date.now(), error: e instanceof Error ? e.message : String(e) });
   }
 
-  // 2) Obsidian vault (if a vault path is configured) — main-process direct
-  //    write, read back + checksum. This is the authoritative filing path; agent
-  //    MCP writes (if any) are enrichment, never the deletion receipt.
+  // 2) Obsidian vault (if configured) — copy the transcript into the vault under
+  //    a unique name, render a note whose link targets that name, write + verify.
   if (input.obsidianVaultPath && input.obsidianVaultPath.trim()) {
-    const safeName = `${input.date}-${slug(input.title || 'meeting')}-${input.meetingId.slice(0, 8)}.md`;
     const folder = join(input.obsidianVaultPath, input.obsidianFolder);
-    const notePath = join(folder, safeName);
+    const transcriptVaultName = `${baseName}-transcript.md`;
+    let transcriptLink = 'transcript.md';
     try {
       mkdirSync(folder, { recursive: true });
-      writeFileSync(notePath, input.dossierMarkdown, 'utf8');
+      // Copy the transcript beside the note so the [[link]] resolves in-vault.
+      if (input.transcriptPath && existsSync(input.transcriptPath)) {
+        copyFileSync(input.transcriptPath, join(folder, transcriptVaultName));
+        transcriptLink = transcriptVaultName.replace(/\.md$/, ''); // wikilink form
+      }
+      const vaultMd = input.renderNote(transcriptLink);
+      const vaultWanted = sha256(vaultMd);
+      const notePath = join(folder, `${baseName}.md`);
+      writeFileSync(notePath, vaultMd, 'utf8');
       const back = readFileSync(notePath, 'utf8');
-      const ok = sha256(back) === wanted;
-      receipts.push({ sink: 'obsidian', ok, ref: notePath, sha256: wanted, at: Date.now(), error: ok ? undefined : 'read-back mismatch' });
+      const ok = sha256(back) === vaultWanted;
+      receipts.push({ sink: 'obsidian', ok, ref: notePath, sha256: vaultWanted, at: Date.now(), error: ok ? undefined : 'read-back mismatch' });
     } catch (e) {
-      receipts.push({ sink: 'obsidian', ok: false, ref: notePath, at: Date.now(), error: e instanceof Error ? e.message : String(e) });
+      receipts.push({ sink: 'obsidian', ok: false, ref: join(folder, `${baseName}.md`), at: Date.now(), error: e instanceof Error ? e.message : String(e) });
     }
   }
 
@@ -151,9 +173,26 @@ export function purgeAv(input: {
   // Pre-flight: the transcript must be present and NOT in the purge set.
   const purgeable = input.files.filter((f) => f.purgeable);
   const retained = input.files.filter((f) => !f.purgeable);
-  const hasTranscript = retained.some((f) => f.kind === 'transcript');
-  if (!hasTranscript) {
+  const transcript = retained.find((f) => f.kind === 'transcript');
+  if (!transcript) {
     return { ok: false, deleted, skipped, error: 'refusing to purge: no retained transcript in manifest' };
+  }
+  // REVALIDATE the transcript on disk RIGHT NOW (defends against a grace-window
+  // where the file was deleted/truncated/corrupted after it was recorded). Only
+  // once we've confirmed the retained backup is intact do we delete any source.
+  try {
+    const st = existsSync(transcript.path) ? lstatSync(transcript.path) : null;
+    if (!st || !st.isFile() || st.size <= 0) {
+      return { ok: false, deleted, skipped, error: 'refusing to purge: retained transcript missing or empty on disk' };
+    }
+    if (transcript.sha256) {
+      const actual = createHash('sha256').update(readFileSync(transcript.path)).digest('hex');
+      if (actual !== transcript.sha256) {
+        return { ok: false, deleted, skipped, error: 'refusing to purge: retained transcript checksum mismatch (corrupted?)' };
+      }
+    }
+  } catch (e) {
+    return { ok: false, deleted, skipped, error: `refusing to purge: transcript revalidation failed: ${e instanceof Error ? e.message : String(e)}` };
   }
 
   for (const f of purgeable) {

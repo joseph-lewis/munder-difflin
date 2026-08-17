@@ -98,6 +98,10 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
     private var sessionStarted = false
     private var frameCount = 0
     private var lastFrameEmit = Date()
+    // Serializes the one-time writer-session startup across the separate
+    // screen/system/mic dispatch queues, so two first-samples can't both see
+    // sessionStarted==false and call startSession twice (or append before start).
+    private let sessionLock = NSLock()
 
     init(outDir: URL, wantMic: Bool, wantSystem: Bool) {
         self.outDir = outDir
@@ -186,12 +190,18 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
         guard CMSampleBufferDataIsReady(sampleBuffer) else { return }
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
 
+        // One-time, thread-safe session startup. All writers start at the same
+        // source time (the first sample seen on any queue). Until the session is
+        // started we DROP samples rather than append them, because appending
+        // before startSession fails the AVAssetWriter.
+        sessionLock.lock()
         if !sessionStarted {
             sessionStarted = true
             videoWriter?.startSession(atSourceTime: pts)
             systemAudioWriter?.startSession(atSourceTime: pts)
             micWriter?.startSession(atSourceTime: pts)
         }
+        sessionLock.unlock()
 
         switch type {
         case .screen:

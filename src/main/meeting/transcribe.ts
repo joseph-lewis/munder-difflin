@@ -41,6 +41,13 @@ export interface TranscriptResult {
   /** Flattened, speaker-prefixed markdown transcript (the durable artifact). */
   markdown: string;
   error?: string;
+  /** Per-channel success. A channel that was requested but failed to transcribe
+   *  is `false` here so the caller can REFUSE to purge that channel's audio
+   *  (never delete a track we never turned into text). Only channels that were
+   *  actually requested appear. */
+  tracks: { me?: boolean; them?: boolean; mixed?: boolean };
+  /** True only when every REQUESTED track transcribed successfully. */
+  allTracksOk: boolean;
 }
 
 /** Whisper model to use. 'base.en'/'small.en' are fast + decent for meetings;
@@ -225,20 +232,25 @@ export class Transcriber {
    */
   async transcribe(input: {
     outDir: string;
-    micTrack?: string; // the user's microphone → labelled Joseph (Me)
+    micTrack?: string; // the user's microphone → labelled with `meLabel`
     systemTrack?: string; // far-end / system audio → 'them'
     mixedTrack?: string; // a single combined track when channels weren't split
+    /** Label for the mic channel. Defaults to 'Me'. Set to the user's name. */
+    meLabel?: string;
   }): Promise<TranscriptResult> {
     if (!this.available()) {
       return {
         ok: false,
         segments: [],
         markdown: '',
-        error: 'local transcription unavailable (need whisper + ffmpeg on PATH)'
+        error: 'local transcription unavailable (need whisper + ffmpeg on PATH)',
+        tracks: {},
+        allTracksOk: false
       };
     }
 
     const all: TranscriptSegment[] = [];
+    const meLabel = (input.meLabel && input.meLabel.trim()) || 'Me';
 
     const doTrack = async (src: string, channel: TranscriptSegment['channel'], speaker: string): Promise<string | null> => {
       const norm = await this.normaliseToWav(src, input.outDir);
@@ -253,28 +265,39 @@ export class Transcriber {
     };
 
     const errors: string[] = [];
+    const tracks: TranscriptResult['tracks'] = {};
     if (input.micTrack) {
-      const e = await doTrack(input.micTrack, 'me', 'Joseph (Me)');
+      const e = await doTrack(input.micTrack, 'me', meLabel);
+      tracks.me = !e;
       if (e) errors.push(`mic: ${e}`);
     }
     if (input.systemTrack) {
       const e = await doTrack(input.systemTrack, 'them', 'Speaker 1');
+      tracks.them = !e;
       if (e) errors.push(`system: ${e}`);
     }
     if (input.mixedTrack && !input.micTrack && !input.systemTrack) {
       const e = await doTrack(input.mixedTrack, 'mixed', 'Speaker');
+      tracks.mixed = !e;
       if (e) errors.push(`mixed: ${e}`);
     }
 
+    const requested = Object.keys(tracks).length;
+    const succeeded = Object.values(tracks).filter(Boolean).length;
+    const allTracksOk = requested > 0 && succeeded === requested;
+
     if (all.length === 0) {
-      return { ok: false, segments: [], markdown: '', error: errors.join('; ') || 'no speech detected' };
+      return { ok: false, segments: [], markdown: '', error: errors.join('; ') || 'no speech detected', tracks, allTracksOk: false };
     }
 
     // Interleave both channels in chronological order so the transcript reads
     // like the conversation actually happened.
     all.sort((a, b) => a.start - b.start);
     const markdown = this.toMarkdown(all);
-    return { ok: true, segments: all, markdown, error: errors.length ? errors.join('; ') : undefined };
+    // `ok` = we produced *some* transcript; `allTracksOk` = every requested
+    // channel succeeded. The caller uses allTracksOk to decide whether purging
+    // is safe — a failed channel's audio must NOT be deleted.
+    return { ok: true, segments: all, markdown, error: errors.length ? errors.join('; ') : undefined, tracks, allTracksOk };
   }
 
   /** Render segments to a speaker-prefixed, timestamped markdown transcript. */
