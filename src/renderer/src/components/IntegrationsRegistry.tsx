@@ -6,6 +6,7 @@ import {
   slugify,
   type IntegrationAuthType,
   type IntegrationKind,
+  type IntegrationProvider,
   type IntegrationRecord,
   type IntegrationRecordView,
   type IntegrationTemplate,
@@ -32,6 +33,8 @@ interface Draft {
   id: string;
   label: string;
   kind: IntegrationKind;
+  /** stable provider tag from the preset (carried through, not user-edited). */
+  provider?: IntegrationProvider;
   baseUrl: string;
   authType: IntegrationAuthType;
   authHeader: string;
@@ -81,13 +84,14 @@ function usable(r: { enabled: boolean; authType: IntegrationAuthType; hasSecret:
 function draftFromTemplate(t: IntegrationTemplate, now: number): Draft {
   return {
     isNew: true, id: slugify(t.idSuggestion || t.label), label: t.label, kind: t.kind,
+    provider: t.provider,
     baseUrl: t.baseUrl, authType: t.authType, authHeader: t.authHeader ?? '',
     enabled: true, hasSecret: false, createdAt: now, secret: ''
   };
 }
 function draftFromRecord(r: IntegrationRecordView): Draft {
   return {
-    isNew: false, id: r.id, label: r.label, kind: r.kind, baseUrl: r.baseUrl,
+    isNew: false, id: r.id, label: r.label, kind: r.kind, provider: r.provider, baseUrl: r.baseUrl,
     authType: r.authType, authHeader: r.authHeader ?? '', enabled: r.enabled,
     hasSecret: r.hasSecret, createdAt: r.createdAt, secret: ''
   };
@@ -152,6 +156,7 @@ export function IntegrationsRegistry() {
       id,
       label: d.label.trim(),
       kind: d.kind,
+      provider: d.provider,
       baseUrl: d.baseUrl.trim(),
       authType: d.authType,
       authHeader: d.authType === 'header' ? d.authHeader.trim() : undefined,

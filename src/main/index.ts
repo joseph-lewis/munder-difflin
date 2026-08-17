@@ -1,5 +1,5 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, powerMonitor, powerSaveBlocker, screen, shell, Notification } from 'electron';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import {
   rmSync, existsSync, readFileSync, readdirSync, statSync, cpSync, writeFileSync,
   unlinkSync, mkdirSync, renameSync, createWriteStream, copyFileSync, lstatSync,
@@ -25,7 +25,7 @@ import {
   addWorktree, removeWorktree, worktreeHasUnintegratedWork, worktreeIsGcSafe,
   getLogGraph, getCommitFiles, getFileAtRev, compareRefs, listWorktrees, checkoutRef
 } from './git';
-import { HiveManager, type AgentMeta, type HiveMessage, type HiveTask } from './hive';
+import { HiveManager, isAcceptedDone, type AgentMeta, type HiveMessage, type HiveTask } from './hive';
 import { HookServer } from './hooks';
 import { CircuitBreaker, type BreakerInput } from './breaker';
 import type { UsageProvider } from './usage';
@@ -79,8 +79,10 @@ import {
   nonInteractiveEnvForProvider,
   providerPreset,
   installInfoForProvider,
+  canReceiveInbox,
   type AgentProvider
 } from '../shared/agentProvider';
+import { ReviewGateController, type GateTask, type DiffSnapshot } from './reviewGate';
 import { buildMissingCliScript, chooseInstallRung } from './cliInstall';
 import { detectNodeVersion, nodeIsUsable, resolveNodeInstaller } from './nodeInstall';
 import {
@@ -541,16 +543,41 @@ const meeting = new MeetingManager({
       // A record is only accepted if it uses a token-bearing auth type (bearer/
       // header) with a stored secret — so a mis-typed or none-auth record can't
       // silently become a target. Host pinning lives in each source module.
-      const enabledRecord = (id: string): (JiraRecordLite & EmailRecordLite) | undefined => {
-        const r = integrations.getRecord(id);
-        if (!r || !r.enabled) return undefined;
+      const toLite = (r: import('../shared/integrations').IntegrationRecord): (JiraRecordLite & EmailRecordLite) | undefined => {
+        if (!r.enabled) return undefined;
         if (r.authType !== 'bearer' && r.authType !== 'header') return undefined;
         if (!r.secretRef || !integrations.hasSecret(r.secretRef)) return undefined;
         return { id: r.id, baseUrl: r.baseUrl, authType: r.authType, authHeader: r.authHeader, secretRef: r.secretRef, enabled: r.enabled };
       };
-      const jiraRec = enabledRecord(mcfg.jiraIntegrationId || 'jira');
-      const gmailRec = enabledRecord(mcfg.gmailIntegrationId || 'gmail');
-      const outlookRec = enabledRecord(mcfg.outlookIntegrationId || 'outlook');
+      const enabledRecord = (id: string): (JiraRecordLite & EmailRecordLite) | undefined => {
+        const r = integrations.getRecord(id);
+        return r ? toLite(r) : undefined;
+      };
+      // Resolve the record for a meeting source: prefer the explicitly-configured id;
+      // if that isn't a usable record, fall back to a record carrying the matching
+      // provider TAG — but ONLY when exactly one eligible candidate exists (ambiguity
+      // requires the user to pick in Settings). This closes the "connected but id
+      // didn't match" gap without magical, non-deterministic host-guessing.
+      const resolveSource = (
+        configuredId: string | undefined,
+        provider: import('../shared/integrations').IntegrationProvider
+      ): (JiraRecordLite & EmailRecordLite) | undefined => {
+        if (configuredId) {
+          const byId = enabledRecord(configuredId);
+          if (byId) return byId;
+        }
+        const byProvider = integrations.listRecords().filter((r) => r.provider === provider);
+        const usable = byProvider.map(toLite).filter((x): x is (JiraRecordLite & EmailRecordLite) => !!x);
+        if (usable.length === 1) {
+          if (usable[0].id !== configuredId) console.log(`[meeting] cross-ref ${provider}: auto-bound to connected record '${usable[0].id}'`);
+          return usable[0];
+        }
+        if (usable.length > 1) console.warn(`[meeting] cross-ref ${provider}: ${usable.length} connected records — pick one in Settings → Meetings`);
+        return undefined;
+      };
+      const jiraRec = resolveSource(mcfg.jiraIntegrationId || 'jira', 'jira');
+      const gmailRec = resolveSource(mcfg.gmailIntegrationId || 'gmail', 'gmail');
+      const outlookRec = resolveSource(mcfg.outlookIntegrationId || 'outlook', 'outlook');
       const sources = [
         codebaseSource(repoPaths),
         mempalaceSource((q) => memory.search(q).then((r) => ({ ok: r.ok, output: r.output }))),
@@ -1926,7 +1953,10 @@ async function pollSlackDoneTasks(): Promise<void> {
   // First tick seeds the baseline (ids already done) and posts nothing — so we
   // only ever fire on a transition observed live this session.
   if (slackDoneBaseline === null) {
-    slackDoneBaseline = new Set(tasks.filter((t) => t.status === 'done').map((t) => t.id));
+    // Gate on ACCEPTED completion (review passed/skipped or legacy ungated), not a
+    // raw 'done' — a card done-but-pending-review must not fire the Slack summary
+    // until its reviewer clears it.
+    slackDoneBaseline = new Set(tasks.filter((t) => isAcceptedDone(t)).map((t) => t.id));
     return;
   }
   const baseline = slackDoneBaseline;
@@ -1934,7 +1964,7 @@ async function pollSlackDoneTasks(): Promise<void> {
   slackDonePolling = true;
   try {
     for (const t of tasks) {
-      if (t.status !== 'done') continue;
+      if (!isAcceptedDone(t)) continue; // gated: wait for review to clear
       if (baseline.has(t.id) || notified.has(t.id)) continue; // already handled
       const slack = t.slack;
       if (!slack || !slack.channel || !slack.thread_ts) continue; // non-Slack-origin → leave alone
@@ -2340,7 +2370,7 @@ function pollWebhookDoneTasks(): void {
     tasks = Array.isArray(ledger?.tasks) ? ledger.tasks : [];
   } catch { return; } // unreadable/missing tasks.json → skip this tick
   const done = tasks.filter((t) =>
-    t.status === 'done' && (t.webhook != null || t.id.startsWith('webhook-')));
+    isAcceptedDone(t) && (t.webhook != null || t.id.startsWith('webhook-')));
   if (done.length === 0) return;
   const recorded = webhookOutboundRecorded ?? (webhookOutboundRecorded = seedWebhookOutbound());
   const fresh = done.filter((t) => !recorded.has(t.id));
@@ -4110,6 +4140,79 @@ hive.setRoutedObserver((msg, targets) => closingTime.onRouted(msg, targets));
 hive.setProjectsProvider(() =>
   (readConfig().projects ?? []).map((p) => ({ id: p.id, primaryManagerId: p.primaryManagerId ?? null }))
 );
+
+// ─── Per-task REVIEW GATE ("Sentinel in the loop", ported from Homer) ─────────
+// When a card whose project declares reviewerIds reaches 'done', an INDEPENDENT
+// reviewer agent judges the pinned diff (fail-closed PASS/FAIL). See reviewGate.ts
+// + docs/ORG_MODEL_HIERARCHY.md. This is an IN-APP org gate; it never touches
+// GitHub mergeability (the human is still the only merger — docs/GIT_BROKER_GATE.md).
+const REVIEW_DIFF_MAX_BYTES = 200_000; // hard cap on the patch we embed for a reviewer
+
+/** Read-only main-side git — no creds needed, scoped to a worktree. Never throws. */
+function readonlyGit(cwd: string, args: string[]): { ok: boolean; out: string } {
+  try {
+    const r = spawnSync('git', ['-c', 'core.hooksPath=/dev/null', ...args], {
+      cwd, encoding: 'utf8', timeout: 10_000, maxBuffer: 8 * 1024 * 1024
+    });
+    return { ok: r.status === 0, out: r.stdout ?? '' };
+  } catch { return { ok: false, out: '' }; }
+}
+
+/** Compute the pinned diff for a done card's assignee, main-side + read-only,
+ *  from the agent's authoritative git context (worktree + base branch). Diffs the
+ *  merge-base of base..HEAD so only THIS branch's work is shown. Returns null when
+ *  there is no live git context (⇒ the gate parks the card as an infra block). */
+function computeReviewDiff(task: GateTask): DiffSnapshot | null {
+  const assignee = task.assignee;
+  if (!assignee) return null;
+  const ctx = gitContexts.getByAgent(assignee);
+  if (!ctx || !ctx.worktreePath || !existsSync(ctx.worktreePath)) return null;
+  const cwd = ctx.worktreePath;
+  const head = readonlyGit(cwd, ['rev-parse', 'HEAD']);
+  if (!head.ok || !head.out.trim()) return null;
+  const headSha = head.out.trim();
+  // Base = merge-base(baseBranch, HEAD) so we show only this branch's commits.
+  const baseRef = ctx.baseBranch || 'HEAD';
+  const mb = readonlyGit(cwd, ['merge-base', baseRef, 'HEAD']);
+  const baseSha = (mb.ok && mb.out.trim()) ? mb.out.trim() : baseRef;
+  const nameStatusR = readonlyGit(cwd, ['diff', '--name-status', `${baseSha}..${headSha}`]);
+  const patchR = readonlyGit(cwd, ['diff', `${baseSha}..${headSha}`]);
+  const nameStatus = nameStatusR.out ?? '';
+  let patch = patchR.out ?? '';
+  const truncated = Buffer.byteLength(patch, 'utf8') > REVIEW_DIFF_MAX_BYTES;
+  if (truncated) patch = patch.slice(0, REVIEW_DIFF_MAX_BYTES);
+  const empty = !nameStatus.trim() && !patch.trim();
+  const diffHash = createHash('sha256').update(`${baseSha}\n${headSha}\n${nameStatus}\n${patch}`).digest('hex').slice(0, 16);
+  return { baseSha, headSha, diffHash, patch, nameStatus, truncated, empty };
+}
+
+const reviewGate = new ReviewGateController({
+  readTasks: () => {
+    try { return ((hive.tasks() as { tasks?: GateTask[] }).tasks ?? []); } catch { return []; }
+  },
+  readProjects: () => (readConfig().projects ?? []).map((p) => ({
+    id: p.id, reviewerIds: p.reviewerIds, reviewPolicy: p.reviewPolicy,
+    reviewMaxRounds: p.reviewMaxRounds, primaryManagerId: p.primaryManagerId ?? null
+  })),
+  readAgents: () => hive.registry().agents,
+  liveIds: () => new Set(ptyToAgent.values()),
+  receivable: (provider) => canReceiveInbox(provider as AgentProvider | undefined),
+  computeDiff: computeReviewDiff,
+  openReview: (taskId, pin) => hive.openReview(taskId, pin),
+  markPending: (taskId, attemptId, reviewerId, requestMessageId) => hive.markReviewPending(taskId, attemptId, reviewerId, requestMessageId),
+  markSkipped: (taskId, pin, reason) => { hive.markReviewSkipped(taskId, pin, reason); },
+  blockInfra: (taskId, classification) => { hive.blockReviewInfra(taskId, classification); },
+  recordVerdict: (taskId, reply, opts) => hive.recordReviewVerdict(taskId, reply, opts),
+  send: (partial, from) => hive.send(partial as Partial<HiveMessage>, from).id,
+  log: (line) => { console.log('[reviewGate]', line); }
+});
+// Capture reviewer verdict replies as they route (additive subscriber — does not
+// clobber the closing-time observer).
+hive.subscribeRoutedObserver((msg) => reviewGate.onRouted(msg));
+// Reconciliation tick: dispatches reviews for newly-done cards + recovers pending
+// reviews after a restart. 5s cadence matches the Slack/webhook observers.
+const reviewGateTimer = setInterval(() => { try { reviewGate.tick(); } catch { /* never break the loop */ } }, 5000);
+if (typeof reviewGateTimer.unref === 'function') reviewGateTimer.unref();
 // Real human endpoint: a message to 'human' parks a durable ASK-ME/approval record
 // and surfaces it on the floor. This is what makes the human merge/deploy gate real
 // (the god can no longer self-approve as "the human"). Best-effort renderer nudge.

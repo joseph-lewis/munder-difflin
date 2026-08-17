@@ -32,7 +32,7 @@ import {
 } from '@shared/integrations';
 
 export type { IntegrationRecord, IntegrationTemplate } from '@shared/integrations';
-export type { IntegrationKind, IntegrationAuthType } from '@shared/integrations';
+export type { IntegrationKind, IntegrationAuthType, IntegrationProvider } from '@shared/integrations';
 
 /** The renderer-visible record: secretRef is redacted to a presence boolean.
  *  Matches main `integrations.listRecordsRedacted()`. */

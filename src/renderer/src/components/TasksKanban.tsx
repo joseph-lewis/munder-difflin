@@ -20,6 +20,19 @@ export interface HumanQA {
   dismissedAt?: string;
 }
 
+/** Per-task review-gate record (mirrors main's TaskReview). The renderer treats
+ *  it as an OPAQUE passthrough — it never mutates it, only reads `state` for the
+ *  badge and, critically, PRESERVES it verbatim across wholesale writes so a
+ *  human kanban edit can't erase the gate. */
+export interface TaskReview {
+  required?: boolean;
+  state?: 'awaiting' | 'pending' | 'pass' | 'fail' | 'blocked' | 'skipped';
+  reviewerId?: string;
+  findings?: string;
+  classification?: string;
+  fixRounds?: number;
+}
+
 export interface HiveTask {
   id: string;
   title: string;
@@ -32,6 +45,30 @@ export interface HiveTask {
   /** First-class human feedback: the god appends {q} when a card needs the
    *  human; the ASK ME view fills in {a}. Full history stays on the card. */
   humanQA?: HumanQA[];
+  // ─── Opaque passthrough fields (main-owned; renderer never mutates) ─────────
+  // These MUST survive a wholesale hive:writeTasks or the org-model + review gate
+  // gets silently erased by a human kanban edit. parseTasks preserves them.
+  review?: TaskReview;
+  projectId?: string;
+  rev?: number;
+  lease?: { agentId: string; at: number; until: number } | null;
+  source?: { kind: string; ref?: string };
+  due?: string;
+  rawOwner?: string;
+  result?: string;
+  slack?: { channel: string; thread_ts: string };
+  webhook?: { tokenHash: string };
+}
+
+/** Whether a card counts as an ACCEPTED completion (mirrors main's isAcceptedDone).
+ *  A gated card (review.required) is accepted only when its review passed/was
+ *  skipped; an ungated card is accepted purely on status:'done'. Used by the UI to
+ *  show "done, pending review" distinctly from "done, accepted". */
+export function isAcceptedDone(t: Pick<HiveTask, 'status' | 'review'>): boolean {
+  if (t.status !== 'done') return false;
+  const r = t.review;
+  if (!r || !r.required) return true;
+  return r.state === 'pass' || r.state === 'skipped';
 }
 
 /** The card's currently open question for the human, if any. An entry the human
@@ -105,7 +142,20 @@ export function parseTasks(raw: unknown): HiveTask[] {
             // resurface on the next poll (openQuestion would see it as open).
             dismissedAt: typeof e.dismissedAt === 'string' ? e.dismissedAt : undefined
           }))
-        : undefined
+        : undefined,
+      // OPAQUE passthrough — carry main-owned fields verbatim so a wholesale
+      // hiveWriteTasks (optimistic kanban move) never erases the org model or the
+      // review gate. We do not validate their shape; main is the single writer.
+      review: (t.review && typeof t.review === 'object') ? (t.review as HiveTask['review']) : undefined,
+      projectId: typeof t.projectId === 'string' ? t.projectId : undefined,
+      rev: typeof t.rev === 'number' ? t.rev : undefined,
+      lease: (t.lease && typeof t.lease === 'object') ? (t.lease as HiveTask['lease']) : (t.lease === null ? null : undefined),
+      source: (t.source && typeof t.source === 'object') ? (t.source as HiveTask['source']) : undefined,
+      due: typeof t.due === 'string' ? t.due : undefined,
+      rawOwner: typeof t.rawOwner === 'string' ? t.rawOwner : undefined,
+      result: typeof t.result === 'string' ? t.result : undefined,
+      slack: (t.slack && typeof t.slack === 'object') ? (t.slack as HiveTask['slack']) : undefined,
+      webhook: (t.webhook && typeof t.webhook === 'object') ? (t.webhook as HiveTask['webhook']) : undefined
     }));
 }
 

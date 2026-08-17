@@ -47,6 +47,10 @@ export interface TaskCard {
   assignee?: string | null;
   owner?: string | null;
   title?: string;
+  /** Review-gate passthrough (main-owned). When a card is done but its review is
+   *  still required and not passed/skipped, it is NOT an accepted completion — the
+   *  voice notifier must not announce "finished" until the reviewer clears it. */
+  review?: { required?: boolean; state?: string } | null;
 }
 
 /** Minimal inbox-message shape we scan for done-signals (extra fields ignored). */
@@ -149,6 +153,16 @@ function isDoneStatus(status: string | undefined): boolean {
   return (status ?? '').trim().toLowerCase() === 'done';
 }
 
+/** Accepted-completion for the VOICE notifier: a card is "finished" only when it
+ *  is done AND (ungated OR its review passed/was skipped). Mirrors main's
+ *  isAcceptedDone but over the minimal TaskCard shape (kept fs-/import-free). */
+function isAcceptedDoneCard(card: TaskCard): boolean {
+  if (!isDoneStatus(card.status)) return false;
+  const r = card.review;
+  if (!r || !r.required) return true;
+  return r.state === 'pass' || r.state === 'skipped';
+}
+
 /** Parse an ISO timestamp to epoch-ms; returns null if absent/unparseable. */
 function parseTs(iso: string | undefined): number | null {
   if (!iso) return null;
@@ -185,10 +199,11 @@ function summarize(pending: PendingDispatch, via: CompletionResult['via']): stri
  * that post-dates the dispatch (preferring an explicit `in_reply_to` match).
  */
 export function detectCompletion(pending: PendingDispatch, ctx: CompletionContext): CompletionResult {
-  // (a) The dispatched card flipped to done.
+  // (a) The dispatched card flipped to done — but only ACCEPTED-done counts (a
+  //     card pending review is not yet finished from the human's perspective).
   if (pending.taskId) {
     const card = ctx.tasks.find((t) => t.id === pending.taskId);
-    if (card && isDoneStatus(card.status)) {
+    if (card && isAcceptedDoneCard(card)) {
       return { done: true, via: 'card-done', at: pending.dispatchedAt, summary: summarize(pending, 'card-done') };
     }
   }

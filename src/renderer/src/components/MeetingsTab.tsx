@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { PixelButton } from './PixelButton';
+import { integrationsClient, type IntegrationRecordView, type IntegrationProvider } from '@/integrations/registryClient';
 
 /**
  * MEETINGS — the Meeting Recorder control surface.
@@ -600,9 +601,11 @@ function MeetingDetail({ m }: { m: MeetingManifest }) {
 function MeetingSettingsPanel({ onClose }: { onClose: () => void }) {
   const [s, setS] = useState<MeetingSettings | null>(null);
   const [saving, setSaving] = useState(false);
+  const [records, setRecords] = useState<IntegrationRecordView[]>([]);
 
   useEffect(() => {
     window.cth.meetingGetSettings().then(setS).catch(() => { /* main not ready */ });
+    integrationsClient.list().then(setRecords).catch(() => { /* registry not ready */ });
   }, []);
 
   const patch = useCallback(async (p: Record<string, unknown>) => {
@@ -629,6 +632,73 @@ function MeetingSettingsPanel({ onClose }: { onClose: () => void }) {
       <input type="checkbox" checked={val} onChange={(e) => onChange(e.target.checked)} disabled={saving} />
     </label>
   );
+
+  /** Is a record actually usable as a cross-ref source? (enabled + token-bearing + secret) */
+  const recUsable = (r: IntegrationRecordView): boolean =>
+    r.enabled && (r.authType === 'bearer' || r.authType === 'header') && r.hasSecret;
+
+  /**
+   * A cross-ref source row: enable toggle + a dropdown to bind WHICH connected
+   * integration this source uses (by record id → written to *IntegrationId), plus a
+   * live connected/needs-token status. Candidates = records tagged with this provider.
+   * "auto" binds to the single eligible record when there's exactly one (matches the
+   * main-process resolveSource fallback), and is the default.
+   */
+  const sourceRow = (
+    key: string,
+    text: string,
+    provider: IntegrationProvider,
+    flagKey: 'crossRefJira' | 'crossRefGmail' | 'crossRefOutlook',
+    idKey: 'jiraIntegrationId' | 'gmailIntegrationId' | 'outlookIntegrationId'
+  ) => {
+    const on = get(flagKey, false);
+    const candidates = records.filter((r) => r.provider === provider);
+    const usableCandidates = candidates.filter(recUsable);
+    const boundId = get(idKey, '') as string;
+    // Resolve which record is actually in effect (explicit id, else the sole usable one).
+    const effective = (boundId && candidates.find((r) => r.id === boundId))
+      || (usableCandidates.length === 1 ? usableCandidates[0] : undefined);
+    const status: { text: string; color: string } = !on
+      ? { text: '', color: 'transparent' }
+      : candidates.length === 0
+        ? { text: 'not connected', color: 'var(--cth-danger, #c0392b)' }
+        : effective
+          ? (recUsable(effective) ? { text: 'connected ✓', color: 'var(--cth-success, #2e9e5b)' } : { text: 'needs token', color: 'var(--cth-warn, #d68a1e)' })
+          : usableCandidates.length > 1
+            ? { text: 'pick one →', color: 'var(--cth-warn, #d68a1e)' }
+            : { text: 'needs token', color: 'var(--cth-warn, #d68a1e)' };
+    return (
+      <div key={key} style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+        <label style={{ ...row, cursor: 'pointer' }}>
+          <span style={label}>{text}</span>
+          <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            {status.text && <span style={{ fontSize: 10, color: status.color, fontFamily: 'var(--cth-font-mono)' }}>{status.text}</span>}
+            <input type="checkbox" checked={on} onChange={(e) => patch({ [flagKey]: e.target.checked })} disabled={saving} />
+          </span>
+        </label>
+        {on && (
+          <div style={{ ...row, paddingLeft: 12 }}>
+            <span style={{ ...label, fontSize: 10, opacity: 0.75 }}>Account</span>
+            {candidates.length === 0 ? (
+              <span style={{ fontSize: 10, opacity: 0.7 }}>Connect one in Settings → Integrations</span>
+            ) : (
+              <select
+                value={boundId || '__auto__'}
+                onChange={(e) => patch({ [idKey]: e.target.value === '__auto__' ? '' : e.target.value })}
+                disabled={saving}
+                style={{ fontFamily: 'var(--cth-font-mono)', fontSize: 11, maxWidth: 200 }}
+              >
+                <option value="__auto__">Auto ({usableCandidates.length === 1 ? usableCandidates[0].label : `${usableCandidates.length} connected`})</option>
+                {candidates.map((r) => (
+                  <option key={r.id} value={r.id}>{r.label}{recUsable(r) ? '' : ' (needs token)'}</option>
+                ))}
+              </select>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
 
   return (
     <div style={{ ...card, gap: 8 }}>
@@ -698,9 +768,9 @@ function MeetingSettingsPanel({ onClose }: { onClose: () => void }) {
         Check these read-only sources so a meeting doesn’t create a TODO that’s already
         done or tracked. Each also needs its integration connected (Settings → Integrations).
       </p>
-      {toggle('xref-jira', 'Jira (readonly)', get('crossRefJira', false), (v) => patch({ crossRefJira: v }))}
-      {toggle('xref-gmail', 'Gmail (readonly)', get('crossRefGmail', false), (v) => patch({ crossRefGmail: v }))}
-      {toggle('xref-outlook', 'Outlook (readonly)', get('crossRefOutlook', false), (v) => patch({ crossRefOutlook: v }))}
+      {sourceRow('xref-jira', 'Jira (readonly)', 'jira', 'crossRefJira', 'jiraIntegrationId')}
+      {sourceRow('xref-gmail', 'Gmail (readonly)', 'gmail', 'crossRefGmail', 'gmailIntegrationId')}
+      {sourceRow('xref-outlook', 'Outlook (readonly)', 'outlook', 'crossRefOutlook', 'outlookIntegrationId')}
       {toggle('xref-notes', 'Apple Notes (readonly, macOS)', get('crossRefNotes', false), (v) => patch({ crossRefNotes: v }))}
     </div>
   );

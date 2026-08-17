@@ -108,6 +108,65 @@ export interface HumanQA {
   answeredAt?: string;
 }
 
+/** Per-task REVIEW GATE record (ported from Homer's "Sentinel in the loop").
+ *  When a card whose project has `reviewerIds` reaches 'done', the harness parks
+ *  it for an INDEPENDENT reviewer agent (a different agent — never the assignee)
+ *  that reads the exact task + the pinned git diff and returns a fail-closed
+ *  PASS/FAIL verdict. Only a card with `review.state === 'pass'` counts as an
+ *  ACCEPTED completion (see {@link isAcceptedDone}); a raw `status:'done'` with a
+ *  pending/failed review is NOT accepted (Slack/webhook/dependency consumers all
+ *  gate on acceptance). Absent ⇒ legacy behaviour (no gate; done means done).
+ *
+ *  This is an IN-APP org-model gate. It deliberately does NOT touch GitHub
+ *  mergeability — the human remains the only merger (see docs/GIT_BROKER_GATE.md).
+ *
+ *  State machine:
+ *    awaiting → the card reached done and is queued for review (no reviewer picked yet)
+ *    pending  → a review REQUEST was dispatched to `reviewerId`; awaiting its reply
+ *    pass     → reviewer returned VERDICT: PASS for the pinned diff → accepted
+ *    fail     → reviewer returned VERDICT: FAIL; card reopened to 'doing' (within
+ *               budget) with `findings` for the assignee to fix
+ *    blocked  → budget exhausted OR no eligible reviewer OR an unrecoverable diff
+ *               error; card parked 'blocked' and escalated one hop to the manager
+ *    skipped  → smart policy judged the diff trivial/docs-only; durably accepted
+ *               without a reviewer call (recorded so it never re-triggers). */
+export interface TaskReview {
+  /** True once the card has been stamped as requiring review (set when the gate
+   *  first observes the done-transition). Absent ⇒ this card predates the gate. */
+  required: true;
+  state: 'awaiting' | 'pending' | 'pass' | 'fail' | 'blocked' | 'skipped';
+  /** The done-attempt this review is bound to. A fresh done-transition on a NEW
+   *  diff mints a new attemptId so a stale reviewer reply can't satisfy it. */
+  attemptId?: string;
+  /** The dispatched review-request message id — the reviewer's reply must carry
+   *  this as `in_reply_to` to be accepted (replay/stale-response defence). */
+  requestMessageId?: string;
+  /** Resolved reviewer agent id (never the assignee). */
+  reviewerId?: string;
+  /** Pinned base/head SHAs the verdict is bound to. A PASS is discarded if HEAD
+   *  moved since (state → back to awaiting for a fresh review). */
+  baseSha?: string;
+  headSha?: string;
+  /** Hash of the exact review input (task line + diff) — dedup so the same diff
+   *  is never re-reviewed, and a resubmit of an identical failed diff stays blocked. */
+  diffHash?: string;
+  /** Raw first verdict line captured from the reviewer ('VERDICT: PASS' | 'VERDICT: FAIL'). */
+  verdict?: string;
+  /** Reviewer's blocking findings (on fail) — relayed to the assignee to fix.
+   *  UNTRUSTED reviewer prose: capped + delimited before it is persisted/relayed. */
+  findings?: string;
+  /** Why a card is blocked/skipped, for the UI + audit: 'budget_exhausted' |
+   *  'reviewer_unavailable' | 'diff_error' | 'trivial' | 'stale_head' | … */
+  classification?: string;
+  /** Worker fix rounds consumed (a substantive FAIL within budget = one round). */
+  fixRounds: number;
+  /** Infra/protocol retries (blank verdict, reviewer offline, diff error) — these
+   *  do NOT count against fixRounds (never charge the worker for infra). */
+  infraAttempts: number;
+  requestedAt?: number;
+  completedAt?: number;
+}
+
 export interface HiveTask {
   id: string;
   title: string;
@@ -155,6 +214,27 @@ export interface HiveTask {
   /** Raw owner text as originally written (e.g. a transcript name) BEFORE resolution
    *  to a real agent id — preserved for audit even after `assignee` is resolved. */
   rawOwner?: string;
+  /** Per-task review-gate record (see {@link TaskReview}). Absent ⇒ legacy: a
+   *  card is accepted-done purely on `status:'done'`. Present ⇒ the card is only
+   *  an ACCEPTED completion once `review.state` is 'pass' or 'skipped'. */
+  review?: TaskReview;
+}
+
+/** Whether a task counts as an ACCEPTED completion — the single predicate every
+ *  downstream consumer (Slack done-notifier, webhook status, realtime completion,
+ *  office done-counts, dependency release, future dispatch) MUST use instead of a
+ *  raw `status === 'done'` check. This is what makes the review gate real: a card
+ *  can be `status:'done'` yet NOT accepted while its review is pending/failed.
+ *
+ *  Back-compat: a card with no `review` record (legacy, or a project without
+ *  reviewerIds) is accepted purely on `status:'done'`. A card WITH a review record
+ *  is accepted only when the gate cleared it ('pass') or smart-policy waived it
+ *  ('skipped'). 'awaiting'/'pending'/'fail'/'blocked' are NOT accepted. */
+export function isAcceptedDone(task: Pick<HiveTask, 'status' | 'review'>): boolean {
+  if (task.status !== 'done') return false;
+  const r = task.review;
+  if (!r || !r.required) return true; // legacy / ungated card
+  return r.state === 'pass' || r.state === 'skipped';
 }
 
 /** Organizational rank in the office hierarchy. Distinct from `role` (which is a
@@ -254,6 +334,18 @@ function stamp(): string {
 
 function shortRand(): string {
   return randomBytes(3).toString('hex');
+}
+
+/** Cap + normalize UNTRUSTED reviewer findings before they are persisted on a
+ *  card and relayed into the assignee's next prompt. The reviewer is an LLM whose
+ *  output we must treat as untrusted input (prompt-injection surface): we bound
+ *  the length hard and strip control chars, but keep the prose readable. The
+ *  caller additionally delimits it when embedding into a worker instruction. */
+function capFindings(text: unknown, max = 4000): string {
+  if (typeof text !== 'string' || !text) return '';
+  // eslint-disable-next-line no-control-regex
+  const clean = text.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, ' ').trim();
+  return clean.length > max ? clean.slice(0, max) + '\n…[findings truncated]' : clean;
 }
 
 /** Non-memory files `mempalace mine` must not ingest (Claude Code hooks config,
@@ -1345,6 +1437,10 @@ export class HiveManager {
     // Main-process observer (e.g. the closing-time controller watching for the
     // team's ACKs and the god's COMPLETE). Best-effort, never breaks routing.
     try { this.routedObserver?.(msg, targets); } catch { /* observer error */ }
+    // Additive subscribers (review-gate verdict capture, …) — each isolated.
+    for (const sub of this.routedSubscribers) {
+      try { sub(msg, targets); } catch { /* subscriber error — never break routing */ }
+    }
   }
 
   /** Observer invoked for EVERY routed message with its resolved targets.
@@ -1352,6 +1448,17 @@ export class HiveManager {
   private routedObserver: ((msg: HiveMessage, targets: string[]) => void) | null = null;
   setRoutedObserver(cb: ((msg: HiveMessage, targets: string[]) => void) | null): void {
     this.routedObserver = cb;
+  }
+
+  /** Additive routed-message subscribers. Distinct from the single legacy
+   *  {@link setRoutedObserver} (owned by closing-time) so multiple consumers — the
+   *  review gate's verdict-reply capture, future features — can observe traffic
+   *  without clobbering each other. Returns an unsubscribe fn. Errors are isolated
+   *  per subscriber and never break routing. */
+  private routedSubscribers = new Set<(msg: HiveMessage, targets: string[]) => void>();
+  subscribeRoutedObserver(cb: (msg: HiveMessage, targets: string[]) => void): () => void {
+    this.routedSubscribers.add(cb);
+    return () => { this.routedSubscribers.delete(cb); };
   }
 
   /** Lazily-injected view of the first-class projects (from HarnessConfig.projects).
@@ -1610,7 +1717,11 @@ export class HiveManager {
     const root = this.root();
     if (!root) return;
     this.ensureHive();
-    this.writeJson(join(root, 'tasks.json'), { tasks });
+    // Atomic temp-file + rename: a concurrent reader (the review-gate observer,
+    // the renderer poll) never sees a half-written ledger, and a crash mid-write
+    // can't truncate tasks.json. (Codex broker-gate review flagged the old direct
+    // writeFileSync here as a lost-/torn-write hazard.)
+    this.atomicWriteJson(join(root, 'tasks.json'), { tasks });
     this.appendLog({ kind: 'tasks', count: tasks.length });
     this.commit(`hive: tasks (${tasks.length})`);
   }
@@ -1772,6 +1883,172 @@ export class HiveManager {
     this.writeTasks(tasks);
     return { inserted: false };
   }
+
+  // ─── Review gate (per-task PASS/FAIL, ported from Homer) ────────────────────
+  // Single-writer (main process) transactional mutators for the TaskReview state
+  // machine. All rev-checked and atomic via writeTasks. See {@link TaskReview}.
+
+  /** Read a single card (typed) or undefined. Internal helper for the gate. */
+  getTask(taskId: string): HiveTask | undefined {
+    return this.readTaskList().find((t) => t.id === taskId);
+  }
+
+  /** Stamp a done card as AWAITING review (idempotent). Called by the gate observer
+   *  the first time it sees a gated card reach 'done' for a given diff. Mints a
+   *  fresh `attemptId` when the pinned head SHA differs from the last review (a new
+   *  body of work → a new review), so a stale reviewer reply can never satisfy the
+   *  new attempt. Leaves status 'done' (acceptance is withheld via isAcceptedDone
+   *  until state becomes 'pass'/'skipped'). No-op if already pass/pending for THIS
+   *  head. Returns the attemptId in force. */
+  openReview(taskId: string, pin: { baseSha?: string; headSha?: string; diffHash?: string }): { ok: true; attemptId: string } | { ok: false; reason: 'missing' } {
+    const tasks = this.readTaskList();
+    const i = tasks.findIndex((t) => t.id === taskId);
+    if (i < 0) return { ok: false, reason: 'missing' };
+    const cur = tasks[i];
+    const prev = cur.review;
+    // Same head already passed/skipped ⇒ nothing to do (idempotent).
+    if (prev && (prev.state === 'pass' || prev.state === 'skipped') && prev.headSha === pin.headSha && pin.headSha) {
+      return { ok: true, attemptId: prev.attemptId ?? '' };
+    }
+    // A new/changed head (or first review) mints a fresh attempt; a same-head
+    // re-open (e.g. observer restart while still awaiting/pending) preserves it.
+    const sameHead = !!prev && prev.headSha === pin.headSha && !!pin.headSha;
+    const attemptId = sameHead && prev?.attemptId ? prev.attemptId : `rev-${stamp()}-${shortRand()}`;
+    const review: TaskReview = {
+      required: true,
+      state: 'awaiting',
+      attemptId,
+      baseSha: pin.baseSha,
+      headSha: pin.headSha,
+      diffHash: pin.diffHash,
+      fixRounds: sameHead ? (prev?.fixRounds ?? 0) : 0,
+      infraAttempts: sameHead ? (prev?.infraAttempts ?? 0) : 0,
+      requestedAt: prev?.requestedAt,
+      // carry forward reviewer/findings history only within the same head
+      reviewerId: sameHead ? prev?.reviewerId : undefined
+    };
+    tasks[i] = { ...cur, review, rev: (cur.rev ?? 0) + 1 };
+    this.writeTasks(tasks);
+    this.appendLog({ kind: 'review_open', taskId, attemptId, headSha: pin.headSha ?? '' });
+    return { ok: true, attemptId };
+  }
+
+  /** Mark a card's review as PENDING once a request has been dispatched to the
+   *  reviewer. Binds `reviewerId` + `requestMessageId` (the reply must carry this
+   *  as in_reply_to). Rev-checked via attemptId to avoid clobbering a newer attempt. */
+  markReviewPending(taskId: string, attemptId: string, reviewerId: string, requestMessageId: string): { ok: boolean } {
+    const tasks = this.readTaskList();
+    const i = tasks.findIndex((t) => t.id === taskId);
+    if (i < 0) return { ok: false };
+    const cur = tasks[i];
+    const r = cur.review;
+    if (!r || r.attemptId !== attemptId || r.state !== 'awaiting') return { ok: false };
+    tasks[i] = { ...cur, review: { ...r, state: 'pending', reviewerId, requestMessageId, requestedAt: Date.now() }, rev: (cur.rev ?? 0) + 1 };
+    this.writeTasks(tasks);
+    this.appendLog({ kind: 'review_pending', taskId, reviewerId, requestMessageId });
+    return { ok: true };
+  }
+
+  /** Mark a card SKIPPED (smart policy waived review for a trivial/docs diff).
+   *  Durably accepted (isAcceptedDone true) so it never re-triggers. */
+  markReviewSkipped(taskId: string, pin: { headSha?: string; diffHash?: string }, reason: string): { ok: boolean } {
+    const tasks = this.readTaskList();
+    const i = tasks.findIndex((t) => t.id === taskId);
+    if (i < 0) return { ok: false };
+    const cur = tasks[i];
+    const review: TaskReview = {
+      ...(cur.review ?? { required: true, fixRounds: 0, infraAttempts: 0 }),
+      required: true,
+      state: 'skipped',
+      headSha: pin.headSha ?? cur.review?.headSha,
+      diffHash: pin.diffHash ?? cur.review?.diffHash,
+      classification: reason,
+      completedAt: Date.now(),
+      fixRounds: cur.review?.fixRounds ?? 0,
+      infraAttempts: cur.review?.infraAttempts ?? 0
+    };
+    tasks[i] = { ...cur, review, rev: (cur.rev ?? 0) + 1 };
+    this.writeTasks(tasks);
+    this.appendLog({ kind: 'review_skip', taskId, reason });
+    return { ok: true };
+  }
+
+  /**
+   * Record the reviewer's verdict for a pending review — the fail-CLOSED heart of
+   * the gate. `pass` is accepted ONLY when the reply is bound to the exact pending
+   * attempt (attemptId + requestMessageId) AND the pinned head still matches. On:
+   *   - PASS  → review.state='pass' (card becomes an accepted completion).
+   *   - FAIL within budget → status back to 'doing' (reopen), state='fail',
+   *     fixRounds++, findings recorded. Caller relays findings to the assignee.
+   *   - FAIL at/over budget → status='blocked', state='blocked',
+   *     classification='budget_exhausted'. Caller escalates one hop to the manager.
+   * Returns the resulting disposition so the caller can drive messaging/escalation.
+   * Guarded against stale/replayed replies: a reply whose attemptId or
+   * requestMessageId doesn't match the current pending review is rejected ('stale').
+   */
+  recordReviewVerdict(
+    taskId: string,
+    reply: { attemptId?: string; requestMessageId?: string; reviewerId?: string; pass: boolean; verdict?: string; findings?: string },
+    opts: { maxRounds: number }
+  ): { ok: true; disposition: 'pass' | 'reopened' | 'blocked' } | { ok: false; reason: 'missing' | 'stale' | 'not-pending' } {
+    const tasks = this.readTaskList();
+    const i = tasks.findIndex((t) => t.id === taskId);
+    if (i < 0) return { ok: false, reason: 'missing' };
+    const cur = tasks[i];
+    const r = cur.review;
+    if (!r) return { ok: false, reason: 'missing' };
+    if (r.state !== 'pending') return { ok: false, reason: 'not-pending' };
+    // Replay/stale defence: the reply MUST match the pending attempt + request +
+    // reviewer. A late reply for a superseded attempt is dropped.
+    if (reply.attemptId && r.attemptId && reply.attemptId !== r.attemptId) return { ok: false, reason: 'stale' };
+    if (reply.requestMessageId && r.requestMessageId && reply.requestMessageId !== r.requestMessageId) return { ok: false, reason: 'stale' };
+    if (reply.reviewerId && r.reviewerId && reply.reviewerId !== r.reviewerId) return { ok: false, reason: 'stale' };
+
+    const now = Date.now();
+    if (reply.pass) {
+      const review: TaskReview = { ...r, state: 'pass', verdict: reply.verdict, completedAt: now };
+      tasks[i] = { ...cur, review, rev: (cur.rev ?? 0) + 1 };
+      this.writeTasks(tasks);
+      this.appendLog({ kind: 'review_pass', taskId, reviewerId: r.reviewerId ?? '' });
+      return { ok: true, disposition: 'pass' };
+    }
+    // FAIL — decide reopen vs block on the fix-round budget. `maxRounds` is the
+    // number of WORKER REPAIR rounds allowed after the first failure; so the Nth
+    // failure (roundsUsed === N) reopens while N <= maxRounds, and blocks beyond.
+    const roundsUsed = (r.fixRounds ?? 0) + 1;
+    const findings = capFindings(reply.findings);
+    if (roundsUsed <= Math.max(1, opts.maxRounds)) {
+      // reopen for the SAME assignee to fix.
+      const review: TaskReview = { ...r, state: 'fail', verdict: reply.verdict, findings, fixRounds: roundsUsed, completedAt: now };
+      tasks[i] = { ...cur, status: 'doing', review, rev: (cur.rev ?? 0) + 1 };
+      this.writeTasks(tasks);
+      this.appendLog({ kind: 'review_fail_reopen', taskId, round: roundsUsed });
+      return { ok: true, disposition: 'reopened' };
+    }
+    // budget exhausted → park blocked for the manager/human.
+    const review: TaskReview = { ...r, state: 'blocked', verdict: reply.verdict, findings, fixRounds: roundsUsed, classification: 'budget_exhausted', completedAt: now };
+    tasks[i] = { ...cur, status: 'blocked', review, rev: (cur.rev ?? 0) + 1 };
+    this.writeTasks(tasks);
+    this.appendLog({ kind: 'review_fail_blocked', taskId, round: roundsUsed });
+    return { ok: true, disposition: 'blocked' };
+  }
+
+  /** Park a card as blocked for a review INFRA reason (no eligible reviewer, diff
+   *  error) — distinct from a substantive FAIL: it does NOT consume a fix round.
+   *  Caller escalates one hop. Bumps infraAttempts for observability. */
+  blockReviewInfra(taskId: string, classification: string): { ok: boolean } {
+    const tasks = this.readTaskList();
+    const i = tasks.findIndex((t) => t.id === taskId);
+    if (i < 0) return { ok: false };
+    const cur = tasks[i];
+    const r = cur.review ?? { required: true as const, state: 'awaiting' as const, fixRounds: 0, infraAttempts: 0 };
+    const review: TaskReview = { ...r, required: true, state: 'blocked', classification, infraAttempts: (r.infraAttempts ?? 0) + 1, completedAt: Date.now() };
+    tasks[i] = { ...cur, status: 'blocked', review, rev: (cur.rev ?? 0) + 1 };
+    this.writeTasks(tasks);
+    this.appendLog({ kind: 'review_infra_block', taskId, classification });
+    return { ok: true };
+  }
+
   memory(id: string): string {
     const p = join(this.agentDir(id), 'memory.md');
     return existsSync(p) ? readFileSync(p, 'utf8') : '';

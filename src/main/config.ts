@@ -251,8 +251,27 @@ export interface Project {
   /** Agent id of the project/release manager. Workers escalate here BEFORE the god,
    *  and unresolved meeting action items land in this manager's triage. */
   primaryManagerId?: string | null;
-  /** Optional additional reviewer agent ids (advisory review, not the human gate). */
+  /** Reviewer agent ids for this project's per-task REVIEW GATE (ported from
+   *  Homer's "Sentinel in the loop"). When non-empty, a card that reaches 'done'
+   *  is held for an INDEPENDENT reviewer (a different agent than the assignee) that
+   *  returns a fail-closed PASS/FAIL on the pinned diff before the card counts as an
+   *  accepted completion. This is an IN-APP org gate — it never touches GitHub
+   *  mergeability (the human is still the only merger; see docs/GIT_BROKER_GATE.md).
+   *  Empty/unset ⇒ no gate (legacy: 'done' means done). */
   reviewerIds?: string[];
+  /** How aggressively this project's review gate fires:
+   *   - 'off':        never review (even with reviewerIds present).
+   *   - 'smart':      review substantive diffs; skip trivial/docs-only; ALWAYS
+   *                   review risk paths (auth/payment/migration/delete/secret/config)
+   *                   or large diffs. DEFAULT when reviewerIds is non-empty.
+   *   - 'every':      review every done-transition.
+   *   - 'risky-only': review only risk-path or large diffs; skip the rest.
+   *  Unset ⇒ 'smart' when reviewerIds present, else 'off'. */
+  reviewPolicy?: 'off' | 'smart' | 'every' | 'risky-only';
+  /** How many WORKER REPAIR rounds are allowed after the first review failure
+   *  before the card is parked 'blocked' and escalated one hop to the manager.
+   *  Default 1 (one fix attempt, then a human/manager decides). */
+  reviewMaxRounds?: number;
   /** How grunts get work for THIS project:
    *   - 'assigned-only': workers act only when a card is pushed to them (safest).
    *   - 'pull-when-idle': idle workers may lease an eligible unassigned card, but the
