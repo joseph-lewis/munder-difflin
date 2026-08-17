@@ -147,24 +147,37 @@ transcript (exists, non-empty, checksum match).
 - [x] `index.ts` MeetingManager: full pipeline orchestration
 - [x] Codex code review → fixed 5 P1 (data-loss/liveness) + 4 P2
 
-### Phase C — Wire into the app (make it clickable) ⬅ IN PROGRESS
-- [ ] `config.ts`: add `MeetingSettings` (enabled, purge policy, whisper model,
-      obsidian vault path/folder, meLabel, required sinks, processing agents)
-- [ ] `index.ts` (main): construct MeetingManager, sidecar path resolution,
-      purge-eligible sweep timer, wire a summarizer that uses the app's LLM infra
-- [ ] IPC handlers: listWindows, start, stop, cancel, list, get, status,
-      settings get/set, retry, manual-purge
-- [ ] `preload/index.ts`: expose `window.cth.meeting.*`
-- [ ] Ensure sidecar builds on postinstall (macOS) + is copied for packaged builds
-- [ ] `NSScreenCaptureUsageDescription` in Info.plist + entitlement review
+### Phase C — Wire into the app (make it clickable) ✅ DONE
+- [x] `config.ts`: add `MeetingConfig` (enabled, purge policy, whisper model,
+      obsidian vault path/folder, meLabel, required sinks, processing agents,
+      crossRefRepoPaths) + defaults
+- [x] `index.ts` (main): construct MeetingManager, sidecar path resolution
+      (dev vs packaged), purge-eligible sweep timer (60s), settings adapter
+      (config → MeetingSettings). Summarizer seam left for Phase F.
+- [x] IPC handlers: status, listWindows, list, get, start, stop, cancel,
+      purge, getSettings, setSettings, pickVault + lifecycle event forwarding
+- [x] `preload/index.ts`: expose `window.cth.meeting.*` + onMeetingEvent
+      (auto-typed via CthApi = typeof api → renderer gets full types)
+- [x] `build:sidecar` npm script wired into `dist:mac`; sidecar added to
+      electron-builder extraResources (→ process.resourcesPath/MeetingCapture)
+- [x] `NSScreenCaptureUsageDescription` + updated mic string in electron-builder
+      extendInfo; entitlements reviewed (audio-input + disable-library-validation
+      already present; screen recording is TCC-prompt, no entitlement needed)
+- [x] Both typecheck suites green; sidecar compiles
 
-### Phase D — Meetings UI tab ❌
-- [ ] `MeetingsPanel.tsx`: detected-window + confirm-to-record prompt; live
-      recording indicator (elapsed, frame-health / "audio-only"); meeting list
-      with state; transcript + dossier viewer; per-meeting receipts; retry;
-      manual purge; settings (vault path, model, required sinks, agents)
-- [ ] `CommandCenterPanel.tsx`: add `'meetings'` tab (additive)
-- [ ] Design from DESIGN.md tokens (pixel aesthetic)
+### Phase D — Meetings UI tab ✅ DONE
+- [x] `MeetingsTab.tsx`: disabled-state explainer + enable button; confirm-to-record
+      window picker (ranks the likely meeting window, shows all windows); live
+      recording banner (pulsing dot, live elapsed clock, stop/discard); live event
+      ribbon (frame-health / "stream paused, audio still recording" / progress);
+      meeting list with per-state badges; detail viewer (summary, action items,
+      decisions, notes, attendees, sink receipts, files w/ purgeable flags);
+      manual "Delete raw A/V now" (guarded); full settings sub-panel (enable,
+      purge policy, whisper model, my-mic label, Obsidian vault picker + folder,
+      required-sinks toggles)
+- [x] `CommandCenterPanel.tsx`: added `'meetings'` tab (mic icon, additive)
+- [x] Design uses DESIGN.md CSS var tokens (pixel aesthetic); web typecheck +
+      lint green
 
 ### Phase E — Auto start/end detection ❌
 - [ ] `detect.ts`: poll windows for a meeting app (bundle-id + call-title hints);
