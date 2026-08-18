@@ -41,6 +41,9 @@ export interface GitBrokerAuditEvent {
   branch?: string;
   oid?: string;
   prNumber?: number;
+  /** GitHub issue number for issue-close/issue-reopen ops (NOT a PR — kept
+   *  distinct so the audit never mislabels an issue as a PR). */
+  issueNumber?: number;
   resultUrl?: string;
   ok: boolean;
   error?: string;

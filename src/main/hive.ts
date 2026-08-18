@@ -217,8 +217,15 @@ export interface HiveTask {
    *  PTY leaves the card claimable again instead of falsely 'doing' forever). */
   lease?: { agentId: string; at: number; until: number } | null;
   /** Where this card came from (audit + dedup). 'meeting' cards carry the source
-   *  meeting id so a re-file can UPSERT instead of duplicating. */
-  source?: { kind: 'meeting' | 'slack' | 'webhook' | 'god' | 'pull' | 'human'; ref?: string };
+   *  meeting id so a re-file can UPSERT instead of duplicating. A 'github' card
+   *  carries structured provenance (repo/number/url + the stable node id, which
+   *  survives an issue transfer where repo/number can change) so a later
+   *  human-confirmed close/reopen knows exactly which issue to act on and dedup
+   *  is stable. A discriminated union: the github variant has its own fields
+   *  rather than stuffing everything into `ref`. */
+  source?:
+    | { kind: 'meeting' | 'slack' | 'webhook' | 'god' | 'pull' | 'human'; ref?: string }
+    | { kind: 'github'; repo: string; number: number; url: string; nodeId?: string; ref?: string };
   /** Optional due date (ISO), carried through from a meeting action item. */
   due?: string;
   /** Raw owner text as originally written (e.g. a transcript name) BEFORE resolution

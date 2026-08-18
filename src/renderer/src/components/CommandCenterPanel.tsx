@@ -50,14 +50,16 @@ type CCTab = 'terminal' | 'floor' | 'tasks' | 'human' | 'triggers' | 'trigger-hi
  *  rather than being pinned to 100% for whichever agent burns the most tokens. */
 const DEFAULT_TOKEN_CAP = 1_000_000;
 
-/** A GitHub issue as returned by `window.cth.githubIssues` (labels/assignees flattened). */
-interface GHIssue {
+/** Issue METADATA row for the panel (no body — the body is fetched in main only
+ *  when the human adopts/views a specific issue, then fenced). */
+interface GHIssueMeta {
   number: number;
   title: string;
-  body: string;
+  state: string; // 'OPEN' | 'CLOSED'
   url: string;
   labels: string[];
   assignees: string[];
+  updatedAt: string;
 }
 
 /** Canonical tab order. Not every entry is always shown — see `visibleTabs`. */
@@ -319,10 +321,29 @@ function FloorTab({ seed }: { seed: { text: string; seq: number } }) {
   const [dispatchText, setDispatchText] = useState('');
   const [dispatchMsg, setDispatchMsg] = useState<string | null>(null);
   // ── ISSUES section state ──
-  const [issueRepo, setIssueRepo] = useState<string>('');
-  const [issues, setIssues] = useState<GHIssue[]>([]);
+  // Projects (id/name/githubRepo) drive the picker now — the repo is resolved
+  // from a TRUSTED projectId in main, never a renderer-supplied path. Only
+  // projects that actually have a githubRepo configured are eligible.
+  const [ghProjects, setGhProjects] = useState<{ id: string; name: string; githubRepo?: string }[]>([]);
+  const [issueProjectId, setIssueProjectId] = useState<string>('');
+  const [issueState, setIssueStateFilter] = useState<'open' | 'closed' | 'all'>('open');
+  const [issues, setIssues] = useState<GHIssueMeta[]>([]);
+  // The project the CURRENT `issues` rows were actually fetched for. Every
+  // per-row action (adopt/close/reopen) binds to THIS, never the live selector —
+  // so switching the selector (or a race) can't apply an old row's number to a
+  // different project's repo. Cleared whenever the selection changes.
+  const [issuesForProjectId, setIssuesForProjectId] = useState<string>('');
   const [issuesLoading, setIssuesLoading] = useState(false);
   const [issuesError, setIssuesError] = useState<string | null>(null);
+  // Per-issue in-flight guard (adopt/close/reopen) keyed by number, so a row's
+  // buttons disable while its op runs without freezing the whole list.
+  const [issueBusy, setIssueBusy] = useState<Record<number, boolean>>({});
+  // Monotonic request generation — bumped on every selector change AND every new
+  // fetch. An in-flight fetch captures the generation it started at and only
+  // applies its result if the generation is still current, so a response for a
+  // superseded project/state can never repopulate rows. (A plain value compare
+  // is not enough — it reads the render-time closure, not the live selection.)
+  const issueGenRef = useRef(0);
 
   useEffect(() => {
     window.cth.getConfig().then((c) => {
@@ -332,6 +353,15 @@ function FloorTab({ seed }: { seed: { text: string; seq: number } }) {
       setEngineProvider(c.godProvider ?? 'claude');
       setEngineModel(c.godModel);
       setDefaultModel(c.defaultModel);
+    }).catch(() => { /* noop */ });
+    // Load projects that have a GitHub repo configured — the ISSUES picker keys
+    // on projectId (main resolves the repo), so only these are eligible.
+    window.cth.projectsList().then((ps) => {
+      const eligible = (ps ?? [])
+        .filter((p) => typeof p.githubRepo === 'string' && p.githubRepo.trim() !== '')
+        .map((p) => ({ id: p.id, name: p.name, githubRepo: p.githubRepo }));
+      setGhProjects(eligible);
+      setIssueProjectId((cur) => cur || (eligible[0]?.id ?? ''));
     }).catch(() => { /* noop */ });
   }, []);
 
@@ -505,31 +535,104 @@ function FloorTab({ seed }: { seed: { text: string; seq: number } }) {
     setTimeout(() => setDispatchMsg(null), 4000);
   };
 
+  /** Change the selected project/state — always CLEAR the current rows so no
+   *  stale row (bound to the previous project) can be acted on. */
+  const selectIssueProject = (id: string) => {
+    issueGenRef.current++; // supersede any in-flight fetch
+    setIssueProjectId(id);
+    setIssues([]);
+    setIssuesForProjectId('');
+    setIssuesError(null);
+  };
+  const selectIssueState = (s: 'open' | 'closed' | 'all') => {
+    issueGenRef.current++; // supersede any in-flight fetch
+    setIssueStateFilter(s);
+    setIssues([]);
+    setIssuesForProjectId('');
+    setIssuesError(null);
+  };
+
   const fetchIssues = async () => {
-    const repo = issueRepo || repos[0];
-    if (!repo) { setIssuesError('No repo selected.'); return; }
+    const projectId = issueProjectId || ghProjects[0]?.id;
+    if (!projectId) { setIssuesError('No GitHub-linked project selected.'); return; }
+    const gen = ++issueGenRef.current; // this fetch owns this generation
     setIssuesLoading(true);
     setIssuesError(null);
     try {
-      const res = await window.cth.githubIssues(repo);
+      const res = await window.cth.githubIssuesForProject(projectId, issueState);
+      // Drop the result if the selection changed (project OR state) while this
+      // was in flight — the ref is the LIVE generation, not a render-time value.
+      if (gen !== issueGenRef.current) return;
       if (res.ok) {
-        setIssues((res.issues ?? []).slice(0, 10));
+        setIssues((res.issues ?? []).slice(0, 15));
+        setIssuesForProjectId(projectId); // rows are now bound to THIS project
       } else {
         setIssues([]);
+        setIssuesForProjectId('');
         setIssuesError(res.error ?? 'Failed to fetch issues.');
       }
     } catch (e) {
+      if (gen !== issueGenRef.current) return;
       setIssues([]);
+      setIssuesForProjectId('');
       setIssuesError(e instanceof Error ? e.message : String(e));
     } finally {
-      setIssuesLoading(false);
+      if (gen === issueGenRef.current) setIssuesLoading(false);
     }
   };
 
-  const assignIssue = (issue: GHIssue) => {
-    const body = (issue.body ?? '').slice(0, 200);
-    setDispatchText(`GitHub Issue #${issue.number}: ${issue.title}\n\n${body}\n\nURL: ${issue.url}`);
-    setDispatchTo(''); // Michael decomposes and assigns — no more broadcast blasts
+  /** Adopt: main fetches the issue in full, fences the body, mints/updates a
+   *  HiveTask with github provenance, and hands back a fenced DATA block to seed
+   *  the dispatch composer (Michael decomposes — no raw body injection). */
+  const adoptIssue = async (issue: GHIssueMeta) => {
+    // Bind to the project the ROW came from, not the live selector.
+    const projectId = issuesForProjectId;
+    if (!projectId) return;
+    setIssueBusy((m) => ({ ...m, [issue.number]: true }));
+    try {
+      const res = await window.cth.githubAdoptIssue(projectId, issue.number);
+      if (res.ok && res.fenced) {
+        // Tell Michael the card ALREADY exists (main minted it) so he updates
+        // that exact card instead of creating a duplicate — deterministic
+        // Adopt-then-Send. The task id is a trusted, main-minted value.
+        const header = res.taskId
+          ? `A task card has already been created for this issue: ${res.taskId}\n`
+            + 'Decompose the work below and operate on THAT existing card (assign it, '
+            + 'update its status/result) — do NOT create a new one.\n\n'
+          : '';
+        setDispatchText(header + res.fenced);
+        setDispatchTo(''); // Michael decomposes and assigns
+      } else {
+        setIssuesError(res.error ?? 'Failed to adopt issue.');
+      }
+    } catch (e) {
+      setIssuesError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setIssueBusy((m) => { const n = { ...m }; delete n[issue.number]; return n; });
+    }
+  };
+
+  /** Close/reopen an issue — main pops a native confirm (human-only). On success,
+   *  refresh the list so the row reflects the new state. */
+  const changeIssueState = async (issue: GHIssueMeta, op: 'close' | 'reopen') => {
+    // Bind to the project the ROW came from, not the live selector.
+    const projectId = issuesForProjectId;
+    if (!projectId) return;
+    setIssueBusy((m) => ({ ...m, [issue.number]: true }));
+    try {
+      const res = op === 'close'
+        ? await window.cth.githubCloseIssue(projectId, issue.number)
+        : await window.cth.githubReopenIssue(projectId, issue.number);
+      if (res.ok) {
+        await fetchIssues();
+      } else if (res.error && res.error !== 'cancelled') {
+        setIssuesError(res.error);
+      }
+    } catch (e) {
+      setIssuesError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setIssueBusy((m) => { const n = { ...m }; delete n[issue.number]; return n; });
+    }
   };
 
   // Set/clear one agent's token limit; persist the whole map (writeConfig replaces
@@ -869,14 +972,21 @@ function FloorTab({ seed }: { seed: { text: string; seq: number } }) {
       </Section>
 
       <Section title="ISSUES">
-        {repos.length === 0 && <Muted>No registered repos.</Muted>}
-        {repos.length > 0 && (
+        {ghProjects.length === 0 && (
+          <Muted>No GitHub-linked project. Set a project&apos;s <strong>githubRepo</strong> (owner/repo) in Settings.</Muted>
+        )}
+        {ghProjects.length > 0 && (
           <>
-            <div style={{ display: 'flex', gap: 6, marginBottom: 6 }}>
-              <Select value={issueRepo || repos[0]} onChange={setIssueRepo}>
-                {repos.map((r) => (
-                  <option key={r} value={r}>{r}</option>
+            <div style={{ display: 'flex', gap: 6, marginBottom: 6, flexWrap: 'wrap' }}>
+              <Select value={issueProjectId || ghProjects[0].id} onChange={selectIssueProject}>
+                {ghProjects.map((p) => (
+                  <option key={p.id} value={p.id}>{p.name} ({p.githubRepo})</option>
                 ))}
+              </Select>
+              <Select value={issueState} onChange={(v) => selectIssueState(v as 'open' | 'closed' | 'all')}>
+                <option value="open">open</option>
+                <option value="closed">closed</option>
+                <option value="all">all</option>
               </Select>
               <PixelButton variant="primary" size="sm" onClick={fetchIssues} disabled={issuesLoading}>
                 {issuesLoading ? 'fetching…' : 'Fetch issues'}
@@ -890,33 +1000,55 @@ function FloorTab({ seed }: { seed: { text: string; seq: number } }) {
               }}>{issuesError}</div>
             )}
             {!issuesError && !issuesLoading && issues.length === 0 && <Muted>No issues fetched yet.</Muted>}
-            {issues.map((issue) => (
-              <div key={issue.number} style={{
-                display: 'flex', flexDirection: 'column', gap: 4,
-                padding: 6, marginBottom: 6,
-                background: 'var(--cth-paper-100)', boxShadow: 'inset 0 0 0 1px var(--cth-ink-300)'
-              }}>
-                <div style={{ display: 'flex', alignItems: 'flex-start', gap: 6 }}>
-                  <span style={{ fontSize: 12, color: 'var(--cth-ink-900)', flex: 1, wordBreak: 'break-word' }}>
-                    <strong>#{issue.number}</strong> {issue.title}
-                  </span>
-                  <PixelButton variant="secondary" size="sm" onClick={() => assignIssue(issue)}>
-                    Assign
-                  </PixelButton>
-                </div>
-                {issue.labels.length > 0 && (
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
-                    {issue.labels.map((label) => (
-                      <span key={label} style={{
-                        fontSize: 10, lineHeight: '14px', padding: '0 5px',
-                        background: 'var(--cth-cream-200)', boxShadow: 'inset 0 0 0 1px var(--cth-ink-300)',
-                        color: 'var(--cth-ink-700)'
-                      }}>{label}</span>
-                    ))}
+            {issues.map((issue) => {
+              const busy = !!issueBusy[issue.number];
+              const closed = issue.state === 'CLOSED';
+              return (
+                <div key={issue.number} style={{
+                  display: 'flex', flexDirection: 'column', gap: 4,
+                  padding: 6, marginBottom: 6, opacity: closed ? 0.7 : 1,
+                  background: 'var(--cth-paper-100)', boxShadow: 'inset 0 0 0 1px var(--cth-ink-300)'
+                }}>
+                  <div style={{ display: 'flex', alignItems: 'flex-start', gap: 6 }}>
+                    <span style={{ fontSize: 12, color: 'var(--cth-ink-900)', flex: 1, wordBreak: 'break-word' }}>
+                      <strong>#{issue.number}</strong> {issue.title}
+                      {closed && (
+                        <span style={{
+                          marginLeft: 6, fontSize: 10, padding: '0 4px',
+                          background: 'var(--cth-cream-200)', boxShadow: 'inset 0 0 0 1px var(--cth-ink-300)',
+                          color: 'var(--cth-ink-700)'
+                        }}>closed</span>
+                      )}
+                    </span>
                   </div>
-                )}
-              </div>
-            ))}
+                  {issue.labels.length > 0 && (
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                      {issue.labels.map((label) => (
+                        <span key={label} style={{
+                          fontSize: 10, lineHeight: '14px', padding: '0 5px',
+                          background: 'var(--cth-cream-200)', boxShadow: 'inset 0 0 0 1px var(--cth-ink-300)',
+                          color: 'var(--cth-ink-700)'
+                        }}>{label}</span>
+                      ))}
+                    </div>
+                  )}
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    <PixelButton variant="secondary" size="sm" onClick={() => adoptIssue(issue)} disabled={busy}>
+                      {busy ? '…' : 'Adopt → task'}
+                    </PixelButton>
+                    {closed ? (
+                      <PixelButton variant="secondary" size="sm" onClick={() => changeIssueState(issue, 'reopen')} disabled={busy}>
+                        Reopen
+                      </PixelButton>
+                    ) : (
+                      <PixelButton variant="secondary" size="sm" onClick={() => changeIssueState(issue, 'close')} disabled={busy}>
+                        Close
+                      </PixelButton>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
           </>
         )}
       </Section>

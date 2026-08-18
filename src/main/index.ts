@@ -44,7 +44,7 @@ import { resolveOwner, resolveMeetingProject, type ResolvableAgent, type Resolva
 import { MemoryReflector, type ReflectSettings } from './reflect';
 import { PersistStore } from './db';
 import { readAgentUsage, readContextTokens, seedSessionTranscript, resolveSessionCwd } from './transcript';
-import { listIssues, listCIRuns } from './github';
+import { listCIRuns } from './github';
 import { SlackWebhookServer, SlackReplyServer, postSlackReply, type SlackEventFile } from './slack';
 import {
   WebhookServer,
@@ -4701,15 +4701,153 @@ ipcMain.handle('hive:textSearch', (_evt, query: unknown) => {
   return { ok: true, results };
 });
 
-// ─── IPC: GitHub issue ingestion (gh CLI) ────────────────────────────────────
-ipcMain.handle('github:issues', (_evt, cwd: unknown) =>
-  typeof cwd === 'string' ? listIssues(cwd) : { ok: false, error: 'no cwd' }
-);
+// ─── IPC: GitHub issue ingestion + human-confirmed close/reopen (gh CLI) ─────
+// Authority comes from a TRUSTED projectId resolved to owner/repo in MAIN
+// (repoForProject) — never a renderer-supplied cwd. Reads are gated to a trusted
+// window (private issue/CI metadata); mutations (close/reopen) ALSO require a
+// native confirm dialog and are reachable ONLY from a trusted window, never from
+// an agent capability. Every gh call goes through the hardened runner (runTool).
+
+/** Auth env for the human-initiated GitHub ISSUE path. Starts from the hardened
+ *  broker env (non-interactive pins, agent-deny/config-routing stripped) but
+ *  RE-ADDS the user's GitHub host/config routing from the TRUSTED main-process
+ *  env — GH_HOST (GitHub Enterprise) and GH_CONFIG_DIR (a custom auth profile) —
+ *  which the broker strips to deny agent redirection. These are safe here: every
+ *  issue call pins an explicit `--repo owner/repo`, so GH_REPO is deliberately
+ *  NOT re-added (we never want an implicit repo override), only host/auth. */
+function buildGitHubIssueAuthEnv(): Record<string, string> {
+  const out = buildGitBrokerAuthEnv();
+  for (const k of ['GH_HOST', 'GH_CONFIG_DIR']) {
+    const v = process.env[k];
+    if (typeof v === 'string' && v !== '') out[k] = v;
+  }
+  return out;
+}
+
+/** GitHubIssueDeps — same hardened runner as the merge path, with the issue auth
+ *  env that preserves the user's GH host/config routing. */
+function githubIssueDeps(): import('./githubIssues').GitHubIssueDeps {
+  return {
+    resolveExe: (t) => ptyManager.commandPath(t),
+    authEnv: buildGitHubIssueAuthEnv,
+    brokerWorkDir: ensureGitBrokerWorkDir,
+    audit: (e) => appendGitBrokerAudit({
+      eventId: `${e.op}-${Date.now().toString(36)}`, at: e.at, agentId: 'human',
+      op: e.op, repo: e.repo, issueNumber: e.number, ok: e.ok, error: e.error
+    })
+  };
+}
+
+/** List issues (bounded metadata, no bodies) for a project's configured repo. */
+ipcMain.handle('github:issuesForProject', async (evt, args: unknown) => {
+  if (!senderIsTrustedWindow(evt)) return { ok: false as const, error: 'must be initiated from the app window' };
+  const a = (args ?? {}) as { projectId?: unknown; state?: unknown };
+  const repo = typeof a.projectId === 'string' ? repoForProject(a.projectId) : null;
+  if (!repo) return { ok: false as const, error: 'project has no configured githubRepo' };
+  const { listIssuesForPanel } = await import('./githubIssues');
+  const state = a.state === 'closed' || a.state === 'all' ? a.state : 'open';
+  return listIssuesForPanel(repo, githubIssueDeps(), { state });
+});
+
+/** Fetch one issue in full (body + node id) for the adopt/detail view. */
+ipcMain.handle('github:viewIssue', async (evt, args: unknown) => {
+  if (!senderIsTrustedWindow(evt)) return { ok: false as const, error: 'must be initiated from the app window' };
+  const a = (args ?? {}) as { projectId?: unknown; number?: unknown };
+  const repo = typeof a.projectId === 'string' ? repoForProject(a.projectId) : null;
+  if (!repo) return { ok: false as const, error: 'project has no configured githubRepo' };
+  const { viewIssue } = await import('./githubIssues');
+  return viewIssue(repo, Number(a.number), githubIssueDeps());
+});
+
+/** Adopt a GitHub issue into a real HiveTask: fetch it in MAIN, fence the body,
+ *  mint a task carrying github provenance (repo/number/url/nodeId), and hand god
+ *  a fenced DATA block referencing the new card. Trusted-window only. Dedups on
+ *  the stable node id so re-adopting the same issue updates, never duplicates. */
+ipcMain.handle('github:adoptIssue', async (evt, args: unknown) => {
+  if (!senderIsTrustedWindow(evt)) return { ok: false as const, error: 'must be initiated from the app window' };
+  const a = (args ?? {}) as { projectId?: unknown; number?: unknown };
+  if (typeof a.projectId !== 'string') return { ok: false as const, error: 'invalid request' };
+  const repo = repoForProject(a.projectId);
+  if (!repo) return { ok: false as const, error: 'project has no configured githubRepo' };
+  if (!hive.enabled()) return { ok: false as const, error: 'hive not enabled' };
+  const { viewIssue, fenceIssueForPrompt, safeTitleLine } = await import('./githubIssues');
+  const cur = await viewIssue(repo, Number(a.number), githubIssueDeps());
+  if (!cur.ok || !cur.issue) return { ok: false as const, error: cur.error || 'could not fetch issue' };
+  const iss = cur.issue;
+  // Dedup: reuse an existing card with the SAME github node id (or repo#number).
+  const existing = hive.listTasksStrict().find((t) => {
+    const s = t.source;
+    return s?.kind === 'github' && ((iss.nodeId && s.nodeId === iss.nodeId) || (s.repo === repo && s.number === iss.number));
+  });
+  const title = `#${iss.number} ${safeTitleLine(iss.title, 120)}`.trim();
+  const source = { kind: 'github' as const, repo, number: iss.number, url: iss.url, nodeId: iss.nodeId || undefined };
+  let taskId: string;
+  if (existing) {
+    taskId = existing.id;
+    // Reuse the existing card, but also re-home it to the CURRENT project: an
+    // issue transferred to a repo owned by a different project must follow its
+    // new provenance, or pull-work eligibility + escalation keep routing it to
+    // the old project's agents.
+    hive.patchTask(existing.id, { title, source, projectId: a.projectId }, { expectRev: existing.rev ?? 0 });
+  } else {
+    taskId = `gh_${randomBytes(6).toString('hex')}`;
+    const ins = hive.insertTask({
+      id: taskId,
+      title,
+      status: 'todo',
+      dependsOn: [],
+      priority: 0,
+      createdAt: new Date().toISOString(),
+      projectId: a.projectId,
+      source,
+      rev: 0
+    });
+    if (!ins.ok) return { ok: false as const, error: `could not create task (${ins.reason})` };
+  }
+  const fenced = fenceIssueForPrompt({ number: iss.number, title: iss.title, url: iss.url, body: iss.body });
+  return { ok: true as const, taskId, title, fenced, state: iss.state };
+});
+
+/** Close/reopen an issue — HUMAN-ONLY (trusted window + native confirm). */
+async function handleIssueStateChange(evt: Electron.IpcMainInvokeEvent, op: 'close' | 'reopen', args: unknown): Promise<{ ok: boolean; error?: string; state?: string }> {
+  if (!senderIsTrustedWindow(evt)) return { ok: false, error: 'must be initiated from the app window' };
+  const a = (args ?? {}) as { projectId?: unknown; number?: unknown };
+  if (typeof a.projectId !== 'string') return { ok: false, error: 'invalid request' };
+  const repo = repoForProject(a.projectId);
+  if (!repo) return { ok: false, error: 'project has no configured githubRepo' };
+  const number = Number(a.number);
+  if (!Number.isInteger(number) || number <= 0) return { ok: false, error: 'invalid issue number' };
+  const { viewIssue, setIssueState, safeTitleLine } = await import('./githubIssues');
+  const win = BrowserWindow.fromWebContents(evt.sender);
+  // Re-fetch for the confirm dialog so the human sees exactly what they act on.
+  const cur = await viewIssue(repo, number, githubIssueDeps());
+  if (!cur.ok || !cur.issue) return { ok: false, error: cur.error || 'could not fetch issue' };
+  const verb = op === 'close' ? 'Close' : 'Reopen';
+  const detail =
+    `${repo} #${cur.issue.number}\n${safeTitleLine(cur.issue.title, 120)}\ncurrently ${cur.issue.state.toLowerCase()}\n\n` +
+    `Only you can ${op} this issue. This runs with your GitHub credentials.`;
+  const choice = await dialog.showMessageBox(win ?? undefined as unknown as BrowserWindow, {
+    type: 'warning', buttons: ['Cancel', `${verb} issue`], defaultId: 0, cancelId: 0,
+    title: `Confirm ${op}`, message: `${verb} issue #${cur.issue.number}?`, detail
+  });
+  if (choice.response !== 1) return { ok: false, error: 'cancelled' };
+  return setIssueState(op, repo, number, githubIssueDeps());
+}
+ipcMain.handle('github:closeIssue', (evt, args: unknown) => handleIssueStateChange(evt, 'close', args));
+ipcMain.handle('github:reopenIssue', (evt, args: unknown) => handleIssueStateChange(evt, 'reopen', args));
 
 // ─── IPC: GitHub CI status watcher (gh CLI) ──────────────────────────────────
-ipcMain.handle('github:ciRuns', (_evt, cwd: unknown) =>
-  typeof cwd === 'string' ? listCIRuns(cwd) : { ok: false, error: 'no cwd' }
-);
+// Also projectId-based + trusted-window gated (private CI metadata; no renderer
+// cwd authority). listCIRuns still takes a cwd, so we resolve the project's
+// repoRoot in main and pass THAT (a trusted path), never a renderer string.
+ipcMain.handle('github:ciRunsForProject', async (evt, args: unknown) => {
+  if (!senderIsTrustedWindow(evt)) return { ok: false as const, error: 'must be initiated from the app window' };
+  const a = (args ?? {}) as { projectId?: unknown };
+  const proj = typeof a.projectId === 'string' ? (readConfig().projects ?? []).find((x) => x.id === a.projectId) : null;
+  const root = proj?.repoRoot;
+  if (!root) return { ok: false as const, error: 'project has no configured repoRoot' };
+  return listCIRuns(root);
+});
 
 // ─── IPC: desktop notifications toggle ──────────────────────────────────────
 ipcMain.handle('app:setNotifications', (_evt, val) => writeConfig({ notifications: val === true }));
