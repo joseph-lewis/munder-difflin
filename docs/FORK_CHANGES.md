@@ -1,0 +1,237 @@
+---
+tags: [project-doc, munder-difflin, prd, fork, roadmap, status]
+date: 2026-08-18
+status: in-progress
+owner: Joseph Lewis
+upstream: https://github.com/chaitanyagiri/munder-difflin
+fork: https://github.com/joseph-lewis/munder-difflin
+---
+
+# Munder Difflin — Fork Changes, PRD & Status Tracker
+
+> **This is the master index for everything we've added on top of upstream
+> `chaitanyagiri/munder-difflin`.** It is the single source of truth for *what
+> we built, why, what's done, what's left, and how to keep it in sync with
+> upstream*. Per-feature deep-dives live in their own docs (linked below); this
+> file stays lean and points at them — it should never duplicate their detail.
+
+## The overall goal (the original brief)
+
+Turn Munder Difflin's pixel "office" into a real personal operations hub for
+Joseph:
+
+1. **Record my meetings** — screen + my mic + the far-end audio, for the whole
+   call. Capture the meeting *window* (Teams mainly, but any platform), even when
+   it's backgrounded/minimized or on one of my 4 monitors. Auto-detect start/end
+   (confirm-first), or let me start/stop manually.
+2. **Transcribe** locally, label me as "Joseph (Me)", diarize the far end.
+3. **Agents review the meeting** — summary, action items, decisions, risks,
+   follow-ups, knowledge — each angle can run on a **different model**
+   (Claude + Codex + local). It's fine if this takes a while post-meeting.
+4. **Add TODOs / action items** to my board — but **cross-reference my codebase,
+   memory, Jira, email, and Apple Notes FIRST** so it never re-creates work
+   that's already done or already tracked.
+5. **File notes from multiple angles** into a lookup-able memory ("filing
+   cabinet") — Obsidian + MemPalace + the Hive task board — so future chats have
+   context. **Then delete the raw A/V, keeping only the transcript.**
+6. **Integrations**: read-only email (Gmail + Outlook, sent & received),
+   Jira, Apple Notes, and my Cursor MCP servers — available to the office.
+7. **Org model**: assign specific models to specific agents; a hierarchy
+   (Joseph = boss, managers, worker grunts) with project ownership.
+8. **A hard gate**: nothing reaches `main` without my explicit approval —
+   enforced *in the app*, not just via GitHub.
+9. **Branchable**: keep our changes on a fork while staying current with
+   upstream.
+
+## Is this a gimmick?
+
+No. Munder Difflin is a genuine Electron multi-agent harness: real CLI agents
+(Claude Code / Codex / others) run as `node-pty` processes over a git-backed
+"hive" (per-agent memory, inbox/outbox, a shared board + task ledger, a "GOD"
+orchestrator). The pixel office is a *visualization* over that real system. Our
+fork adds the meeting-intelligence pipeline, the integrations, the org model,
+and the in-app GitHub gate on top.
+
+## Feature status at a glance
+
+Legend: ✅ done + committed · 🟡 partial/needs follow-up · 🔜 designed, not built.
+
+| # | Capability | Status | Where |
+|---|---|---|---|
+| 1 | Window-targeted screen capture (SCKit sidecar) | ✅ | `tools/meeting/MeetingCapture.swift`, `src/main/meeting/capture.ts` |
+| 2 | Mic + system (far-end) audio, whole duration | ✅ | same |
+| 3 | Auto start/end detection (confirm-first) | ✅ | `src/main/meeting/detect.ts` |
+| 4 | Manual start/stop | ✅ | `MeetingsTab.tsx` |
+| 5 | Platform-agnostic + multi-monitor (follows window) | ✅ | capture targets a *window*, not a display |
+| 6 | Local transcription (whisper), "Joseph (Me)" + diarize | ✅ | `src/main/meeting/transcribe.ts` |
+| 7 | Multi-agent analysis, per-angle model | ✅ | `src/main/meeting/analyze.ts`, `analysisLlm.ts` |
+| 8 | Cross-ref BEFORE TODOs (code/mem/jira/email/notes) | ✅ | `src/main/meeting/crossref.ts` |
+| 9 | Multi-angle memory filing (Obsidian + MemPalace + Hive) | ✅ | `src/main/meeting/filing.ts`, `memory.ts` |
+| 10 | Fail-closed A/V purge (keep transcript) | ✅ | `src/main/meeting/store.ts`, `filing.ts` |
+| 11 | Durable state machine + crash recovery | ✅ | `src/main/meeting/index.ts`, `mlog.ts` |
+| 12 | Email integration (readonly Gmail + Outlook) | ✅ | `src/main/meeting/email.ts`, `integrations.ts` |
+| 13 | Jira integration (readonly JQL) | ✅ | `src/main/meeting/jira.ts` |
+| 14 | Apple Notes cross-ref + live `md-notes` agent tool | ✅ | `src/main/meeting/appleNotes.ts`, shim in `hive.ts` |
+| 15 | Import Cursor MCP servers into an office library | ✅ | `src/main/mcpImport.ts` |
+| 16 | Org hierarchy (orchestrator/manager/worker + projects) | ✅ | `src/main/hive.ts`, `projects.ts`, `docs/ORG_MODEL_HIERARCHY.md` |
+| 17 | Per-agent / per-role model assignment | ✅ | hierarchy UI + `modelForRole` |
+| 18 | In-app GitHub gate (broker + human-only merge) | ✅ | `src/main/gitBroker.ts`, `docs/GIT_BROKER_GATE.md` |
+| 19 | Reviewer gate (independent agent PASS/FAIL on diffs) | ✅ | `src/main/reviewGate.ts`, `docs/REVIEWER_GATE.md` |
+| 20 | **Task-ledger hardening** (transactional, fail-closed) | ✅ | `src/main/hive.ts` (this session) |
+| 21 | Command palette (⌘K) | ✅ | `src/renderer/src/command/*` |
+| 22 | **`md-task` god sole-writer broker** | ✅ | `src/main/taskBroker.ts`, `src/main/hive.ts` (this session) |
+| 23 | **Auto-dispatch** (idle workers pull project work) | 🔜 | OFF by default when built; gate now satisfied (#22 done) |
+| 24 | **Manager review controller** (org-model reviewers) | 🔜 | reviewer gate exists; per-project manager wiring pending |
+
+## What's LEFT (open TODOs) — and *why* each is deferred, not forgotten
+
+These are tracked deliberately. None is a silent gap.
+
+- [x] **`md-task` god sole-writer broker + CLI** (#22) — **DONE this session.** The
+      GOD orchestrator no longer hand-edits `hive/tasks.json`; its prompt + the
+      agent-facing `PROTOCOL.md` now route every ledger change through the `md-task`
+      CLI, which POSTs to a loopback **`TaskBroker`** (`src/main/taskBroker.ts`,
+      mirroring the `md-git` broker: 127.0.0.1-only, per-session capability token,
+      concurrency slots, token re-resolve before side effects). Ops: `create / move /
+      patch / delete / ask / get / list`, each calling the same rev-checked atomic
+      HiveManager primitives. Hardening decided with Codex (gpt-5.6):
+      - **GOD-only, dynamically** — every op re-checks `isAuthorizedGodSession` (the
+        registry must *still* name the session's agent a live, non-archived god), so a
+        stolen token from a demoted/archived session fails. Workers never get a token.
+      - **`expectRev` REQUIRED** on move/patch/delete/ask; a stale rev → **409 +
+        currentRev** so the god re-reads and retries (never auto-adopts a snapshot).
+      - **whitelisted patch** — only `title/description/priority/assignee/due/projectId`;
+        `status/rev/lease/humanQA/review/source/…` are broker-owned and rejected.
+      - **NO `resolve` op** — the god can `ask` (append a question + block the card in
+        one atomic write) but **cannot answer or dismiss** a human question. Only the
+        human does, on the ASK ME board (your explicit decision).
+      - **atomic `askHumanQuestion`** primitive replaces the god's old two-step
+        (push humanQA + flip status) that could leave a torn state.
+      - **foreign-write tripwire** — `writeTasks` fingerprints the ledger; a strict
+        read detects any out-of-band write (an agent Edit/Write tool, a manual edit)
+        and latches, so `reapExpiredLeases` stands down until acknowledged. The hook
+        boundary also **denies** Edit/Write aimed at `tasks.json` up front.
+      - **lease renewal** — `renewLease` lets a live worker keep its card past the
+        default 15-min lease (fixes the reaper reclaiming a *healthy* long-running
+        worker), gating the reaper being enabled later.
+      Tests: `test/task-broker.test.cjs` (adversarial broker: non-god denied, stale-rev
+      409, patch whitelist, no-resolve, token/loopback; + primitives + tripwire).
+- [ ] **Auto-dispatch controller** (#23). Idle workers should pull eligible,
+      project-scoped `todo` cards (rev-checked claim → `hive.send` → rollback on
+      fail). Ships **OFF by default** with an observe-only mode first, per the
+      approved plan. Depends on #22 (now done). **Readiness gate** (must all hold
+      before dispatch/reaper are armed — none is armed this pass): the task broker is
+      running; the live god session has been granted a fresh md-task capability +
+      the updated prompt; lease-renewal is wired (done). The lease-reaper
+      (`reapExpiredLeases`) has **no timer caller** today — it stays dormant until
+      this controller lands.
+- [ ] **Manager review controller** (#24). The reviewer *gate* is already live
+      (an independent agent judges a pinned diff, fail-closed PASS/FAIL — see
+      `docs/REVIEWER_GATE.md`). What's pending is wiring **project managers** as
+      the reviewers (reviewer ≠ assignee, pinned reviewed rev, pass/fail →
+      reopen/block/escalate). Merge stays human-only via the git broker.
+- [ ] **Review-gate P2 fixes** (from Codex review of this session): honour a
+      `reviewMaxRounds: 0` budget (currently clamped up to 1 by `Math.max(1,…)`);
+      enforce `INFRA_RETRY_LIMIT` on *every* redispatch path (a reviewer that
+      never replies currently re-requests forever); and have the ⌘K "Go to …"
+      commands select the GOD agent before issuing a command-center tab request
+      (otherwise the tab request is stored while a worker is selected and applies
+      unexpectedly later).
+
+## Caveats & honest limitations
+
+- **Same-UID guardrails are best-effort, by design.** Agents run under the same
+  OS user, so the in-app GitHub gate and ledger broker are *robust operational
+  guardrails*, not a hard security boundary against a determined, adversarial
+  local process. You (Joseph) accepted this trade-off. Details in
+  `docs/GIT_BROKER_GATE.md`.
+- **macOS-only capture.** Window-targeted capture + Apple Notes use
+  ScreenCaptureKit / Apple Events — macOS only. Other platforms degrade
+  gracefully (the tools no-op).
+- **First-run TCC prompts.** Screen Recording, Microphone, and (for Notes)
+  Automation permissions are requested by macOS on first use. See deploy steps.
+- **whisper + ffmpeg + sox** must be installed for transcription; the app checks
+  and surfaces a clear message if they're missing.
+- **Not a one-click binary yet.** Runs via `npm run dev`; a signed `.dmg`
+  requires `npm run dist:mac` (+ a Developer ID for notarization if you want to
+  distribute it beyond your own machine).
+
+## Deploy / run it (macOS)
+
+```bash
+# 1. Install native transcription deps (once):
+brew install ffmpeg sox
+pipx install openai-whisper   # or: pip install -U openai-whisper
+
+# 2. Build the Swift capture sidecar (once, and after Xcode updates):
+npm run build:sidecar
+
+# 3a. Dev run (fastest to try):
+npm run dev
+
+# 3b. …or package a real app:
+npm run dist:mac              # → dist/*.dmg (unsigned unless you set a Dev ID)
+```
+
+On first meeting capture, macOS prompts for **Screen Recording** and
+**Microphone**. The first time an agent searches Apple Notes (or a meeting
+cross-references Notes), macOS prompts once for **Automation → Notes**. All of
+this is opt-in: nothing records or reads until you enable the relevant toggle in
+the **Meetings** tab.
+
+## Staying in sync with upstream
+
+Our fork keeps changes **additive and rebase-friendly**: the meeting pipeline is
+self-contained under `src/main/meeting/*` + a `MeetingsTab` renderer, and the
+org/broker/ledger work touches shared files (`hive.ts`, `index.ts`) with tight,
+well-commented edits. To pull upstream:
+
+```bash
+git fetch upstream
+git rebase upstream/main        # or: git merge upstream/main
+# resolve any conflicts (mostly in hive.ts / index.ts wiring), then:
+npm run typecheck && node --test test/*.test.cjs && npm run build
+```
+
+The test suite (`test/*.test.cjs`, 39 files) is the safety net after a rebase —
+it locks the ledger, review gate, broker, and cross-ref invariants.
+
+## Per-feature deep-dive docs
+
+- `docs/MEETING_RECORDER_SYSTEM.md` — the full capture → transcribe → analyze →
+  cross-ref → file → purge pipeline.
+- `docs/ORG_MODEL_HIERARCHY.md` — orchestrator/manager/worker, projects,
+  escalation, per-agent models.
+- `docs/GIT_BROKER_GATE.md` — the in-app "nothing to main without Joseph"
+  gate + accepted same-UID limitations.
+- `docs/REVIEWER_GATE.md` — the independent-agent PASS/FAIL review gate.
+
+## Change log (fork commits, newest first)
+
+- **`md-task` god sole-writer broker** *(this session)* — loopback `TaskBroker`
+  (`src/main/taskBroker.ts`) + GOD-only `md-task` CLI shim; every ledger change is
+  dynamically-authorized (live-god re-check), `expectRev`-required (stale → 409 +
+  currentRev), whitelisted-patch, and has **no** human-question `resolve` (human-only).
+  New HiveManager primitives: `askHumanQuestion` (atomic ask+block+clear-lease),
+  `renewLease` (live-worker keepalive), `createGodTask`, strict list/get. Foreign-write
+  tripwire on `tasks.json` + hook-boundary deny of direct ledger Edit/Write. God prompt
+  + `PROTOCOL.md` rewritten (workers report; only the god writes the board, via md-task).
+  `test/task-broker.test.cjs`. Auto-dispatch/reaper remain OFF (readiness gate now met).
+- **task-ledger hardening** *(this session)* — transactional
+  insert/delete/move/resolveHumanQuestion, fail-closed strict reads, removed the
+  wholesale `hive:writeTasks` IPC (`writeTasks` is now private), rewired all
+  renderer/realtime/webhook/Slack writers, Apple-Notes opt-in double-gate,
+  `md-notes` flag-parser + Notes-scan perf fixes. 16 ledger tests.
+- `feat(hierarchy)` — org-role/model/projects UI + validated Projects CRUD.
+- `feat(mcp)` — import Cursor MCP servers into an office library, granted per-role.
+- `feat(integrations)` — provider-tagged records + Meetings cross-ref picker.
+- `git broker` (4 commits) — on-our-end GitHub gate: broker + `md-git` shim +
+  human-only merge + Codex security hardening + docs.
+- `org-model` — hierarchy, escalation, human endpoint, task ledger, credential
+  suppression, fail-closed worktrees.
+- `meeting(phaseC–G)` — wire recorder, Meetings tab, auto start/end detection,
+  multi-agent analysis, cross-reference before TODOs.
+
+> Keep this file updated at the end of every substantive increment: add a
+> change-log line, flip the status table, and check off the relevant TODO.
+

@@ -4,6 +4,10 @@ import type { HireManifest } from '../shared/hire';
 export type { HireManifest } from '../shared/hire';
 import type { IntegrationRecord, IntegrationTemplate } from '../shared/integrations';
 export type { IntegrationRecord, IntegrationTemplate } from '../shared/integrations';
+import type { UserMcpServer, UserMcpImportCandidate } from '../shared/userMcp';
+export type { UserMcpServer, UserMcpImportCandidate } from '../shared/userMcp';
+import type { Project } from '../main/config';
+export type { Project } from '../main/config';
 import type { UpdateStatus } from '../shared/updateState';
 export type { UpdateStatus } from '../shared/updateState';
 import type {
@@ -133,10 +137,16 @@ export interface AgentDirectory {
 
 /** One question→answer exchange with the human, recorded ON the task card. */
 export interface HumanQA {
+  /** Stable entry id (minted where main creates the entry); the resolve IPC uses it
+   *  to target exactly one entry. Legacy/god-written entries lack it and are matched
+   *  on {q, askedAt} instead. */
+  qaId?: string;
   q: string;
   a?: string;
   askedAt?: string;
   answeredAt?: string;
+  /** Human dismissed the question without answering (kept for history). */
+  dismissedAt?: string;
 }
 
 /** A card on the task kanban, persisted to hive/tasks.json. */
@@ -159,6 +169,12 @@ export interface HiveTask {
   /** SHA-256 of the capability token for a generic-webhook-sourced task (drives
    *  the GET status lookup; the raw token is never persisted). */
   webhook?: { tokenHash: string };
+  /** Optimistic-concurrency revision, bumped on every transactional mutation in
+   *  main. The renderer reads it and passes it back as `expectRev` on destructive
+   *  ops (status move, delete) so a stale board can't stomp a concurrent change. */
+  rev?: number;
+  /** Stable project id this card belongs to (org model). */
+  projectId?: string;
 }
 
 /** A message the router just delivered, with its resolved recipient ids. Drives
@@ -293,6 +309,10 @@ export interface HarnessConfig {
   freeflowEnabled?: boolean;
   groqApiKey?: string;
   freeflowModel?: string;
+  /** Where Free Flow transcription runs: 'groq' (cloud, default) or 'local' (on-device whisper). */
+  freeflowProvider?: 'groq' | 'local';
+  /** On-device whisper model for local Free Flow dictation (default 'tiny.en'). */
+  freeflowWhisperModel?: 'tiny.en' | 'base.en' | 'small.en' | 'medium.en' | 'large-v3';
   /** Realtime Michael voice loop — true ONLY while a session holds the mic
    *  (renderer session sets it at start()/stop()); the main mic permission gate
    *  reads it. Default off. */
@@ -481,6 +501,8 @@ export interface AgentControlSnapshot {
   autoDeliveryPaused: boolean;
   gatedTools: string[];
   pendingSteers: number;
+  approvalTools: string[];
+  pendingApprovals: number;
 }
 
 /** Circuit-breaker state (Lane A #6 → this lane's avatars/meter). */
@@ -520,6 +542,18 @@ export interface GHIssue {
   url: string;
   labels: string[];
   assignees: string[];
+}
+
+/** Bounded issue METADATA for the panel — no body (the body is fetched only when
+ *  the human adopts/views a specific issue, then fenced in main). */
+export interface GHIssueMeta {
+  number: number;
+  title: string;
+  state: string; // 'OPEN' | 'CLOSED'
+  url: string;
+  labels: string[];
+  assignees: string[];
+  updatedAt: string;
 }
 
 /** A CI (GitHub Actions) workflow run, normalized for the renderer. */
@@ -607,6 +641,32 @@ const api = {
   // ─── Dialog ──────────────────────────────────────────────────────────────
   chooseFolder: (): Promise<{ ok: true; path: string } | { ok: false; error: string }> =>
     ipcRenderer.invoke('dialog:chooseFolder'),
+
+  // ─── Git / PRs (human-only merge + PR panel reads) ───────────────────────
+  git: {
+    guardStatus: (): Promise<{ brokerRunning: boolean; credSuppressed: boolean; tier: 'unknown' | 'active' | 'degraded' }> =>
+      ipcRenderer.invoke('git:guardStatus'),
+    prList: (
+      projectId: string,
+      state?: string
+    ): Promise<{ ok: boolean; prs?: import('../main/gitMerge').PrSummary[]; error?: string }> =>
+      ipcRenderer.invoke('git:prList', projectId, state),
+    prView: (
+      projectId: string,
+      number: number
+    ): Promise<{ ok: boolean; pr?: import('../main/gitMerge').PrSummary; error?: string }> =>
+      ipcRenderer.invoke('git:prView', projectId, number),
+    prMerge: (args: {
+      projectId: string;
+      number: number;
+      sha: string;
+      strategy: 'squash' | 'merge' | 'rebase';
+      deleteBranch?: boolean;
+    }): Promise<{ ok: boolean; merged?: boolean; error?: string }> =>
+      ipcRenderer.invoke('git:prMerge', args),
+    prReady: (args: { projectId: string; number: number }): Promise<{ ok: boolean; error?: string }> =>
+      ipcRenderer.invoke('git:prReady', args)
+  },
 
   // ─── Terminal.app ────────────────────────────────────────────────────────
   openTerminalAt: (cwd: string): Promise<{ ok: boolean; error?: string }> =>
@@ -741,6 +801,58 @@ const api = {
   /** Ingest explicit file paths (e.g. drag-and-drop). */
   kgIngestFiles: (paths: string[], tags?: string[]): Promise<KnowledgeIngestResult> =>
     ipcRenderer.invoke('kg:ingestFiles', { paths, tags }),
+
+  // ─── Meeting recorder (screen + audio capture → transcribe → file → purge) ─
+  meetingStatus: (): Promise<{
+    enabled: boolean; captureAvailable: boolean; transcribeAvailable: boolean;
+    recording: string | null; sidecar: string;
+    /** Latest auto-detect suggestion (survives window reload; TTL-guarded). */
+    suggestStart?: unknown | null; suggestEnd?: boolean;
+  }> => ipcRenderer.invoke('meeting:status'),
+  /** Clear a persisted auto-detect suggestion for all windows ('start'|'end'). */
+  meetingDismissSuggestion: (which: 'start' | 'end'): Promise<{ ok: boolean }> =>
+    ipcRenderer.invoke('meeting:dismissSuggestion', which),
+  meetingListWindows: (): Promise<{ ok: boolean; windows: unknown[]; suggestedId?: number; error?: string }> =>
+    ipcRenderer.invoke('meeting:listWindows'),
+  meetingList: (): Promise<unknown[]> => ipcRenderer.invoke('meeting:list'),
+  meetingGet: (id: string): Promise<unknown | null> => ipcRenderer.invoke('meeting:get', id),
+  meetingStart: (opts: {
+    windowId: number; title?: string; app?: string; bundleId?: string; mic?: boolean; system?: boolean;
+  }): Promise<{ ok: boolean; meetingId?: string; error?: string }> =>
+    ipcRenderer.invoke('meeting:start', opts),
+  meetingStop: (): Promise<{ ok: boolean; meetingId?: string; error?: string }> =>
+    ipcRenderer.invoke('meeting:stop'),
+  meetingCancel: (): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('meeting:cancel'),
+  meetingPurge: (id: string): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('meeting:purge', id),
+  meetingGetSettings: (): Promise<Record<string, unknown>> => ipcRenderer.invoke('meeting:getSettings'),
+  meetingSetSettings: (patch: Record<string, unknown>): Promise<{ ok: boolean; meeting?: unknown; error?: string }> =>
+    ipcRenderer.invoke('meeting:setSettings', patch),
+  meetingPickVault: (): Promise<{ ok: true; path: string } | { ok: false; error: string }> =>
+    ipcRenderer.invoke('meeting:pickVault'),
+  /** Subscribe to meeting lifecycle events (state progress, frame-health, etc). */
+  onMeetingEvent: (cb: (evt: { event: string; payload: unknown }) => void): (() => void) => {
+    const listener = (_e: unknown, data: { event: string; payload: unknown }): void => cb(data);
+    ipcRenderer.on('meeting:event', listener);
+    return () => ipcRenderer.removeListener('meeting:event', listener);
+  },
+
+  // ─── Human ASK-ME endpoint (escalation ladder top rung) ────────────────────
+  /** Fires when an agent escalates a decision to the real human (to:'human'). The
+   *  durable source of truth is hive/human-inbox on disk; this is the live nudge. */
+  onHumanAsk: (
+    cb: (ask: { id: string; from: string; subject: string; body: string; projectId: string | null; at: string }) => void
+  ): (() => void) => {
+    const listener = (_e: unknown, data: { id: string; from: string; subject: string; body: string; projectId: string | null; at: string }): void => cb(data);
+    ipcRenderer.on('hive:humanAsk', listener);
+    return () => ipcRenderer.removeListener('hive:humanAsk', listener);
+  },
+  /** List parked human asks (hydrates the ASK-ME board on load / after reload). */
+  humanAskList: (): Promise<Array<{ id: string; from: string; subject: string; body: string; projectId: string | null; at: string; answered?: boolean }>> =>
+    ipcRenderer.invoke('hive:humanAskList'),
+  /** Acknowledge/answer a parked human ask (removes it from the board; durable). */
+  humanAskAck: (id: string, answer?: string): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('hive:humanAskAck', id, answer),
 
   // ─── Composer attachments (images + files, sent to agents by PATH) ─────────
   /** Open an OS picker for images/files; returns chosen absolute paths + names. */
@@ -961,10 +1073,61 @@ const api = {
     return () => ipcRenderer.removeListener('control:approvalRequest', listener);
   },
 
-  // ─── Task kanban (hive/tasks.json) ───────────────────────────────────────
-  /** Overwrite the hive task ledger with the full task list and commit it. */
-  hiveWriteTasks: (tasks: HiveTask[]): Promise<{ ok: boolean; error?: string }> =>
-    ipcRenderer.invoke('hive:writeTasks', tasks),
+  // ─── Tool-approval board (Feature A) ───────────────────────────────────────
+  /** List all PENDING tool-approval requests (unattended workers awaiting the
+   *  human's decision on a designated-risky tool call). Trusted-window only. */
+  listApprovals: (): Promise<{ ok: boolean; error?: string; pending?: Array<{ requestId: string; agentId: string; agentName: string; tool: string; preview: string; createdAt: number }> }> =>
+    ipcRenderer.invoke('control:listApprovals'),
+  /** Approve ONE request: installs a one-shot grant for the exact call + wakes the
+   *  worker to re-attempt it once. */
+  approveApproval: (agentId: string, requestId: string): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('control:approveApproval', { agentId, requestId }),
+  /** Deny ONE request: tombstones the exact call + steers the worker to stop. */
+  denyApproval: (agentId: string, requestId: string, reason?: string): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('control:denyApproval', { agentId, requestId, reason }),
+  /** Fires when the pending-approvals set changes (open/approve/deny) — refresh
+   *  the board. Returns an unsubscribe fn. */
+  onApprovalsChanged: (cb: () => void): (() => void) => {
+    const listener = (): void => cb();
+    ipcRenderer.on('control:approvalsChanged', listener);
+    return () => ipcRenderer.removeListener('control:approvalsChanged', listener);
+  },
+
+  // ─── Task kanban (hive/tasks.json) — TRANSACTIONAL, single-card ops ─────────
+  // The old wholesale `hiveWriteTasks(all)` was removed: it let a renderer persist
+  // a STALE 5s-poll snapshot of the WHOLE ledger, clobbering any concurrent
+  // main-process write (a claim, a lease reap, a review-gate transition) that
+  // landed between the renderer's read and its write. Every renderer edit now
+  // targets ONE card through a rev-checked / semantic-CAS main primitive.
+
+  /** Move a card's status (kanban drag). Destructive to workflow state → pass the
+   *  card's current `rev` as expectRev; a 'stale-rev' means it changed under you. */
+  hiveMoveTask: (
+    id: string,
+    status: 'todo' | 'doing' | 'blocked' | 'done',
+    expectRev?: number
+  ): Promise<{ ok: boolean; reason?: string; task?: HiveTask }> =>
+    ipcRenderer.invoke('hive:moveTask', { id, status, expectRev }),
+
+  /** Delete a card (human dismiss). Destructive → pass expectRev. */
+  hiveDeleteTask: (id: string, expectRev?: number): Promise<{ ok: boolean; reason?: string }> =>
+    ipcRenderer.invoke('hive:deleteTask', { id, expectRev }),
+
+  /** Insert a brand-new card, id-unique (a duplicate id is a no-op success — safe
+   *  for idempotent promotion like a Slack work item). Fail-closed on a corrupt
+   *  ledger. Used by the Slack-card promotion path; NOT a general renderer writer. */
+  hiveInsertTask: (card: HiveTask): Promise<{ ok: boolean; reason?: string; task?: HiveTask }> =>
+    ipcRenderer.invoke('hive:insertTask', card),
+
+  /** Resolve ONE open human-question entry on a card (answer or dismiss). Semantic
+   *  CAS in main: succeeds only if the entry is still open. Locate by qaId when the
+   *  entry has one, else by {q, askedAt}. */
+  hiveResolveHumanQuestion: (
+    id: string,
+    target: { qaId?: string; q?: string; askedAt?: string },
+    action: { kind: 'answer'; answer: string } | { kind: 'dismiss' }
+  ): Promise<{ ok: boolean; reason?: string; task?: HiveTask }> =>
+    ipcRenderer.invoke('hive:resolveHumanQuestion', { id, target, action }),
 
   // ─── Scheduled missions (recurring auto-dispatch) ──────────────────────────
   listMissions: (): Promise<ScheduledMission[]> => ipcRenderer.invoke('missions:list'),
@@ -989,18 +1152,50 @@ const api = {
   textSearch: (q: string): Promise<{ ok: boolean; results: Array<{ source: string; excerpt: string }> }> =>
     ipcRenderer.invoke('hive:textSearch', q),
 
-  // ─── GitHub issue ingestion (gh CLI) ───────────────────────────────────────
-  /** List up to 30 open issues in the repo at `cwd` via the `gh` CLI. Returns
-   *  `{ ok: false, error }` if `gh` is missing/unauthenticated or `cwd` isn't a repo. */
-  githubIssues: (cwd: string): Promise<{ ok: boolean; issues?: GHIssue[]; error?: string }> =>
-    ipcRenderer.invoke('github:issues', cwd),
+  // ─── GitHub issues (gh CLI) — projectId-authoritative, no renderer cwd ──────
+  /** List issue METADATA (no bodies) for a project's configured githubRepo. The
+   *  repo is resolved from the TRUSTED projectId in main (repoForProject); the
+   *  renderer never supplies a path. `state` defaults to open. Trusted-window only. */
+  githubIssuesForProject: (
+    projectId: string,
+    state?: 'open' | 'closed' | 'all'
+  ): Promise<{ ok: boolean; issues?: GHIssueMeta[]; error?: string }> =>
+    ipcRenderer.invoke('github:issuesForProject', { projectId, state }),
+  /** Fetch ONE issue in full (body + node id) for the adopt/detail view. */
+  githubViewIssue: (
+    projectId: string,
+    number: number
+  ): Promise<{ ok: boolean; issue?: (GHIssueMeta & { body: string; nodeId: string }); error?: string }> =>
+    ipcRenderer.invoke('github:viewIssue', { projectId, number }),
+  /** Adopt a GitHub issue into a HiveTask (fetch+fence+mint in main). Returns the
+   *  minted/updated task id, its title, a fenced DATA block for the dispatch
+   *  composer, and the issue's current state. */
+  githubAdoptIssue: (
+    projectId: string,
+    number: number
+  ): Promise<{ ok: boolean; taskId?: string; title?: string; fenced?: string; state?: string; error?: string }> =>
+    ipcRenderer.invoke('github:adoptIssue', { projectId, number }),
+  /** Close an issue — HUMAN-ONLY (main shows a native confirm). */
+  githubCloseIssue: (
+    projectId: string,
+    number: number
+  ): Promise<{ ok: boolean; state?: string; error?: string }> =>
+    ipcRenderer.invoke('github:closeIssue', { projectId, number }),
+  /** Reopen an issue — HUMAN-ONLY (main shows a native confirm). */
+  githubReopenIssue: (
+    projectId: string,
+    number: number
+  ): Promise<{ ok: boolean; state?: string; error?: string }> =>
+    ipcRenderer.invoke('github:reopenIssue', { projectId, number }),
 
-  // ─── GitHub CI status watcher (gh CLI) ─────────────────────────────────────
-  /** List up to 5 recent CI (GitHub Actions) runs in the repo at `cwd` via the
-   *  `gh` CLI. Returns `{ ok: false, error }` if `gh` is missing/unauthenticated,
-   *  `cwd` isn't a repo, or the repo has no Actions. */
-  githubCIRuns: (cwd: string): Promise<{ ok: boolean; runs?: CIRun[]; error?: string }> =>
-    ipcRenderer.invoke('github:ciRuns', cwd),
+  // ─── GitHub CI status watcher (gh CLI) — projectId-authoritative ───────────
+  /** List up to 5 recent CI (GitHub Actions) runs for a project's repo. The
+   *  repoRoot is resolved from the TRUSTED projectId in main; the renderer never
+   *  supplies a path. Trusted-window only. */
+  githubCIRunsForProject: (
+    projectId: string
+  ): Promise<{ ok: boolean; runs?: CIRun[]; error?: string }> =>
+    ipcRenderer.invoke('github:ciRunsForProject', { projectId }),
 
   // ─── Desktop notifications ───────────────────────────────────────────────────
   /** Toggle native desktop notifications for agent lifecycle events. */
@@ -1021,6 +1216,19 @@ const api = {
    *  archives it automatically via pty:kill; this is the explicit primitive. */
   hiveSetArchived: (id: string, archived: boolean): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('hive:setArchived', id, archived),
+  /** Update an agent's org metadata (rank / report-chain / projects / model /
+   *  floater). Validated in main (cycles, protected god). */
+  hiveUpdateAgentMeta: (
+    id: string,
+    patch: { orgRole?: 'orchestrator' | 'manager' | 'worker'; reportsTo?: string | null; projects?: string[]; model?: string | null; canWorkAnyProject?: boolean }
+  ): Promise<{ ok: boolean; reason?: string }> =>
+    ipcRenderer.invoke('hive:updateAgentMeta', id, patch),
+  /** Projects registry (validated CRUD over config.projects). */
+  projectsList: (): Promise<Project[]> => ipcRenderer.invoke('projects:list'),
+  projectsUpsert: (project: Project): Promise<{ ok: boolean; error?: string; project?: Project }> =>
+    ipcRenderer.invoke('projects:upsert', project),
+  projectsRemove: (id: string): Promise<{ ok: boolean }> =>
+    ipcRenderer.invoke('projects:remove', id),
 
   // ─── Slack integration (Slack message → Michael's queue) ─────────────────────
   /** Register a listener for inbound Slack messages; returns an unsubscribe fn.
@@ -1145,13 +1353,25 @@ const api = {
    *  in main config; entry point B (hold-Option) is renderer-side, no hotkey here. */
   freeflowSetConfig: (patch: {
     enabled?: boolean; apiKey?: string; model?: string;
+    provider?: 'groq' | 'local';
+    whisperModel?: 'tiny.en' | 'base.en' | 'small.en' | 'medium.en' | 'large-v3';
   }): Promise<{ ok: boolean }> =>
     ipcRenderer.invoke('freeflow:setConfig', patch),
-  /** Transcribe one captured audio clip via Groq (the key stays in main; only the
-   *  audio bytes go in and the transcript comes back). Gated on the flag + a key. */
+  /** Free Flow readiness for the mic-button/hold-Option gates: the active provider
+   *  and whether it can transcribe right now (Groq key present, or local whisper+
+   *  ffmpeg on PATH). No secret ever crosses — booleans only. */
+  freeflowStatus: (arg?: { probeLocal?: boolean }): Promise<{
+    enabled: boolean; provider: 'groq' | 'local'; available: boolean;
+    hasGroqKey: boolean; localAvailable: boolean; localModel: string;
+  }> =>
+    ipcRenderer.invoke('freeflow:status', arg),
+  /** Transcribe one captured audio clip. With provider 'groq' the key stays in
+   *  main and the clip is uploaded; with 'local' the clip is transcribed
+   *  on-device (nothing leaves the machine). Only the audio bytes go in and the
+   *  transcript comes back. Gated on the flag + provider readiness. */
   freeflowTranscribe: (arg: {
     audio: ArrayBuffer | Uint8Array; mimeType?: string; filename?: string; language?: string;
-  }): Promise<{ ok: boolean; text?: string; error?: string }> =>
+  }): Promise<{ ok: boolean; text?: string; error?: string; busy?: boolean }> =>
     ipcRenderer.invoke('freeflow:transcribe', arg),
 
   // ─── Integrations registry (Phase 2 — labeled REST endpoints via the secret broker) ──
@@ -1172,6 +1392,22 @@ const api = {
     ipcRenderer.invoke('integrations:remove', req),
   integrationsTest: (req: { id: string; path?: string }): Promise<{ ok: boolean; status?: number; error?: string }> =>
     ipcRenderer.invoke('integrations:test', req),
+  // ─── MCP library (import the user's own Cursor MCP servers) ──────────────────
+  // `mcpListImportable` returns a REDACTED preview of ~/.cursor/mcp.json (env/header
+  // KEY names + host only — never a secret value). `mcpImport` persists chosen
+  // servers (secrets → encrypted store); imported DISABLED + ungranted. The rest
+  // enable/grant/remove library entries. Nothing reaches an agent until enabled AND
+  // granted (by id/role).
+  mcpListImportable: (): Promise<{ ok: true; candidates: UserMcpImportCandidate[] } | { ok: false; error: string }> =>
+    ipcRenderer.invoke('mcp:listImportable'),
+  mcpImport: (keys: string[]): Promise<{ ok: true; imported: UserMcpServer[] } | { ok: false; error: string }> =>
+    ipcRenderer.invoke('mcp:import', { keys }),
+  mcpListUser: (): Promise<UserMcpServer[]> =>
+    ipcRenderer.invoke('mcp:listUser'),
+  mcpUpdateUser: (id: string, patch: Partial<Pick<UserMcpServer, 'enabled' | 'label' | 'grantedAgentIds' | 'grantedRoles'>>): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('mcp:updateUser', { id, patch }),
+  mcpRemoveUser: (id: string): Promise<{ ok: boolean }> =>
+    ipcRenderer.invoke('mcp:removeUser', { id }),
   // Per-CLI-provider BYOK keys — WRITE-ONLY. `providerKeySet` stores a backend key one
   // way (never echoed); `providerKeyHas` returns only a boolean; no method ever returns
   // the plaintext. Keys are materialized MAIN-ONLY at spawn.

@@ -2,12 +2,21 @@ import { PixelButton } from './PixelButton';
 import { Icon } from './Icon';
 import type { BlockReason } from '@/store/store';
 
+/** One action on a blocked banner. `kind` is the SEMANTIC identity the handler
+ *  dispatches on (approve/deny/neutral) — never the display label, which is
+ *  cosmetic. `id` optionally disambiguates multiple actions of the same kind. */
+export type BlockedAction = BlockReason['actions'][number];
+
 export interface BlockedBannerProps {
   reason: BlockReason;
-  onAction: (label: string, send?: string) => void;
+  /** Receives the FULL action object so the handler dispatches on `kind`/`id`,
+   *  not a fragile display label. */
+  onAction: (action: BlockedAction) => void;
+  /** Disable all buttons (e.g. while an approve/deny IPC is in flight). */
+  disabled?: boolean;
 }
 
-export function BlockedBanner({ reason, onAction }: BlockedBannerProps) {
+export function BlockedBanner({ reason, onAction, disabled }: BlockedBannerProps) {
   return (
     <div style={{
       background: 'var(--cth-coral-light)',
@@ -58,12 +67,13 @@ export function BlockedBanner({ reason, onAction }: BlockedBannerProps) {
         </div>
       )}
       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-        {reason.actions.map((a) => (
+        {reason.actions.map((a, i) => (
           <PixelButton
-            key={a.label}
+            key={`${a.kind}-${a.label}-${i}`}
             variant={a.kind === 'approve' ? 'primary' : a.kind === 'deny' ? 'destructive' : 'secondary'}
             size="sm"
-            onClick={() => onAction(a.label, a.send)}
+            disabled={disabled}
+            onClick={() => onAction(a)}
           >
             {a.label}
           </PixelButton>

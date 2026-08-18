@@ -29,6 +29,8 @@ export interface AgentCardProps {
   /** Your clone — gets a persistent accent frame + BOSS tag so it stands out.
    *  (`isGod` / the `god` agent id stay as-is internally; this is display only.) */
   isGod?: boolean;
+  /** Org rank — drives the small MANAGER/WORKER badge on non-boss cards. */
+  orgRole?: 'orchestrator' | 'manager' | 'worker';
   onClick?: () => void;
   /** Number of ledger tasks this agent is actively DOING — rendered as a blue
    *  sticky note stuck to the card. Clicking it opens the first task's detail. */
@@ -52,7 +54,7 @@ const fmtK = (n: number): string => `${Math.round(n / 1000)}k`;
  */
 export function AgentCard({
   name, character, accent, status, ptyId, project, action, progress = 0,
-  contextTokens, contextLimit, selected, isGod, onClick,
+  contextTokens, contextLimit, selected, isGod, orgRole, onClick,
   doingCount = 0, onTaskNoteClick, draggable, note, onEditNote
 }: AgentCardProps) {
   const [hover, setHover] = useState(false);
@@ -148,12 +150,26 @@ export function AgentCard({
                   color: 'var(--cth-ink-900)',
                   whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis'
                 }}>{name.toUpperCase()}</span>
-                {isGod && (
+                {isGod ? (
                   <span style={{
                     fontFamily: 'var(--cth-font-display)', fontSize: 7, lineHeight: '11px',
                     background: `var(--cth-${accent})`, color: 'var(--cth-ink-900)',
                     padding: '1px 4px 0', flexShrink: 0
                   }}>BOSS</span>
+                ) : orgRole === 'manager' ? (
+                  <span title="Project/Release Manager" style={{
+                    fontFamily: 'var(--cth-font-display)', fontSize: 7, lineHeight: '11px',
+                    background: 'var(--cth-mint, #bfe9cf)', color: 'var(--cth-ink-900)',
+                    boxShadow: 'inset 0 0 0 1px var(--cth-ink-700)',
+                    padding: '1px 4px 0', flexShrink: 0
+                  }}>MGR</span>
+                ) : (
+                  <span title="Worker" style={{
+                    fontFamily: 'var(--cth-font-display)', fontSize: 7, lineHeight: '11px',
+                    background: 'var(--cth-cream-200)', color: 'var(--cth-ink-700)',
+                    boxShadow: 'inset 0 0 0 1px var(--cth-ink-300)',
+                    padding: '1px 4px 0', flexShrink: 0
+                  }}>WORKER</span>
                 )}
               </span>
               <PixelBadge status={typing ? 'typing' : status} />

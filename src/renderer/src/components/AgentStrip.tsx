@@ -140,6 +140,7 @@ export function AgentStrip({ config }: AgentStripProps) {
             contextLimit={a.contextLimit}
             selected={a.id === selectedId}
             isGod={a.isGod}
+            orgRole={a.orgRole}
             onClick={() => select(a.id)}
             doingCount={doingByAgent[a.id]?.length ?? 0}
             onTaskNoteClick={() => {

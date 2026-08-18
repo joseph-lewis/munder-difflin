@@ -406,9 +406,16 @@ export function useHive(config: HarnessConfig | null): void {
       } else if (e.event === 'PostCompact') {
         if (!breakerArmed) updateAgent(e.agentId, { status: 'working', action: 'resumed', carrying: undefined });
       } else if (e.event === 'PreToolUse' && e.tool) {
-        const m = stationForTool(e.tool);
-        if (!breakerArmed) updateAgent(e.agentId, { status: 'working', currentStation: m.station, carrying: m.carry, action: `using ${e.tool}` });
-        useStore.getState().bumpToolCount(e.agentId); // usage proxy for the command center
+        // A BLOCKED PreToolUse means the tool call was denied pending human
+        // approval (Feature A) — surface it as needs-you ('waiting'), not
+        // 'working', so the avatar reflects the block. Breaker still wins.
+        if (e.blocked) {
+          if (!breakerArmed) updateAgent(e.agentId, { status: 'waiting', action: `awaiting approval: ${e.tool}`, carrying: undefined });
+        } else {
+          const m = stationForTool(e.tool);
+          if (!breakerArmed) updateAgent(e.agentId, { status: 'working', currentStation: m.station, carrying: m.carry, action: `using ${e.tool}` });
+          useStore.getState().bumpToolCount(e.agentId); // usage proxy for the command center
+        }
       } else if (e.event === 'PostToolUse' || e.event === 'UserPromptSubmit') {
         // A turn is in progress (prompt submitted / tool just finished) — keep
         // it working so it doesn't flicker idle between tool calls.
@@ -763,18 +770,12 @@ export function useHive(config: HarnessConfig | null): void {
     // reply in-thread once the card later reaches 'done'. ADDITIVE + idempotent +
     // best-effort: a failure here never affects the dispatch that already happened,
     // and only dispatched work items land here (slash commands/acks never do).
-    type SlackTaskCard = Parameters<typeof window.cth.hiveWriteTasks>[0][number];
+    type SlackTaskCard = Parameters<typeof window.cth.hiveInsertTask>[0];
     const ensureSlackCard = async (m: QueuedMessage): Promise<void> => {
       const slack = m.slack;
       if (!slack) return;
       try {
-        const raw = await window.cth.hiveTasks();
-        const existing: SlackTaskCard[] =
-          raw && typeof raw === 'object' && Array.isArray((raw as { tasks?: unknown }).tasks)
-            ? (raw as { tasks: SlackTaskCard[] }).tasks
-            : [];
         const id = `slack-${slack.thread_ts}-${m.id}`;
-        if (existing.some((t) => t.id === id)) return; // already promoted — no dup
         const title = m.text.length > 80 ? `${m.text.slice(0, 79)}…` : m.text;
         const card: SlackTaskCard = {
           id,
@@ -786,7 +787,10 @@ export function useHive(config: HarnessConfig | null): void {
           createdAt: new Date().toISOString(),
           slack
         };
-        await window.cth.hiveWriteTasks([...existing, card]);
+        // insertTask is id-unique in MAIN (single writer): a re-dispatch of the same
+        // Slack item is a no-op success (reason:'duplicate'), so we no longer need a
+        // read-then-write-all round-trip that could clobber a concurrent ledger write.
+        await window.cth.hiveInsertTask(card);
       } catch { /* best-effort: card promotion must never sink dispatch */ }
     };
 
@@ -898,6 +902,9 @@ export function useHive(config: HarnessConfig | null): void {
         command: rec.command,
         provider: rec.provider as Agent['provider'],
         isGod: false,
+        orgRole: (rec as { orgRole?: 'orchestrator' | 'manager' | 'worker' }).orgRole,
+        projects: (rec as { projects?: string[] }).projects,
+        model: (rec as { model?: string }).model,
         recentTextTs: Date.now()
       };
       useStore.getState().addAgent(agent);

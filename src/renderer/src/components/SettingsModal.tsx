@@ -16,6 +16,8 @@ import { UpdatesSection } from './UpdatesSection';
 import { Icon } from './Icon';
 import { OfficeThemePicker } from './OfficeThemePicker';
 import { McpDefaultsSettings } from './McpDefaultsSettings';
+import { McpLibrarySettings } from './McpLibrarySettings';
+import { ProjectsSettings } from './ProjectsSettings';
 import { IntegrationsRegistry } from './IntegrationsRegistry';
 import { AiEnginesSettings } from './AiEnginesSettings';
 import { REALTIME_MODEL } from '@shared/realtimePricing';
@@ -208,6 +210,21 @@ export function SettingsModal({ config, onClose, initialSection }: SettingsModal
     try { await window.cth.updateConfig({ autoMode: next } as Partial<HarnessConfig>); }
     catch { setAutoModeOn(!next); }
   };
+  // Global tool-approval policy (Feature A): tools EVERY unattended worker must
+  // get human approval for (union with each project's list). Edited as text,
+  // saved on blur (main re-validates + coerces to the clean subset).
+  const [approvalToolsText, setApprovalToolsText] = useState<string>(
+    ((cfgX as { approvalTools?: string[] }).approvalTools ?? []).join(', ')
+  );
+  const [approvalNote, setApprovalNote] = useState('');
+  const saveApprovalTools = async () => {
+    const tools = Array.from(new Set(approvalToolsText.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean)));
+    try {
+      await window.cth.updateConfig({ approvalTools: tools } as Partial<HarnessConfig>);
+      setApprovalNote('saved — applies to newly spawned unattended workers');
+      setTimeout(() => setApprovalNote(''), 2200);
+    } catch { setApprovalNote('could not save'); }
+  };
   const [defaultModelSel, setDefaultModelSel] = useState<string>(cfgX.defaultModel ?? 'claude-fable-5');
   const [defaultModelNote, setDefaultModelNote] = useState('');
   const saveDefaultModel = async (id: string) => {
@@ -237,7 +254,7 @@ export function SettingsModal({ config, onClose, initialSection }: SettingsModal
   // replaced the old dollar cap as the user-facing budget.
   type BreakerCfgView = HarnessConfig & {
     costCapTokens?: number;
-    circuitBreaker?: { tokenVelocityPerMin?: number; enabled?: boolean; hardStop?: boolean; repeatedToolLimit?: number; errorStormLimit?: number };
+    circuitBreaker?: { tokenVelocityPerMin?: number; enabled?: boolean; hardStop?: boolean; repeatedToolLimit?: number; errorStormLimit?: number; mutationStallLimit?: number };
   };
   const breakerCfg = config as BreakerCfgView;
   const [agentBudget, setAgentBudget] = useState(breakerCfg.costCapTokens != null ? String(breakerCfg.costCapTokens) : '');
@@ -248,11 +265,13 @@ export function SettingsModal({ config, onClose, initialSection }: SettingsModal
   const [brkHardStop, setBrkHardStop] = useState<boolean>(breakerCfg.circuitBreaker?.hardStop === true);
   const [brkRepeated, setBrkRepeated] = useState(breakerCfg.circuitBreaker?.repeatedToolLimit != null ? String(breakerCfg.circuitBreaker.repeatedToolLimit) : '');
   const [brkErrStorm, setBrkErrStorm] = useState(breakerCfg.circuitBreaker?.errorStormLimit != null ? String(breakerCfg.circuitBreaker.errorStormLimit) : '');
+  const [brkMutStall, setBrkMutStall] = useState(breakerCfg.circuitBreaker?.mutationStallLimit != null ? String(breakerCfg.circuitBreaker.mutationStallLimit) : '');
   const saveBudget = async () => {
     const tokens = agentBudget.trim() === '' ? undefined : Number(agentBudget);
     const vel = velocityCeiling.trim() === '' ? undefined : Number(velocityCeiling);
     const rep = brkRepeated.trim() === '' ? undefined : Number(brkRepeated);
     const storm = brkErrStorm.trim() === '' ? undefined : Number(brkErrStorm);
+    const mutStall = brkMutStall.trim() === '' ? undefined : Number(brkMutStall);
     await window.cth.updateConfig({
       costCapTokens: Number.isFinite(tokens as number) ? (tokens as number) : undefined,
       circuitBreaker: {
@@ -261,7 +280,8 @@ export function SettingsModal({ config, onClose, initialSection }: SettingsModal
         hardStop: brkHardStop,
         tokenVelocityPerMin: Number.isFinite(vel as number) ? (vel as number) : undefined,
         repeatedToolLimit: Number.isFinite(rep as number) ? Math.round(rep as number) : undefined,
-        errorStormLimit: Number.isFinite(storm as number) ? Math.round(storm as number) : undefined
+        errorStormLimit: Number.isFinite(storm as number) ? Math.round(storm as number) : undefined,
+        mutationStallLimit: Number.isFinite(mutStall as number) ? Math.round(mutStall as number) : undefined
       }
     } as Partial<HarnessConfig>);
     setBudgetNote('saved');
@@ -392,6 +412,7 @@ export function SettingsModal({ config, onClose, initialSection }: SettingsModal
   // --- Free Flow (voice dictation → message queue) ---
   const setFreeflowEnabledStore = useStore((s) => s.setFreeflowEnabled);
   const setHasGroqKeyStore = useStore((s) => s.setHasGroqKey);
+  const setFreeflowAvailableStore = useStore((s) => s.setFreeflowAvailable);
   // Talk (Realtime Michael) is gated on the OpenAI key — read the live presence
   // boolean so the Realtime Michael section can show its enabled/disabled status.
   const hasOpenAiKey = useStore((s) => s.hasOpenAiKey);
@@ -423,6 +444,11 @@ export function SettingsModal({ config, onClose, initialSection }: SettingsModal
   const [showGroqKey, setShowGroqKey] = useState(false);
   const [freeflowBusy, setFreeflowBusy] = useState(false);
   const [freeflowNote, setFreeflowNote] = useState('');
+  // Transcription provider: 'groq' (cloud, default) or 'local' (on-device whisper).
+  const [freeflowProvider, setFreeflowProvider] = useState<'groq' | 'local'>(config.freeflowProvider === 'local' ? 'local' : 'groq');
+  const [freeflowWhisperModel, setFreeflowWhisperModel] = useState<'tiny.en' | 'base.en' | 'small.en' | 'medium.en' | 'large-v3'>(config.freeflowWhisperModel ?? 'tiny.en');
+  // Whether on-device whisper+ffmpeg are actually installed (probed in main).
+  const [freeflowLocalAvailable, setFreeflowLocalAvailable] = useState<boolean | null>(null);
   // rt-9 idle-tunable: realtime voice idle auto-disconnect window (ms); 0 = never.
   const [idleDisconnectMs, setIdleDisconnectMs] = useState<number>(
     (config as HarnessConfig).realtimeIdleDisconnectMs ?? 180_000
@@ -450,8 +476,15 @@ export function SettingsModal({ config, onClose, initialSection }: SettingsModal
       setFreeflowEnabled(cc.freeflowEnabled !== false);
       setGroqKey(cc.groqApiKey ?? '');
       setFreeflowModel(cc.freeflowModel ?? 'whisper-large-v3-turbo');
+      setFreeflowProvider(cc.freeflowProvider === 'local' ? 'local' : 'groq');
+      setFreeflowWhisperModel(cc.freeflowWhisperModel ?? 'tiny.en');
       setIdleDisconnectMs((c as HarnessConfig).realtimeIdleDisconnectMs ?? 180_000);
     }).catch(() => { /* keep prop-seeded values */ });
+    // Probe whether on-device whisper+ffmpeg are installed (main resolves PATH).
+    // probeLocal forces a fresh resolution so a CLI installed after first launch
+    // is picked up on reopening Settings (the status cache is otherwise sticky).
+    window.cth.freeflowStatus({ probeLocal: true }).then((s) => { if (alive) setFreeflowLocalAvailable(!!s.localAvailable); })
+      .catch(() => { /* leave unknown */ });
     window.cth.kgStatus().then((s) => { if (alive) setKgDocCount(s.docCount); })
       .catch(() => { /* status unavailable */ });
     // Hydrate live connection state + the persisted Request URL: the
@@ -641,12 +674,21 @@ export function SettingsModal({ config, onClose, initialSection }: SettingsModal
       await window.cth.freeflowSetConfig({
         enabled,
         apiKey: groqKey,
-        model: freeflowModel.trim() || 'whisper-large-v3-turbo'
+        model: freeflowModel.trim() || 'whisper-large-v3-turbo',
+        provider: freeflowProvider,
+        whisperModel: freeflowWhisperModel
       });
       setFreeflowEnabledStore(enabled);
       // Mirror boolean key-presence so the voice button enables/disables live
       // without an app restart (presence only — never the key value).
       setHasGroqKeyStore(!!groqKey.trim());
+      // Re-probe provider-agnostic readiness (Groq key OR local whisper) so the
+      // composer mic button + hold-Option gate flip live without a restart.
+      try {
+        const st = await window.cth.freeflowStatus({ probeLocal: true });
+        setFreeflowAvailableStore(!!st.available);
+        setFreeflowLocalAvailable(!!st.localAvailable);
+      } catch { /* leave prior readiness */ }
       setFreeflowNote('saved');
     } catch (e) {
       setFreeflowNote(e instanceof Error ? e.message : String(e));
@@ -1116,6 +1158,29 @@ export function SettingsModal({ config, onClose, initialSection }: SettingsModal
                             {autoModeOn ? 'autonomous' : 'ask-first'}
                           </PixelButton>
                         </div>
+                        {/* Global approval-required tools (Feature A). Even in
+                            autonomous mode, these tools are held for human sign-off. */}
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 12 }}>
+                          <span style={{ fontSize: 13, lineHeight: '18px', color: 'var(--cth-ink-900)' }}>
+                            Tools that always need your approval
+                          </span>
+                          <input
+                            value={approvalToolsText}
+                            placeholder="e.g. Bash, WebFetch  (blank = none)"
+                            onChange={(e) => setApprovalToolsText(e.target.value)}
+                            onBlur={() => void saveApprovalTools()}
+                            style={{
+                              width: '100%', padding: '5px 8px', background: 'var(--cth-paper-100)', border: 'none',
+                              boxShadow: 'inset 0 0 0 1px var(--cth-ink-300)', fontSize: 12, fontFamily: 'var(--cth-font-mono)'
+                            }}
+                          />
+                          <span style={{ fontSize: 12, lineHeight: '16px', color: 'var(--cth-ink-500)' }}>
+                            Applies to every unattended (autonomous) worker, on top of each project's own list.
+                            When a worker hits one, it's blocked and the exact call appears on the Ask&nbsp;Me board
+                            for you to approve or deny. Case-sensitive Claude Code tool ids.
+                            {approvalNote && <span style={{ color: 'var(--cth-mint)' }}> · {approvalNote}</span>}
+                          </span>
+                        </div>
                       </div>
 
                       <div style={{ height: 1, background: 'var(--cth-ink-300)' }} />
@@ -1175,6 +1240,16 @@ export function SettingsModal({ config, onClose, initialSection }: SettingsModal
                                 type="number" min="0" step="5" value={brkErrStorm}
                                 onChange={(e) => setBrkErrStorm(e.target.value)}
                                 placeholder="default"
+                                style={{ ...slackInputStyle, width: 140 }}
+                              />
+                            </label>
+                            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, ...slackLabelStyle }}
+                              title="Trips when a worker keeps ATTEMPTING repo changes but the working tree never moves for this many beats (mutation-stall / spiral detection). 0 = off.">
+                              mutation-stall limit
+                              <input
+                                type="number" min="0" step="1" value={brkMutStall}
+                                onChange={(e) => setBrkMutStall(e.target.value)}
+                                placeholder="default (3)"
                                 style={{ ...slackInputStyle, width: 140 }}
                               />
                             </label>
@@ -1269,6 +1344,10 @@ export function SettingsModal({ config, onClose, initialSection }: SettingsModal
                   {activeSection === 'Connections' && (
                     <>
                       <McpDefaultsSettings config={config} />
+                      <div style={{ height: 1, background: 'var(--cth-ink-300)' }} />
+                      <McpLibrarySettings />
+                      <div style={{ height: 1, background: 'var(--cth-ink-300)' }} />
+                      <ProjectsSettings />
                       <div style={{ height: 1, background: 'var(--cth-ink-300)' }} />
                     </>
                   )}
@@ -1771,7 +1850,7 @@ export function SettingsModal({ config, onClose, initialSection }: SettingsModal
                               Free Flow (voice dictation)
                             </span>
                             <span style={{ fontSize: 12, lineHeight: '16px', color: 'var(--cth-ink-500)' }}>
-                              Push-to-talk dictation: speak, and Groq Whisper drops the text into the queue composer.
+                              Push-to-talk dictation: speak, and Whisper drops the text into the queue composer — via Groq cloud or fully on-device.
                             </span>
                           </div>
                           <PixelButton
@@ -1786,35 +1865,75 @@ export function SettingsModal({ config, onClose, initialSection }: SettingsModal
 
                         {freeflowEnabled && (
                           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                            {/* Groq API key — stored in main config, used only there. */}
-                            <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                              <span style={slackLabelStyle}>Groq API key</span>
-                              <div style={{ display: 'flex', gap: 6 }}>
-                                <input
-                                  type={showGroqKey ? 'text' : 'password'}
-                                  value={groqKey}
-                                  onChange={(e) => setGroqKey(e.target.value)}
-                                  placeholder="gsk_... (get a free key at console.groq.com)"
-                                  style={{ ...slackInputStyle, fontFamily: 'var(--cth-font-mono)' }}
-                                />
-                                <PixelButton variant="secondary" size="sm" onClick={() => setShowGroqKey((v) => !v)} disabled={!groqKey}>
-                                  {showGroqKey ? 'hide' : 'show'}
-                                </PixelButton>
-                              </div>
-                            </label>
-
-                            {/* Model picker */}
+                            {/* Transcription provider: cloud (Groq) vs on-device (local whisper). */}
                             <label style={{ display: 'flex', flexDirection: 'column', gap: 4, width: 280 }}>
-                              <span style={slackLabelStyle}>Model</span>
+                              <span style={slackLabelStyle}>Transcription</span>
                               <select
-                                value={freeflowModel}
-                                onChange={(e) => setFreeflowModel(e.target.value)}
+                                value={freeflowProvider}
+                                onChange={(e) => setFreeflowProvider(e.target.value === 'local' ? 'local' : 'groq')}
                                 style={{ ...slackInputStyle, fontFamily: 'var(--cth-font-mono)' }}
                               >
-                                <option value="whisper-large-v3-turbo">whisper-large-v3-turbo (fast)</option>
-                                <option value="whisper-large-v3">whisper-large-v3 (accurate)</option>
+                                <option value="groq">Groq cloud (fast, needs a key)</option>
+                                <option value="local">On-device Whisper (private, no key)</option>
                               </select>
                             </label>
+
+                            {freeflowProvider === 'groq' ? (
+                              <>
+                                {/* Groq API key — stored in main config, used only there. */}
+                                <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                                  <span style={slackLabelStyle}>Groq API key</span>
+                                  <div style={{ display: 'flex', gap: 6 }}>
+                                    <input
+                                      type={showGroqKey ? 'text' : 'password'}
+                                      value={groqKey}
+                                      onChange={(e) => setGroqKey(e.target.value)}
+                                      placeholder="gsk_... (get a free key at console.groq.com)"
+                                      style={{ ...slackInputStyle, fontFamily: 'var(--cth-font-mono)' }}
+                                    />
+                                    <PixelButton variant="secondary" size="sm" onClick={() => setShowGroqKey((v) => !v)} disabled={!groqKey}>
+                                      {showGroqKey ? 'hide' : 'show'}
+                                    </PixelButton>
+                                  </div>
+                                </label>
+
+                                {/* Model picker */}
+                                <label style={{ display: 'flex', flexDirection: 'column', gap: 4, width: 280 }}>
+                                  <span style={slackLabelStyle}>Model</span>
+                                  <select
+                                    value={freeflowModel}
+                                    onChange={(e) => setFreeflowModel(e.target.value)}
+                                    style={{ ...slackInputStyle, fontFamily: 'var(--cth-font-mono)' }}
+                                  >
+                                    <option value="whisper-large-v3-turbo">whisper-large-v3-turbo (fast)</option>
+                                    <option value="whisper-large-v3">whisper-large-v3 (accurate)</option>
+                                  </select>
+                                </label>
+                              </>
+                            ) : (
+                              <>
+                                {/* On-device whisper model. tiny.en is fastest for short dictation. */}
+                                <label style={{ display: 'flex', flexDirection: 'column', gap: 4, width: 280 }}>
+                                  <span style={slackLabelStyle}>On-device model</span>
+                                  <select
+                                    value={freeflowWhisperModel}
+                                    onChange={(e) => setFreeflowWhisperModel(e.target.value as typeof freeflowWhisperModel)}
+                                    style={{ ...slackInputStyle, fontFamily: 'var(--cth-font-mono)' }}
+                                  >
+                                    <option value="tiny.en">tiny.en (fastest)</option>
+                                    <option value="base.en">base.en (balanced)</option>
+                                    <option value="small.en">small.en (accurate)</option>
+                                  </select>
+                                </label>
+                                <span style={{ fontSize: 12, lineHeight: '16px', color: freeflowLocalAvailable === false ? 'var(--cth-danger-600, #b3261e)' : 'var(--cth-ink-500)' }}>
+                                  {freeflowLocalAvailable === null
+                                    ? 'Checking for on-device Whisper…'
+                                    : freeflowLocalAvailable
+                                    ? 'On-device Whisper ready — audio never leaves this Mac (the first run may download the model).'
+                                    : 'On-device Whisper needs the `whisper` (openai-whisper) and `ffmpeg` CLIs on your PATH. Install them, then reopen Settings.'}
+                                </span>
+                              </>
+                            )}
 
                             <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
                               <PixelButton variant="ghost" size="sm" onClick={() => saveFreeflow()} disabled={freeflowBusy}>

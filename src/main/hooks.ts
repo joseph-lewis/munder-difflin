@@ -16,12 +16,95 @@ import { Notification, type WebContents } from 'electron';
 import type { HiveManager } from './hive';
 import type { HarnessConfig } from './config';
 import type { ControlRegistry } from './control';
+import { canonicalInputHash } from './control';
 import type { CircuitBreaker } from './breaker';
 import { estimateCostUsd } from './pricing';
+
+/**
+ * A short, control-stripped, tool-aware preview of a tool's input for the human
+ * approval board. Bounded + escaped so an attacker-controlled input can't flood
+ * or spoof the UI. Never the full input — the exact call is bound by its hash.
+ */
+export function approvalPreview(tool: string, input: unknown): string {
+  const strip = (s: string): string =>
+    s.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, '')
+     .replace(/\s+/g, ' ')
+     .trim();
+  const cap = (s: string, n = 300): string => (s.length > n ? s.slice(0, n - 1) + '…' : s);
+  const rec = (input ?? {}) as Record<string, unknown>;
+  // Tool-aware: surface the most meaningful field per common Claude Code tool.
+  const pick = (k: string): string => (typeof rec[k] === 'string' ? strip(rec[k] as string) : '');
+  let body = '';
+  if (tool === 'Bash') body = pick('command');
+  else if (tool === 'WebFetch' || tool === 'WebSearch') body = pick('url') || pick('query') || pick('prompt');
+  else if (tool === 'Edit' || tool === 'Write' || tool === 'Read' || tool === 'NotebookEdit') body = pick('file_path') || pick('path');
+  if (!body) {
+    try { body = strip(JSON.stringify(input)); } catch { body = String(input); }
+  }
+  return cap(body);
+}
+
+/** The FULL tool input, pretty-printed as JSON and bounded, for the main-process
+ *  native confirmation. The 300-char preview can hide a dangerous suffix, so the
+ *  human must be able to see EXACTLY what the grant authorizes (Codex R3). Returns
+ *  `truncated:true` when the input is too large to render verbatim — the confirm
+ *  dialog then warns and the operator inspects the transcript instead. */
+export function fullInputForApproval(input: unknown, cap = 8000): { json: string; truncated: boolean } {
+  const MARK = '\n… [truncated]';
+  const budget = Math.max(0, cap - MARK.length); // reserve room for the marker
+  // JSON.stringify can (a) throw (cycles/BigInt), or (b) LOSE information that the
+  // exact-input hash preserves (-0, NaN, undefined all render as null/absent). The
+  // grant is bound to the hash, but the human must not be shown a MISLEADING exact
+  // input. Detect an unfaithful render and flag it truncated so the confirm dialog
+  // tells the operator to inspect the transcript rather than trust the preview.
+  let json: string | undefined;
+  try { json = JSON.stringify(input, null, 2); }
+  catch { json = undefined; }
+  if (json === undefined) {
+    // Cycles / BigInt at the top level, or a non-serializable root.
+    let s: string;
+    try { s = String(input); } catch { s = '(unrenderable input)'; }
+    return { json: `⚠️ Could not render this input faithfully as JSON. Best-effort:\n${s.slice(0, budget)}`, truncated: true };
+  }
+  if (json.length > budget) return { json: json.slice(0, budget) + MARK, truncated: true };
+  // JSON rendered, but it may have LOST info the exact-input hash keeps (-0/NaN/
+  // Infinity/undefined/bigint). Flag it so the human is warned, not misled.
+  if (containsUnrenderable(input)) return { json, truncated: true };
+  return { json, truncated: false };
+}
+
+/** True if the value tree contains a scalar JSON can't faithfully represent
+ *  (-0 / NaN / ±Infinity / undefined / bigint / function / symbol). Bounded walk. */
+function containsUnrenderable(v: unknown, depth = 0): boolean {
+  if (depth > 200) return true; // too deep to vouch for — treat as unfaithful
+  if (v === undefined) return true;
+  const t = typeof v;
+  if (t === 'bigint' || t === 'function' || t === 'symbol') return true;
+  if (t === 'number') return Object.is(v, -0) || !Number.isFinite(v as number);
+  if (v && t === 'object') {
+    if (Array.isArray(v)) return v.some((x) => containsUnrenderable(x, depth + 1));
+    for (const k of Object.keys(v as Record<string, unknown>)) {
+      if (containsUnrenderable((v as Record<string, unknown>)[k], depth + 1)) return true;
+    }
+  }
+  return false;
+}
 
 interface HookPayload {
   hook_event_name?: string;
   agent_id?: string | null;
+  /** AUTHORITATIVE hive agent id, stamped by the shim from the env (AGENT_ID).
+   *  Claude may put a unique subagent id in `agent_id`; the approval gate MUST
+   *  key off this env-derived id so a subagent can't bypass the parent's policy
+   *  (Codex R2 P1-2). */
+  hive_agent_id?: string | null;
+  /** Diagnostics only: the id Claude sent when it differs from the hive id (i.e.
+   *  a Task-tool subagent). Never used for authorization. */
+  subagent_id?: string | null;
+  /** The spawn-bound runtime id (from HIVE_RUNTIME_ID, injected by main and
+   *  echoed by the shim). Binds a hook to the exact process that fired it so a
+   *  delayed old shim can't act on a newer runtime's approval state (Feature A). */
+  runtime_id?: string | null;
   session_id?: string;
   transcript_path?: string;
   /** Status-line payloads only: the session's live context accounting. */
@@ -67,7 +150,12 @@ export class HookServer {
     private control?: ControlRegistry,
     /** Circuit breaker (Lane A #6.6b) — fed the hook-derived signals (session id,
      *  repeated identical tool calls). Optional so the server still runs without it. */
-    private breaker?: CircuitBreaker
+    private breaker?: CircuitBreaker,
+    /** Mutation-stall tracker seam (Homer port): a PostToolUse that ran a
+     *  file-mutating tool or a mutating shell command in the agent's cwd. The tracker
+     *  diffs the worktree fingerprint across beats; a mutation attempt that leaves the
+     *  tree unchanged is stall evidence. Optional so the server runs without it. */
+    private onMutationAttempt?: (agentId: string, toolName: string | undefined, toolInput: unknown, cwd: string | undefined, runtimeId: string | undefined) => void
   ) {}
 
   start(): void {
@@ -85,7 +173,14 @@ export class HookServer {
         let payload: HookPayload = {};
         try { payload = JSON.parse(buf.slice(0, nl)); } catch { /* ignore */ }
         let res: unknown = {};
-        try { res = this.handle(payload); } catch { res = {}; }
+        try { res = this.handle(payload); }
+        catch {
+          // FAIL CLOSED: never let a handler exception downgrade a gated
+          // PreToolUse to an implicit allow. If this payload is an approval-gated
+          // tool call, deny it; otherwise the empty (no-op) response is safe
+          // (non-gated hooks never block) (Codex R2 P1-3).
+          res = this.failClosedFor(payload);
+        }
         conn.end(JSON.stringify(res ?? {}));
       });
       conn.on('error', () => { /* shim hung up — ignore */ });
@@ -113,7 +208,12 @@ export class HookServer {
   }
 
   private handle(p: HookPayload): unknown {
-    const agentId = p.agent_id ?? undefined;
+    // Authorize by the env-stamped hive id, NEVER the agent-supplied agent_id
+    // (which Claude sets to a unique subagent id for Task-tool calls). Falling
+    // back to agent_id only when the shim didn't stamp hive_agent_id (older shim)
+    // keeps non-gate telemetry working; the approval branch additionally requires
+    // an unattended runtime so a stale/foreign id can't be gated incorrectly.
+    const agentId = (p.hive_agent_id ?? p.agent_id) ?? undefined;
     const event = p.hook_event_name ?? 'Unknown';
     if (agentId && typeof p.transcript_path === 'string' && p.transcript_path) {
       this.transcriptPaths.set(agentId, p.transcript_path);
@@ -197,6 +297,9 @@ export class HookServer {
     // A repeated identical (name+input) PostToolUse is the runaway-loop tell.
     if (event === 'PostToolUse' && agentId) {
       this.breaker?.recordToolUse(agentId, p.tool_name, p.tool_input);
+      // Feed the mutation-stall tracker: repo-scoped classification happens in the
+      // tracker (it knows each agent's worktree root); we just forward the raw event.
+      try { this.onMutationAttempt?.(agentId, p.tool_name, p.tool_input, p.cwd ?? undefined, p.runtime_id ?? undefined); } catch { /* best-effort */ }
     }
 
     // Compaction exemption (issue #109): PreCompact opens it so the compaction
@@ -220,6 +323,24 @@ export class HookServer {
       return {};
     }
 
+    // 7C.0 — LEDGER GUARD: deny any file-mutating tool (Edit/Write/…) that targets
+    // hive/tasks.json. The task ledger is broker-owned — agents (including god)
+    // mutate it ONLY through `md-task`, which routes to main's transactional,
+    // rev-checked primitives. A direct file edit would bypass CAS and trip the
+    // foreign-write tripwire; deny it up front with a pointer to md-task. Best-effort
+    // (a same-UID shell can still `echo > tasks.json`), matching the repo's posture.
+    if (event === 'PreToolUse' && agentId && this.hive.isProtectedLedgerEdit(p.tool_name, p.tool_input, p.cwd)) {
+      this.emitControl(agentId, p.tool_name, 'ledger is broker-owned');
+      this.emit(agentId, event, p);
+      return {
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: 'tasks.json is the broker-owned task ledger — do NOT edit it directly. Use the `md-task` CLI (create / move / patch / delete / ask / get / list) so the change goes through the app\'s transactional, revision-checked ledger. Run `md-task` with no args for usage.'
+        }
+      };
+    }
+
     // 7C.1 — HITL gate: deny a tool call at the PreToolUse boundary when the
     // agent is paused or this tool is gated. Race-free (immediate return, no
     // renderer round-trip → can't hit the shim timeout). Slow human APPROVAL is
@@ -237,6 +358,73 @@ export class HookServer {
           }
         };
       }
+    }
+
+    // Feature A — HUMAN APPROVAL gate for designated risky tools. Runs AFTER the
+    // ledger guard + pause/tool gate (those always win — an approval can never
+    // override a hard deny). Applies only to an UNATTENDED worker (bypass mode)
+    // whose effective policy lists this tool. Because such a worker auto-allows
+    // everything natively, this is the only place a human can be put in the loop
+    // without stalling the 5s hook. The flow is deny-and-resteer + one-shot grant:
+    //   - a prior human APPROVAL of THIS exact call → consume the grant, allow.
+    //   - a prior human DENY of this exact call → return the standing denial (no
+    //     reopen, no re-notify).
+    //   - otherwise → park/refresh a pending request, notify once, and DENY with a
+    //     resteer reason telling the worker to do other work (not tight-loop).
+    if (event === 'PreToolUse' && agentId && this.control && p.tool_name
+        && this.control.approvalRequired(agentId, p.tool_name)) {
+      const tool = p.tool_name;
+      // Bind to the spawn: a hook whose runtime id doesn't match the agent's
+      // CURRENT runtime (a delayed old shim, or a second PTY sharing the id) must
+      // NOT open/consume approvals against the newer runtime. Fail closed — deny,
+      // touch no state (Codex P1-4).
+      if (!this.control.runtimeMatches(agentId, p.runtime_id)) {
+        this.emit(agentId, event, p, true);
+        return this.denyForApproval(tool, false);
+      }
+      // Fail CLOSED if we can't fingerprint the exact call: a tool that requires
+      // approval must never fall through to allow because hashing threw (Codex P1-1).
+      let inputHash: string;
+      try { inputHash = canonicalInputHash(p.tool_input); }
+      catch {
+        this.emit(agentId, event, p, true);
+        return this.denyForApproval(tool, false);
+      }
+      // 1) Already approved this exact call? Consume the one-shot grant → allow.
+      if (this.control.takeGrant(agentId, tool, inputHash)) {
+        this.emit(agentId, event, p);
+        return {};
+      }
+      // 2) Already denied this exact call this runtime? Standing denial, quiet.
+      if (this.control.isDenied(agentId, tool, inputHash)) {
+        // Feed the breaker so a worker tight-looping on a denied tool trips the
+        // loop signal (a BLOCKED call never reaches PostToolUse, and must NOT
+        // count as forward progress — see recordBlockedAttempt, Codex P2-2).
+        try { this.breaker?.recordBlockedAttempt(agentId, tool, p.tool_input); } catch { /* best-effort */ }
+        this.emit(agentId, event, p, true);
+        return this.denyForApproval(tool, false);
+      }
+      // 3) Park (or refresh) a pending human decision.
+      const preview = approvalPreview(tool, p.tool_input);
+      const full = fullInputForApproval(p.tool_input);
+      const opened = this.control.openApproval(agentId, tool, inputHash, preview, full);
+      // Feed the breaker regardless (a repeated identical ask is still a loop) —
+      // a blocked attempt, never progress.
+      try { this.breaker?.recordBlockedAttempt(agentId, tool, p.tool_input); } catch { /* best-effort */ }
+      if (opened?.created) {
+        // NEW request: tell the renderer (board refresh + blocked avatar) and
+        // notify once. Never put raw tool input in an OS toast. All of these are
+        // BEST-EFFORT side effects — a throw here must never skip the deny return
+        // below (that would leave the gated call un-denied) (Codex R2 P1-3).
+        try { this.getWebContents()?.send('control:approvalsChanged'); } catch { /* best-effort */ }
+        try { this.emitControl(agentId, tool, `needs human approval to run ${tool}`); } catch { /* best-effort */ }
+        try { this.emit(agentId, event, p, true); } catch { /* best-effort */ }
+        try { this.notify(this.hive.agentName(agentId) ?? agentId, `needs your approval to run ${tool}`); } catch { /* best-effort */ }
+      } else {
+        // Already pending (or cap hit) — deny quietly, no second notification.
+        this.emit(agentId, event, p, true);
+      }
+      return this.denyForApproval(tool, !!opened?.created);
     }
 
     // 7C.2 — mid-run steering: inject queued operator guidance as context on the
@@ -300,6 +488,39 @@ export class HookServer {
    *  (toast / control strip) — distinct from the avatar hook stream. */
   private emitControl(agentId: string, tool: string | undefined, reason: string | undefined): void {
     this.getWebContents()?.send('control:approvalRequest', { agentId, tool, reason });
+  }
+
+  /** The PreToolUse deny returned by the approval gate. The reason RESTEERS the
+   *  worker: it explains the block, that a human was asked (or already decided),
+   *  and to do OTHER work rather than tight-loop on the same call. */
+  private denyForApproval(tool: string, firstTime: boolean): unknown {
+    const reason = firstTime
+      ? `This action (${tool}) needs HUMAN APPROVAL and cannot run unattended. I've asked the human to approve or deny it — it is now on their Tool-approvals board. Do NOT retry it in a loop: work on something else, or if this is the only path forward, report that you're blocked awaiting human approval for ${tool}. When the human approves, you'll be told to re-attempt this exact call once.`
+      : `This action (${tool}) is still awaiting the human's approval (or was declined). Do not retry it repeatedly — either continue with other work or report that you're blocked on human approval for ${tool}.`;
+    return {
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: reason
+      }
+    };
+  }
+
+  /** Compute the fail-closed response for a payload whose normal handling threw.
+   *  Denies ONLY an approval-gated PreToolUse (so an exception can't leak a gated
+   *  tool through as an implicit allow); everything else gets the safe no-op.
+   *  Must never throw. (Codex R2 P1-3.) */
+  private failClosedFor(p: HookPayload): unknown {
+    try {
+      const agentId = (p?.hive_agent_id ?? p?.agent_id) ?? undefined;
+      if (
+        p?.hook_event_name === 'PreToolUse' && agentId && this.control && p.tool_name
+        && this.control.approvalRequired(agentId, p.tool_name)
+      ) {
+        return this.denyForApproval(p.tool_name, false);
+      }
+    } catch { /* fall through to no-op */ }
+    return {};
   }
 
   private emit(agentId: string | undefined, event: string, p: HookPayload, blocked = false): void {

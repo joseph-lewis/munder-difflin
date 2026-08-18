@@ -41,9 +41,16 @@ export function TaskDetailOverlay() {
     id ? (agents.find((a) => a.id === id)?.name ?? restorable.find((a) => a.id === id)?.name ?? id) : undefined;
 
   const move = async (status: HiveTask['status']) => {
+    // Targeted, rev-checked move in MAIN (single writer). Pass the card's current
+    // rev so a stale overlay can't stomp a concurrent claim/reap/review transition;
+    // on any conflict/failure we re-sync from disk so the user sees the truth.
     const next = tasks.map((t) => (t.id === task.id ? { ...t, status } : t));
     setTasks(next); // optimistic
-    try { await window.cth.hiveWriteTasks(next); } catch { void refresh(); }
+    try {
+      // Legacy cards may lack `rev`; treat as 0 so the CAS is still enforced.
+      const res = await window.cth.hiveMoveTask(task.id, status, task.rev ?? 0);
+      if (!res.ok) void refresh();
+    } catch { void refresh(); }
   };
 
   const assign = () => {

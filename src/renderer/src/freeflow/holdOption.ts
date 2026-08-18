@@ -63,8 +63,11 @@ export function useHoldOptionToTalk(): void {
     };
 
     const onKeyDown = (e: KeyboardEvent): void => {
-      // Only active when Free Flow is on.
-      if (!useStore.getState().freeflowEnabled) return;
+      // Only active when Free Flow is on AND the active provider can actually
+      // transcribe right now (a Groq key for cloud, or local whisper+ffmpeg on
+      // PATH). Without this, the gesture would record into a dead transcribe call.
+      const s0 = useStore.getState();
+      if (!s0.freeflowEnabled || !s0.freeflowAvailable) return;
 
       if (isOptionKey(e)) {
         if (e.repeat || optionDown) return; // ignore auto-repeat / already tracking

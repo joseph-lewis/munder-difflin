@@ -57,7 +57,13 @@ export interface RealtimeActionDeps {
   hiveEnabled(): boolean;
   hiveSend(partial: Partial<HiveMessage>, from: string): HiveMessage;
   hiveTasks(): unknown;
-  hiveWriteTasks(tasks: HiveTask[]): void;
+  // Transactional single-card task mutations (replaces the old wholesale
+  // hiveWriteTasks(all), which read-modify-wrote the WHOLE ledger and could clobber
+  // a concurrent main write). Each is fail-closed (throws on a corrupt ledger).
+  hiveInsertTask(card: HiveTask): { ok: true; task: HiveTask } | { ok: false; reason: 'duplicate' };
+  hivePatchTask(id: string, patch: Partial<HiveTask>, opts?: { expectRev?: number }): { ok: true; task: HiveTask } | { ok: false; reason: 'missing' | 'stale-rev'; currentRev?: number };
+  hiveMoveTask(id: string, status: HiveTask['status'], opts?: { expectRev?: number; result?: string; assignee?: string }): { ok: true; task: HiveTask } | { ok: false; reason: 'missing' | 'stale-rev' | 'invalid-status' | 'open-human-question'; currentRev?: number };
+  hiveDeleteTask(id: string, opts?: { expectRev?: number }): { ok: true } | { ok: false; reason: 'missing' | 'stale-rev' | 'open-human-question'; currentRev?: number };
   hiveRegistry(): Registry;
   hiveLog(event: Record<string, unknown>): void;
   controlPause(agentId: string, on: boolean): void;
@@ -345,7 +351,6 @@ function execSteer(deps: RealtimeActionDeps, a: Record<string, unknown>): Action
 function execCreateTask(deps: RealtimeActionDeps, a: Record<string, unknown>): ActionResult {
   const title = str(a.title) || str(a.task) || str(a.name);
   if (!title) return { ok: false, spoken: 'What should the task be titled?' };
-  const tasks = findTasks(deps);
   const id = `${slug(title)}-${shortId()}`;
   const card: HiveTask = {
     id,
@@ -357,7 +362,10 @@ function execCreateTask(deps: RealtimeActionDeps, a: Record<string, unknown>): A
     priority: typeof a.priority === 'number' ? a.priority : 5,
     createdAt: new Date().toISOString()
   };
-  deps.hiveWriteTasks([...tasks, card]);
+  let res: ReturnType<RealtimeActionDeps['hiveInsertTask']>;
+  try { res = deps.hiveInsertTask(card); }
+  catch (e) { return { ok: false, spoken: `I couldn't create that — the task ledger looks corrupt (${e instanceof Error ? e.message : 'read error'}).` }; }
+  if (!res.ok) return { ok: false, spoken: `A task with that id already exists — try a different title.` };
   attribute(deps, 'create_task', id, { title: title.slice(0, 120), assignee: card.assignee });
   return { ok: true, spoken: `Created task "${title}"${card.assignee ? `, assigned to ${card.assignee}` : ''}.` };
 }
@@ -418,13 +426,19 @@ function execAssignTask(deps: RealtimeActionDeps, a: Record<string, unknown>): A
   const ref = str(a.taskId) || str(a.task) || str(a.title);
   const assignee = str(a.assignee) || str(a.to) || str(a.agentId);
   if (!ref || !assignee) return { ok: false, spoken: 'I need both a task and who to assign it to.' };
-  const { tasks, card, ambiguous } = findCard(deps, ref);
+  const { card, ambiguous } = findCard(deps, ref);
   if (ambiguous) {
     return { ok: false, spoken: `Which one — ${ambiguous.map((c) => `"${c.title}"`).join(', or ')}?` };
   }
   if (!card) return { ok: false, spoken: `I couldn't find a task matching "${ref}".` };
-  card.assignee = assignee;
-  deps.hiveWriteTasks(tasks);
+  let res: ReturnType<RealtimeActionDeps['hivePatchTask']>;
+  try { res = deps.hivePatchTask(card.id, { assignee }, { expectRev: card.rev ?? 0 }); }
+  catch (e) { return { ok: false, spoken: `Couldn't update the ledger (${e instanceof Error ? e.message : 'read error'}).` }; }
+  if (!res.ok) {
+    return res.reason === 'stale-rev'
+      ? { ok: false, spoken: `"${card.title}" just changed — take a look and try assigning again.` }
+      : { ok: false, spoken: `Couldn't find "${card.title}" to assign.` };
+  }
   attribute(deps, 'assign_task', card.id, { assignee });
   return { ok: true, spoken: `Assigned "${card.title}" to ${assignee}.` };
 }
@@ -432,7 +446,7 @@ function execAssignTask(deps: RealtimeActionDeps, a: Record<string, unknown>): A
 function execUpdateTask(deps: RealtimeActionDeps, a: Record<string, unknown>): ActionResult {
   const ref = str(a.taskId) || str(a.task) || str(a.title);
   if (!ref) return { ok: false, spoken: 'Which task should I update?' };
-  const { tasks, card, ambiguous } = findCard(deps, ref);
+  const { card, ambiguous } = findCard(deps, ref);
   if (ambiguous) {
     return { ok: false, spoken: `Which one — ${ambiguous.map((c) => `"${c.title}"`).join(', or ')}?` };
   }
@@ -440,11 +454,34 @@ function execUpdateTask(deps: RealtimeActionDeps, a: Record<string, unknown>): A
   const status = str(a.status);
   const valid = ['todo', 'doing', 'blocked', 'done'];
   if (status && !valid.includes(status)) return { ok: false, spoken: `"${status}" isn't a valid status.` };
-  if (status) card.status = status as HiveTask['status'];
-  if (str(a.result)) card.result = str(a.result);
-  if (str(a.assignee)) card.assignee = str(a.assignee);
-  deps.hiveWriteTasks(tasks);
-  attribute(deps, 'update_task', card.id, { status: card.status });
+  const result = str(a.result) || undefined;
+  const assignee = str(a.assignee) || undefined;
+  try {
+    if (status) {
+      // moveTask also handles releasing the lease when leaving 'doing', and can
+      // carry result/assignee in the same rev-checked write.
+      const res = deps.hiveMoveTask(card.id, status as HiveTask['status'], { expectRev: card.rev ?? 0, result, assignee });
+      if (!res.ok) {
+        return res.reason === 'stale-rev'
+          ? { ok: false, spoken: `"${card.title}" just changed under me — check it and try again.` }
+          : { ok: false, spoken: `Couldn't update "${card.title}".` };
+      }
+    } else {
+      const patch: Partial<HiveTask> = {};
+      if (result !== undefined) patch.result = result;
+      if (assignee !== undefined) patch.assignee = assignee;
+      if (Object.keys(patch).length === 0) return { ok: false, spoken: 'What should I change on it — status, result, or assignee?' };
+      const res = deps.hivePatchTask(card.id, patch, { expectRev: card.rev ?? 0 });
+      if (!res.ok) {
+        return res.reason === 'stale-rev'
+          ? { ok: false, spoken: `"${card.title}" just changed under me — check it and try again.` }
+          : { ok: false, spoken: `Couldn't update "${card.title}".` };
+      }
+    }
+  } catch (e) {
+    return { ok: false, spoken: `Couldn't update the ledger (${e instanceof Error ? e.message : 'read error'}).` };
+  }
+  attribute(deps, 'update_task', card.id, { status: status || card.status });
   return { ok: true, spoken: `Updated "${card.title}"${status ? ` to ${status}` : ''}.` };
 }
 
@@ -491,10 +528,17 @@ function execGateTool(deps: RealtimeActionDeps, a: Record<string, unknown>): Act
 function execDeleteTask(deps: RealtimeActionDeps, a: Record<string, unknown>): ActionResult {
   const ref = str(a.taskId) || str(a.task) || str(a.title);
   if (!ref) return { ok: false, spoken: 'Which task should I delete?' };
-  const { tasks, card, ambiguous } = findCard(deps, ref);
+  const { card, ambiguous } = findCard(deps, ref);
   if (ambiguous) return { ok: false, spoken: `Which one — ${ambiguous.map((c) => `"${c.title}"`).join(', or ')}?` };
   if (!card) return { ok: false, spoken: `I couldn't find a task matching "${ref}".` };
-  deps.hiveWriteTasks(tasks.filter((t) => t.id !== card.id));
+  let res: ReturnType<RealtimeActionDeps['hiveDeleteTask']>;
+  try { res = deps.hiveDeleteTask(card.id, { expectRev: card.rev ?? 0 }); }
+  catch (e) { return { ok: false, spoken: `Couldn't update the ledger (${e instanceof Error ? e.message : 'read error'}).` }; }
+  if (!res.ok) {
+    return res.reason === 'stale-rev'
+      ? { ok: false, spoken: `"${card.title}" just changed — take a look before deleting it.` }
+      : { ok: false, spoken: `Couldn't find "${card.title}" to delete.` };
+  }
   attribute(deps, 'delete_task', card.id, { title: card.title.slice(0, 120) });
   return { ok: true, spoken: `Deleted the task "${card.title}". Recreate it any time if that was wrong.` };
 }

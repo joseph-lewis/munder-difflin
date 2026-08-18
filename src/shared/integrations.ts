@@ -23,6 +23,23 @@
 
 export type IntegrationKind = 'github' | 'custom-rest';
 
+/** A stable, machine-readable service tag for records created from a known preset
+ *  (Gmail/Outlook/Jira/…). Lets features bind to "the user's Gmail account" WITHOUT
+ *  forcing the record id to a magic singleton like 'gmail' — so multiple accounts,
+ *  user-renamed labels, and unique ids all keep working. Absent on hand-rolled
+ *  custom-rest records. */
+export type IntegrationProvider =
+  | 'gmail'
+  | 'outlook'
+  | 'jira'
+  | 'github'
+  | 'linear'
+  | 'notion'
+  | 'confluence'
+  | 'stripe'
+  | 'sentry'
+  | 'hubspot';
+
 /** How the broker injects credentials when forwarding to the integration's baseUrl.
  *  This is the ONLY auth-injection vocabulary; the secret is supplied by the broker
  *  at forward-time, never stored here. */
@@ -41,6 +58,10 @@ export interface IntegrationRecord {
   label: string;
   /** Preset family — drives default headers and UI affordances. */
   kind: IntegrationKind;
+  /** Stable service tag when created from a known preset (Gmail/Outlook/Jira/…).
+   *  Used to bind features to a service without forcing a singleton id. Optional
+   *  (absent on hand-rolled custom-rest records) for back-compat. */
+  provider?: IntegrationProvider;
   /** https origin (+ optional base path). The broker forwards <baseUrl>/<path>. A
    *  loopback http origin is allowed only for explicit local custom-rest targets. */
   baseUrl: string;
@@ -63,6 +84,8 @@ export interface IntegrationRecord {
  *  to INTEGRATION_TEMPLATES — no broker or registry changes needed. */
 export interface IntegrationTemplate {
   kind: IntegrationKind;
+  /** Stable service tag stamped onto records created from this preset. */
+  provider?: IntegrationProvider;
   /** Default label (user-editable). */
   label: string;
   /** Default origin. Empty for custom-rest (the user supplies it). */
@@ -142,8 +165,19 @@ export function validateIntegrationRecord(
   const secretRef = needsSecret ? secretRefFor(id) : undefined;
   const enabled = r.enabled === true;
 
-  return { ok: true, value: { id, label, kind, baseUrl, authType, authHeader, secretRef, enabled } };
+  // Optional stable provider tag (from a preset). Validated against the known set;
+  // anything unknown is dropped rather than rejected (forward-compat).
+  const provider = ALL_PROVIDERS.includes(r.provider as IntegrationProvider)
+    ? (r.provider as IntegrationProvider)
+    : undefined;
+
+  return { ok: true, value: { id, label, kind, provider, baseUrl, authType, authHeader, secretRef, enabled } };
 }
+
+/** The known provider tags (validation allowlist). */
+export const ALL_PROVIDERS: readonly IntegrationProvider[] = [
+  'gmail', 'outlook', 'jira', 'github', 'linear', 'notion', 'confluence', 'stripe', 'sentry', 'hubspot'
+];
 
 /** Validate a baseUrl: https origin (+ optional path), no userinfo, no traversal.
  *  A loopback http origin (127.0.0.1 / [::1] / localhost) is permitted for explicit
@@ -264,6 +298,7 @@ export const INTEGRATION_TEMPLATES: IntegrationTemplate[] = [
   // v1 non-goal — spec §8). They are documented under "Pending: OAuth broker".
   {
     kind: 'custom-rest',
+    provider: 'linear',
     label: 'Linear',
     baseUrl: 'https://api.linear.app/graphql',
     authType: 'header',
@@ -275,6 +310,7 @@ export const INTEGRATION_TEMPLATES: IntegrationTemplate[] = [
   },
   {
     kind: 'custom-rest',
+    provider: 'jira',
     label: 'Jira',
     baseUrl: 'https://your-domain.atlassian.net/rest/api/3',
     authType: 'header',
@@ -334,5 +370,34 @@ export const INTEGRATION_TEMPLATES: IntegrationTemplate[] = [
     secretHelp: 'HubSpot → Settings → Integrations → Private Apps → create app → Access token (scopes crm.objects.*).',
     docsUrl: 'https://developers.hubspot.com/docs/api/crm/understanding-the-crm',
     idSuggestion: 'hubspot'
+  },
+
+  // ─── Meeting cross-reference: READONLY email (Phase I) ──────────────────────
+  // These use a PRE-MINTED read-only access token pasted as the secret (no
+  // in-app OAuth flow / refresh — that's still a v1 non-goal). The token must be
+  // scoped read-only: Gmail = gmail.readonly, Outlook/Graph = Mail.Read. The
+  // meeting recorder consults these to avoid proposing a TODO already handled by
+  // email; agents may also read (never send) mail through the broker.
+  {
+    kind: 'custom-rest',
+    provider: 'gmail',
+    label: 'Gmail (readonly)',
+    baseUrl: 'https://gmail.googleapis.com/gmail/v1',
+    authType: 'bearer',
+    secretLabel: 'Gmail read-only access token',
+    secretHelp: 'A Google OAuth access token minted with scope https://www.googleapis.com/auth/gmail.readonly (e.g. via the OAuth Playground). Sent as "Bearer <token>". READ-ONLY — used only to search sent+received mail for cross-referencing.',
+    docsUrl: 'https://developers.google.com/gmail/api/reference/rest',
+    idSuggestion: 'gmail'
+  },
+  {
+    kind: 'custom-rest',
+    provider: 'outlook',
+    label: 'Outlook (readonly)',
+    baseUrl: 'https://graph.microsoft.com/v1.0',
+    authType: 'bearer',
+    secretLabel: 'Microsoft Graph read-only access token',
+    secretHelp: 'A Microsoft Graph access token with delegated scope Mail.Read (e.g. via Graph Explorer / your app registration). Sent as "Bearer <token>". READ-ONLY — used only to search sent+received mail for cross-referencing.',
+    docsUrl: 'https://learn.microsoft.com/en-us/graph/api/user-list-messages',
+    idSuggestion: 'outlook'
   }
 ];

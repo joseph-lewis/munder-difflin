@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- Entitlements for the Meeting Recorder Swift sidecar (MeetingCapture), a
+       standalone Mach-O signed separately from the Electron app for hardened-
+       runtime notarization. It captures the chosen window via ScreenCaptureKit
+       and the microphone via AVFoundation.
+
+       Screen Recording does NOT need a code-signing entitlement — it's gated by
+       TCC (NSScreenCaptureUsageDescription on the parent app) at runtime. The
+       microphone, under the hardened runtime, DOES need the audio-input device
+       entitlement below. -->
+  <key>com.apple.security.device.audio-input</key>
+  <true/>
+  <!-- The sidecar is launched by the app as a child; inheriting keeps the TCC
+       responsibility with the parent (one grant), harmless outside the sandbox. -->
+  <key>com.apple.security.inherit</key>
+  <true/>
+</dict>
+</plist>

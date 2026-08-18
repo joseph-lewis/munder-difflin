@@ -151,6 +151,12 @@ export interface CircuitBreakerConfig {
   errorStormLimit?: number;
   /** Output-token velocity (tokens/min, diffed across beats) before tripping. */
   tokenVelocityPerMin?: number;
+  /** Consecutive 'unchanged_after_mutation' rounds (the mutation-stall arm) before
+   *  tripping. A worker that keeps ATTEMPTING repo changes while the working-tree
+   *  fingerprint never moves is a real spiral even when every command differs.
+   *  Default 3 (deliberately higher than the 2-beat no-progress debounce because
+   *  content fingerprinting + shell classification add uncertainty). */
+  mutationStallLimit?: number;
 }
 
 /** Enterprise Knowledge Graph (multimodal context store + agent access tool).
@@ -163,6 +169,152 @@ export interface KnowledgeGraphConfig {
   enabled?: boolean;
   /** Override the store location. Unset = <userData>/knowledge. */
   rootPath?: string;
+}
+
+/** Meeting recorder settings (macOS ScreenCaptureKit + local whisper). Opt-in;
+ *  everything is dark until `enabled`. The full type lives in
+ *  src/main/meeting/types.ts (MeetingSettings) but config stores a plain shape so
+ *  config.ts stays free of a meeting-module import. Deep-filled on read. */
+export interface MeetingConfig {
+  /** Master switch. Default false = the feature is dark (no capture, no UI wiring). */
+  enabled?: boolean;
+  /** Auto start/end detection — suggest recording when a meeting window appears
+   *  (always confirm-first, never silent). Default false. */
+  autoDetect?: boolean;
+  /** Delete raw A/V after everything is durably filed (keep transcript). Default true. */
+  purgeAvAfterFiling?: boolean;
+  /** Grace period (ms) to keep A/V after it becomes purge-eligible. Default 0. */
+  purgeGraceMs?: number;
+  /** Which sinks MUST return an ok receipt before A/V may be purged. */
+  requiredSinks?: { obsidian?: boolean; todos?: boolean; mempalace?: boolean; localDossier?: boolean };
+  /** Whisper model id (local). Default 'base.en'. */
+  whisperModel?: string;
+  /** Obsidian vault path for filing curated meeting notes (main-process write). */
+  obsidianVaultPath?: string;
+  /** Sub-folder in the vault for meeting notes. Default 'Meetings'. */
+  obsidianFolder?: string;
+  /** Label for the user's own (mic) channel in transcripts. Default 'Me'. */
+  meLabel?: string;
+  /** Default agent ids assigned to process the transcript (multi-agent analysis). */
+  processingAgentIds?: string[];
+  /** Repo paths the cross-reference step searches before proposing TODOs. */
+  crossRefRepoPaths?: string[];
+  /** Per-angle model assignment for multi-agent analysis. Each analysis "angle"
+   *  (summary, action-items, decisions, risks, follow-ups, knowledge) can run on
+   *  its own backend/model — e.g. Claude on summary, GPT/Codex on action items,
+   *  a local Ollama model on knowledge. Omit to use the default (all Claude CLI). */
+  analysisAngles?: Array<{
+    angle: 'summary' | 'action-items' | 'decisions' | 'risks' | 'follow-ups' | 'knowledge';
+    /** 'claude-cli' uses the installed Claude Code (plan quota, no key). 'http'
+     *  uses an API endpoint keyed from the encrypted secret broker. */
+    backend: 'claude-cli' | 'http';
+    model: string;
+    /** For backend='http': which provider key + wire format to use. */
+    provider?: 'openai' | 'anthropic' | 'openrouter' | 'groq' | 'ollama';
+  }>;
+  /** Base URL for a local Ollama/LM Studio server (OpenAI-compatible), e.g.
+   *  http://localhost:11434/v1. Used when an angle's provider is 'ollama'. */
+  localLlmBaseUrl?: string;
+  // ── Readonly cross-reference integrations (Phase I) ──
+  // Each is OFF by default. A source is only consulted when its flag is true AND
+  // the referenced integration record exists + is enabled + has a stored secret.
+  /** Consult Jira (readonly JQL) before proposing a TODO. */
+  crossRefJira?: boolean;
+  /** Consult Gmail (readonly) before proposing a TODO. */
+  crossRefGmail?: boolean;
+  /** Consult Outlook/Graph (readonly) before proposing a TODO. */
+  crossRefOutlook?: boolean;
+  /** Consult Apple Notes (readonly, macOS) before proposing a TODO. */
+  crossRefNotes?: boolean;
+  /** Integration-record ids to use for each provider (defaults: 'jira' / 'gmail'
+   *  / 'outlook'). Lets a user point at a differently-named record. */
+  jiraIntegrationId?: string;
+  gmailIntegrationId?: string;
+  outlookIntegrationId?: string;
+}
+
+/** A first-class project the office works on. Projects are the unit of ownership
+ *  for the org hierarchy: each has a primary manager (PM), a canonical repo root +
+ *  default branch (for PR work), and a dispatch policy for autonomous pull-work.
+ *
+ *  IMPORTANT: projects are identified by a STABLE `id`, never by a cwd/repo path
+ *  (paths move; ids don't). Agents reference `id`s in AgentMeta.projects, and tasks
+ *  carry a `projectId`. This is what makes escalation ("who's the PM for this task's
+ *  project?") and pull-work ("which cards may this worker claim?") deterministic. */
+export interface Project {
+  /** Stable slug, e.g. 'busminder'. Lowercased; never changes once created. */
+  id: string;
+  /** Human-facing name, e.g. 'BusMinder'. */
+  name: string;
+  /** Absolute repo root used for branch/worktree/PR operations. May be empty for a
+   *  non-code project (then pull-work/PR flow is disabled for it). */
+  repoRoot?: string;
+  /** Default/base branch PRs target and branch off (fetched fresh; never a dirty
+   *  local checkout). Defaults to 'main' when unset. */
+  defaultBranch?: string;
+  /** owner/repo on GitHub (for `gh` PR ops). Optional; inferred from origin if unset. */
+  githubRepo?: string;
+  /** Agent id of the project/release manager. Workers escalate here BEFORE the god,
+   *  and unresolved meeting action items land in this manager's triage. */
+  primaryManagerId?: string | null;
+  /** Reviewer agent ids for this project's per-task REVIEW GATE (ported from
+   *  Homer's "Sentinel in the loop"). When non-empty, a card that reaches 'done'
+   *  is held for an INDEPENDENT reviewer (a different agent than the assignee) that
+   *  returns a fail-closed PASS/FAIL on the pinned diff before the card counts as an
+   *  accepted completion. This is an IN-APP org gate — it never touches GitHub
+   *  mergeability (the human is still the only merger; see docs/GIT_BROKER_GATE.md).
+   *  Empty/unset ⇒ no gate (legacy: 'done' means done). */
+  reviewerIds?: string[];
+  /** How aggressively this project's review gate fires:
+   *   - 'off':        never review (even with reviewerIds present).
+   *   - 'smart':      review substantive diffs; skip trivial/docs-only; ALWAYS
+   *                   review risk paths (auth/payment/migration/delete/secret/config)
+   *                   or large diffs. DEFAULT when reviewerIds is non-empty.
+   *   - 'every':      review every done-transition.
+   *   - 'risky-only': review only risk-path or large diffs; skip the rest.
+   *  Unset ⇒ 'smart' when reviewerIds present, else 'off'. */
+  reviewPolicy?: 'off' | 'smart' | 'every' | 'risky-only';
+  /** How many WORKER REPAIR rounds are allowed after the first review failure
+   *  before the card is parked 'blocked' and escalated one hop to the manager.
+   *  Default 1 (one fix attempt, then a human/manager decides). */
+  reviewMaxRounds?: number;
+  /** How grunts get work for THIS project:
+   *   - 'assigned-only': workers act only when a card is pushed to them (safest).
+   *   - 'pull-when-idle': idle workers may lease an eligible unassigned card, but the
+   *                       PR still needs PM/human approval before it ships (default).
+   *   - 'auto':          fully autonomous claim + work; still human-gated at merge. */
+  dispatchPolicy?: 'assigned-only' | 'pull-when-idle' | 'auto';
+  /** Tool names (exact, case-sensitive Claude Code tool ids, e.g. 'Bash',
+   *  'WebFetch') that require HUMAN APPROVAL before an unattended worker on this
+   *  project may run them. When a worker hits one, the PreToolUse hook denies it,
+   *  parks a human decision on the Tool-approvals board, and resteers; the human
+   *  approves the EXACT call once (or denies it). The EFFECTIVE policy for an
+   *  agent is the GLOBAL list (HarnessConfig.approvalTools) UNION the lists of all
+   *  projects it's assigned to (a cross-project floater gets the union). Empty/
+   *  unset ⇒ no per-project gate (default — preserves existing autonomy). */
+  approvalTools?: string[];
+  /** VERIFICATION BOOKEND (ported from Homer's deterministic post-task gate). A
+   *  shell command run in the task's worktree AFTER a card reaches 'done' and
+   *  BEFORE it is accepted: if it exits non-zero the work is REOPENED for the
+   *  worker to fix (within reviewMaxRounds), and if the worktree is left dirty
+   *  (uncommitted changes) the card is likewise reopened. Combined with the LLM
+   *  review gate it forms a two-stage completion gate (deterministic tests first,
+   *  then the reviewer). Empty/unset ⇒ no verification (only the LLM gate, if any,
+   *  runs).
+   *
+   *  SECURITY: this is INTENTIONAL, AUTOMATIC code execution — the command runs
+   *  with the user's privileges whenever a task on this project completes. It is
+   *  therefore writable ONLY from the trusted app window (projects:upsert), a
+   *  native confirmation is shown when it CHANGES, and the generic config:update
+   *  IPC refuses to write `projects` so this can never be set via that path. The
+   *  runner executes it via an explicit shell with a SINGLE trusted argument (no
+   *  task text / paths / branch names are ever interpolated in), a scrubbed env
+   *  (no API keys / broker tokens), a hard timeout, and process-tree kill. It is
+   *  NOT a sandbox — treat it like a git hook you configured yourself. */
+  verifyCommand?: string;
+  /** Hard wall-clock timeout (ms) for verifyCommand. Clamped to [1_000, 1_800_000]
+   *  (1s–30min). Unset ⇒ VERIFY_DEFAULT_TIMEOUT_MS (120_000). */
+  verifyTimeoutMs?: number;
 }
 
 export interface HarnessConfig {
@@ -183,6 +335,11 @@ export interface HarnessConfig {
   registeredRepos: string[];
   /** When true, new agents are spawned with --permission-mode bypassPermissions. */
   autoMode: boolean;
+  /** GLOBAL tool-approval policy: tool names (exact Claude Code ids) that require
+   *  human approval for EVERY unattended worker, regardless of project. Unioned
+   *  with each project's own `approvalTools`. Empty/unset ⇒ no global gate
+   *  (default — existing autonomy preserved). See Project.approvalTools. */
+  approvalTools?: string[];
   /** The command we run when spawning a new agent. */
   defaultCommand: string;
   /** Default model for newly spawned agents (e.g. 'claude-sonnet-4-6[1m]'); unset = CLI default. */
@@ -198,6 +355,11 @@ export interface HarnessConfig {
    *  Seeded from MCP_CATALOG (safe-readonly ON, write/secret OFF); the user flips
    *  these in Settings. A server is wired into an agent only when enabled here. */
   mcpDefaults?: { [id: string]: { enabled: boolean } };
+  /** User-imported MCP servers (the office "MCP library"), imported from the user's
+   *  Cursor config. Metadata only — secret env/header VALUES live in the encrypted
+   *  integration secret store under `umcp:<id>:<KEY>`. Each entry is imported
+   *  DISABLED + granted to no agent; the user opts each one in per agent/role. */
+  userMcpServers?: import('../shared/userMcp').UserMcpServer[];
   /** Enable semantic memory (MemPalace CLI). No-op if mempalace isn't installed. */
   semanticMemory: boolean;
   /** Embedding model for the palace: lightweight 'minilm' or multilingual 'embeddinggemma'. */
@@ -259,6 +421,12 @@ export interface HarnessConfig {
   circuitBreaker?: CircuitBreakerConfig;
   /** Enterprise Knowledge Graph (multimodal context for agents). Default OFF. */
   knowledgeGraph?: KnowledgeGraphConfig;
+  /** First-class projects (org hierarchy unit; see Project). Empty ⇒ legacy flat
+   *  behaviour: no per-project managers, no pull-work, escalation goes straight to god. */
+  projects?: Project[];
+  /** Meeting recorder (screen + audio capture → transcribe → analyse → file →
+   *  safe-delete). Default OFF (dark until the user enables it). */
+  meeting?: MeetingConfig;
   /** Fire native desktop notifications on agent lifecycle events (idle finish / waiting for input). */
   notifications?: boolean;
   /** Opt-in "strong keep-alive": while ≥1 agent PTY is live, escalate the power
@@ -334,6 +502,25 @@ export interface HarnessConfig {
   groqApiKey?: string;
   /** Groq Whisper model id. Default 'whisper-large-v3-turbo' (fast, multilingual). */
   freeflowModel?: string;
+  /** Where Free Flow transcription runs. 'local' (default) transcribes ENTIRELY
+   *  on-device using the same local whisper + ffmpeg CLIs the meeting recorder
+   *  uses (no key, no network for the audio — the first local run may download
+   *  the model, though); 'groq' uploads the clip to Groq's cloud Whisper (needs a
+   *  key; audio leaves the device). Local-first is the default so audio never
+   *  leaves the machine unless the user explicitly opts into Groq. There is NO
+   *  silent local→cloud fallback: if local whisper/ffmpeg are missing the clip
+   *  fails with a clear error rather than being uploaded without consent.
+   *
+   *  MIGRATION (migrateFreeflowProviderV1): an EXISTING install that had a Groq
+   *  key but never explicitly chose a provider is PINNED to 'groq' so its working
+   *  cloud dictation is not silently broken by the default flip. Only genuinely
+   *  new/keyless installs adopt the 'local' default. An explicit choice always
+   *  wins. */
+  freeflowProvider?: 'groq' | 'local';
+  /** Local (on-device) whisper model for Free Flow dictation. Defaults to the
+   *  fastest 'tiny.en' because dictation is short interactive speech where latency
+   *  matters more than meeting-grade accuracy. Validated against WhisperModel. */
+  freeflowWhisperModel?: 'tiny.en' | 'base.en' | 'small.en' | 'medium.en' | 'large-v3';
 
   // ─── Realtime Michael (premium speech-to-speech voice orchestrator) ─────────
   /** True ONLY while a Realtime Michael voice session is live: the renderer
@@ -406,6 +593,8 @@ const DEFAULTS: HarnessConfig = {
   recentHives: [],
   registeredRepos: [],
   autoMode: true,
+  approvalTools: [],
+  projects: [],
   defaultCommand: 'claude',
   godProvider: 'claude',
   godModel: 'claude-opus-4-8',
@@ -416,6 +605,7 @@ const DEFAULTS: HarnessConfig = {
   // Seeded from the MCP catalog so the consent defaults never drift from it
   // (safe-readonly ON, write/secret OFF).
   mcpDefaults: defaultMcpDefaults(),
+  userMcpServers: [],
   maxConcurrentWorkers: 4,
   workerIdleTimeoutMinutes: 20,
   integrations: [],
@@ -439,6 +629,8 @@ const DEFAULTS: HarnessConfig = {
   freeflowEnabled: true,
   groqApiKey: undefined,
   freeflowModel: 'whisper-large-v3-turbo',
+  freeflowProvider: 'local',
+  freeflowWhisperModel: 'tiny.en',
   realtimeVoiceEnabled: false,
   realtimeIdleDisconnectMs: 180_000,
   webhookEnabled: false,
@@ -464,7 +656,21 @@ const DEFAULTS: HarnessConfig = {
   // v0.3.4 fix: default OFF, matching the field's own documentation ("Default
   // OFF / dark until enabled") — the true default contradicted it. Existing
   // installs keep their persisted value.
-  knowledgeGraph: { enabled: false }
+  knowledgeGraph: { enabled: false },
+  // Meeting recorder — opt-in; dark until the user enables it. Sensible defaults
+  // so turning it on "just works": local whisper, delete A/V after filing, keep
+  // the transcript, require the local dossier receipt before any purge.
+  meeting: {
+    enabled: false,
+    purgeAvAfterFiling: true,
+    purgeGraceMs: 0,
+    requiredSinks: { obsidian: false, todos: false, mempalace: false, localDossier: true },
+    whisperModel: 'base.en',
+    obsidianFolder: 'Meetings',
+    meLabel: 'Me',
+    processingAgentIds: [],
+    crossRefRepoPaths: []
+  }
 };
 
 function configPath(): string {
@@ -565,6 +771,69 @@ function migrateTriggersV1(cfg: HarnessConfig): HarnessConfig {
   }
 }
 
+/**
+ * Free Flow provider default flipped 'groq' → 'local' (local-first: audio never
+ * leaves the machine unless the user opts into Groq). This migration protects an
+ * EXISTING install whose cloud dictation was silently working: if the on-disk
+ * config never set `freeflowProvider` but DID carry a non-empty `groqApiKey`,
+ * that install had (implicitly) working Groq dictation — flipping it to the new
+ * 'local' default would silently break dictation on any machine without the
+ * whisper/ffmpeg CLIs. So we PIN such installs to 'groq' and persist that choice.
+ *
+ * Correctness hinges on inspecting the RAW parsed object BEFORE the DEFAULTS
+ * merge: after `{ ...DEFAULTS, ...parsed }`, `freeflowProvider` is ALWAYS present
+ * (defaulted to 'local'), which destroys the "absent vs defaulted" distinction.
+ * `rawHadProvider` is therefore computed from `parsed`, not the merged config.
+ *
+ * Rules (mirrors the Codex-reviewed decision):
+ *   - explicit on-disk `freeflowProvider` → always wins (rawHadProvider ⇒ no-op)
+ *   - absent provider + non-empty groqApiKey → pin 'groq' (preserve working cloud)
+ *   - absent provider + no key → adopt the new 'local' default
+ * Idempotent: once we persist `freeflowProvider`, the next raw parse contains it,
+ * so `rawHadProvider` is true and this becomes a no-op — no latch flag needed.
+ * Wrapped in try/catch: a migration must never fail app launch.
+ */
+/**
+ * PURE decision for the Free Flow provider migration — extracted so it is unit
+ * testable without stubbing Electron's `app`. Given whether the RAW on-disk
+ * config carried an explicit `freeflowProvider`, and whether a non-empty Groq key
+ * is present, return the provider to use (or null to mean "no change / respect the
+ * explicit on-disk choice").
+ *
+ *   - rawHadProvider === true            → null   (explicit choice always wins)
+ *   - no provider on disk + has key      → 'groq' (preserve working cloud dictation)
+ *   - no provider on disk + no key       → 'local' (adopt the new local-first default)
+ */
+export function resolveFreeflowProviderMigration(
+  rawHadProvider: boolean,
+  hasGroqKey: boolean
+): 'groq' | 'local' | null {
+  if (rawHadProvider) return null;
+  return hasGroqKey ? 'groq' : 'local';
+}
+
+function migrateFreeflowProviderV1(
+  merged: HarnessConfig,
+  rawHadProvider: boolean
+): HarnessConfig {
+  const hasGroqKey = typeof merged.groqApiKey === 'string' && merged.groqApiKey.trim().length > 0;
+  const provider = resolveFreeflowProviderMigration(rawHadProvider, hasGroqKey);
+  if (provider === null) return merged; // explicit choice on disk — never override
+  // Resolve IN MEMORY first, then best-effort persist. Returning `next` regardless
+  // of whether the write succeeds is critical: if the config file is temporarily
+  // unwritable, a key-backed install must still get its pinned 'groq' this session
+  // rather than silently falling back to the new 'local' default (which would break
+  // its working cloud dictation). A failed write just means the (idempotent) pin
+  // re-runs on the next launch — harmless.
+  const next: HarnessConfig = { ...merged, freeflowProvider: provider };
+  try {
+    persistConfig(next);
+  } catch {
+    /* unwritable config — keep the in-memory resolution; retry persist next launch */
+  }
+  return next;
+}
+
 export function readConfig(): HarnessConfig {
   const p = configPath();
   // No file yet = a first run with nothing to migrate; the defaults ARE the
@@ -574,7 +843,13 @@ export function readConfig(): HarnessConfig {
   try {
     const raw = readFileSync(p, 'utf8');
     const parsed = JSON.parse(raw);
-    return migrateTriggersV1(withTriggerDefaults({ ...DEFAULTS, ...parsed }));
+    // Capture "was freeflowProvider actually on disk?" from the RAW object, before
+    // the DEFAULTS merge papers over the distinction (see migrateFreeflowProviderV1).
+    const rawHadProvider =
+      parsed && typeof parsed === 'object'
+      && (parsed as Record<string, unknown>).freeflowProvider !== undefined;
+    const merged = migrateTriggersV1(withTriggerDefaults({ ...DEFAULTS, ...parsed }));
+    return migrateFreeflowProviderV1(merged, rawHadProvider);
   } catch {
     return withTriggerDefaults({ ...DEFAULTS });
   }
@@ -635,25 +910,40 @@ export interface RoleHint {
   isGod?: boolean;
   role?: string;
   capabilities?: string[];
+  /** Org rank (orchestrator/manager/worker). When set, it drives the tier default
+   *  ahead of the free-text role/capability keyword sniff. */
+  orgRole?: 'orchestrator' | 'manager' | 'worker';
+  /** Explicit per-agent model override — always wins when set. */
+  model?: string;
 }
 
-/** Default model for an agent given its role (Lane A #6.4): Opus for the god,
- *  Haiku for narrow helpers (triage / routing / verification / formatting),
- *  Sonnet for general workers. Returns a model id (matching AGENT_MODELS) or
- *  undefined to fall back to the CLI default. This is only a DEFAULT — an
- *  explicit per-agent model selection always wins. */
+/** Default model for an agent (precedence, per Codex plan office-ux-4411):
+ *    1. explicit per-agent `model` override — always wins;
+ *    2. `orgRole` tier default (orchestrator→god model, manager→worker model,
+ *       worker→helper if the role text is a narrow helper else worker model);
+ *    3. legacy free-text role/capability keyword sniff (back-compat when orgRole
+ *       is unset);
+ *  else the provider default (undefined). Returns a model id (matching
+ *  AGENT_MODELS) or undefined to fall back to the CLI default. */
 export function modelForRole(
   meta: RoleHint,
   config?: Pick<HarnessConfig, 'godProvider' | 'godModel'>
 ): string | undefined {
-  if (meta.isGod) {
+  // 1. Explicit per-agent override always wins (non-god; god uses godModel).
+  if (!meta.isGod && meta.model && meta.model.trim()) return meta.model.trim();
+  if (meta.isGod || meta.orgRole === 'orchestrator') {
     // GOD engine is selectable: an explicit godModel wins, else the chosen
     // provider's recommended orchestrator model, else the legacy Opus default.
     const preset = providerPreset(config?.godProvider ?? 'claude');
     return config?.godModel ?? preset.recommendedOrchestratorModel ?? MODEL_GOD;
   }
   const hay = `${meta.role ?? ''} ${(meta.capabilities ?? []).join(' ')}`.toLowerCase();
-  if (/\b(triage|rout|verif|lint|format|summar|classif|label)/.test(hay)) return MODEL_HELPER;
+  const isHelperText = /\b(triage|rout|verif|lint|format|summar|classif|label)/.test(hay);
+  // 2. orgRole tier default.
+  if (meta.orgRole === 'manager') return MODEL_WORKER;      // managers run the general model
+  if (meta.orgRole === 'worker') return isHelperText ? MODEL_HELPER : MODEL_WORKER;
+  // 3. Legacy keyword sniff (orgRole unset).
+  if (isHelperText) return MODEL_HELPER;
   return MODEL_WORKER;
 }
 

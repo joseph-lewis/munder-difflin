@@ -28,6 +28,8 @@ import { TaskDetailOverlay } from '@/components/TaskDetailOverlay';
 import { FullscreenFileEditor } from '@/components/FullscreenFileEditor';
 import { IdePanel } from '@/ide/IdePanel';
 import { useHoldOptionToTalk } from '@/freeflow/holdOption';
+import { CommandPalette } from '@/command/CommandPalette';
+import { pushOverlay, popOverlay } from '@/command/overlayRegistry';
 import brandLogo from '@brand/logo.png?url';
 
 // Injected at build time from package.json (see electron.vite.config.ts).
@@ -98,6 +100,12 @@ export function App() {
       // show the voice button disabled-with-tooltip when Free Flow is on but no
       // Groq key is set (Settings keeps this in sync on save).
       useStore.getState().setHasGroqKey(!!c.groqApiKey);
+      // Provider-agnostic Free Flow readiness (Groq key present, OR local
+      // whisper+ffmpeg on PATH) so the mic button + hold-Option gate consistently.
+      // A separate cheap IPC because local availability needs a PATH probe in main.
+      window.cth.freeflowStatus().then((s) => {
+        if (!cancelled) useStore.getState().setFreeflowAvailable(!!s.available);
+      }).catch(() => { /* leave default false */ });
       // Mirror the active office theme so OfficeFloor renders it (gated on the
       // tvShowOffices flag; off = always the office). Settings keeps this synced.
       useStore.getState().setOfficeTheme(c.tvShowOffices ? (c.officeTheme ?? 'office') : 'office');
@@ -120,6 +128,21 @@ export function App() {
     });
     return () => { cancelled = true; };
   }, []);
+
+  // Announce the App-local blocking modals (Settings, quit warning) to the
+  // overlay registry so the ⌘K palette won't stack on top of them. Store-driven
+  // overlays (Add Agent, task detail) are read from the store directly by the
+  // palette, so only these two need registering here.
+  useEffect(() => {
+    if (!settingsOpen) return;
+    pushOverlay('settings');
+    return () => popOverlay('settings');
+  }, [settingsOpen]);
+  useEffect(() => {
+    if (!quitWarn) return;
+    pushOverlay('quit');
+    return () => popOverlay('quit');
+  }, [quitWarn]);
 
   // Free Flow entry point B — hold-Option (⌥) to talk. In-renderer push-to-talk
   // for whichever agent the user is viewing; gated on the flag, terminal-safe
@@ -469,6 +492,9 @@ export function App() {
       {fullscreenFilePath && <FullscreenFileEditor />}
       {ideOpen && <IdePanel />}
       <TaskDetailOverlay />
+      {/* Global ⌘K / Ctrl+K command palette. Self-manages its open state and
+          renders null until invoked; navigation + reversible actions only. */}
+      <CommandPalette />
     </div>
   );
 }

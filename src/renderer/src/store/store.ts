@@ -87,6 +87,15 @@ export interface Agent {
    *  (in the store's `archivedAgents` list + the hive registry) but flagged and
    *  kept off the floor; only live-PTY agents are 'active'. */
   archived?: boolean;
+  /** Org rank (orchestrator/manager/worker) — drives the role badge + escalation +
+   *  pull-work eligibility. Absent ⇒ orchestrator for the god, else worker. */
+  orgRole?: 'orchestrator' | 'manager' | 'worker';
+  /** Escalation fallback target (agent id) when no project manager resolves a block. */
+  reportsTo?: string | null;
+  /** Stable project ids this agent belongs to / may pull work from. */
+  projects?: string[];
+  /** Cross-project floater: a worker may pull eligible cards from ANY project. */
+  canWorkAnyProject?: boolean;
   /** Hive protocol to TYPE into this agent's TUI as its first turn, set at spawn
    *  for `seedDelivery:'type-into-tui'` providers (Crush) whose bare TUI rejects a
    *  positional seed. useHive types it once after boot-grace then clears it.
@@ -217,6 +226,13 @@ interface State {
    *  by Settings on save. */
   hasGroqKey: boolean;
   setHasGroqKey: (has: boolean) => void;
+  /** Whether Free Flow can transcribe RIGHT NOW under the active provider: a Groq
+   *  key is present ('groq'), or local whisper+ffmpeg are on PATH ('local').
+   *  Provider-agnostic readiness so BOTH the composer mic button and the
+   *  hold-Option gesture enable/disable consistently. Hydrated from
+   *  window.cth.freeflowStatus() by App on load and by Settings on save. */
+  freeflowAvailable: boolean;
+  setFreeflowAvailable: (on: boolean) => void;
   /** Mirror of BYOK OpenAI key presence (boolean only — the key lives in the main
    *  secret broker, never the store). Gates the Realtime Michael voice toggle the
    *  way hasGroqKey gates the Free Flow mic. Set by App on load via
@@ -706,6 +722,8 @@ export const useStore = create<State>((set) => ({
   setFreeflowEnabled: (on) => set({ freeflowEnabled: on }),
   hasGroqKey: false,
   setHasGroqKey: (has) => set({ hasGroqKey: has }),
+  freeflowAvailable: false,
+  setFreeflowAvailable: (on) => set({ freeflowAvailable: on }),
   hasOpenAiKey: false,
   setHasOpenAiKey: (has) => set({ hasOpenAiKey: has }),
   officeTheme: 'office',

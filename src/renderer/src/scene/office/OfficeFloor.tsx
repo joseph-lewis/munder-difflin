@@ -71,6 +71,10 @@ interface Runtime {
   run?: CoffeeRun;
   /** When the current busy stretch (working/thinking/compacting) began. */
   busySince?: number;
+  /** Set while this avatar is gathered in the boardroom for a live meeting
+   *  recording. Like `brk`, the meeting director owns the avatar while set:
+   *  applyState yields idle/success refreshes to it and only real work reclaims. */
+  meeting?: { seatDir: Facing; scribe: boolean };
 }
 
 /** Only a busy stretch at least this long earns a cheer on finishing. Short
@@ -1435,6 +1439,17 @@ export function OfficeFloor() {
           }
           releaseBreak(rt);
         }
+        // While gathered in the boardroom for a live recording, the meeting
+        // director owns the avatar: idle/success refreshes leave it seated at the
+        // table. Real work (working/thinking/blocked/…) pulls it out of the
+        // meeting and back to its desk/door via the normal path below.
+        if (rt.meeting) {
+          if (agent.status === 'idle' || agent.status === 'success') {
+            c.setStatusGlyph(agent.status === 'success' ? 'success' : 'none');
+            return;
+          }
+          releaseFromMeeting(rt);
+        }
         // Same for an idle errand (watering, window, fridge…): idle refreshes
         // leave it alone, real work cancels it and the agent heads to its desk.
         if (rt.err) {
@@ -1574,6 +1589,150 @@ export function OfficeFloor() {
         envelopes.push(env);
       };
 
+      // ─── Meeting director: gather in the boardroom while recording ─────────
+      // When the Meeting Recorder starts capturing, the office "gathers to watch":
+      // idle/available agents walk into the boardroom zone and sit around the
+      // table, a pulsing REC badge lights over the room, and one agent is the
+      // scribe (notepad thought). When recording stops/cancels/fails, everyone
+      // disperses back to their desks. Mirrors the café-break director: while
+      // rt.meeting is set the director owns the avatar (see applyState guard);
+      // real work still reclaims an agent mid-meeting. Never moves the god
+      // (Michael) off his post — he "chairs" from his desk.
+      const boardroom = mapRenderer.getZone('boardroom');
+      // Walkable tiles inside the boardroom, sorted for stable, table-hugging seating.
+      const meetingTiles: Tile[] = [];
+      if (boardroom) {
+        for (let ty = boardroom.y; ty < boardroom.y + boardroom.height; ty++) {
+          for (let tx = boardroom.x; tx < boardroom.x + boardroom.width; tx++) {
+            if (mapRenderer.isWalkable(tx, ty)) meetingTiles.push({ x: tx, y: ty });
+          }
+        }
+      }
+      // Face the table: pick the vertical half of the room the seat sits in.
+      const meetingFacing = (t: Tile): Facing => {
+        if (!boardroom) return 'down';
+        const mid = boardroom.y + boardroom.height / 2;
+        return t.y < mid ? 'down' : 'up';
+      };
+      let meetingActive = false;
+      // A pulsing "REC ●" badge over the boardroom (floor-level Graphics, same
+      // technique as the calendar/clock props). Created lazily, shown while active.
+      let recBadge: Graphics | null = null;
+      const ensureRecBadge = (): Graphics => {
+        if (recBadge) return recBadge;
+        const g = new Graphics();
+        g.eventMode = 'none';
+        // Anchor near the top edge of the boardroom, centered.
+        const bx = boardroom ? (boardroom.x + boardroom.width / 2) : 13;
+        const by = boardroom ? boardroom.y : 3;
+        g.position.set(bx * ts0, (by * ts0) - 10);
+        g.zIndex = 100000; // always above avatars/props
+        charLayer.addChild(g);
+        recBadge = g;
+        return g;
+      };
+      const drawRecBadge = (t: number): void => {
+        if (!recBadge) return;
+        recBadge.clear();
+        if (!meetingActive) return;
+        const pulse = 0.55 + 0.45 * Math.abs(Math.sin(t * 2.2));
+        // little dark pill with a pulsing red dot + REC text-block (drawn as bars)
+        recBadge.roundRect(-16, -6, 32, 12, 3).fill({ color: 0x1c1c22, alpha: 0.85 });
+        recBadge.circle(-9, 0, 2.4).fill({ color: 0xe23b3b, alpha: pulse });
+        // "REC" as 3 tiny glyph bars (keeps us font-free on the pixi layer)
+        recBadge.rect(-4, -3, 2, 6).fill(0xffffff);
+        recBadge.rect(0, -3, 2, 6).fill(0xffffff);
+        recBadge.rect(4, -3, 2, 6).fill(0xffffff);
+      };
+
+      const startMeetingGather = (noteTakerIds?: string[]): void => {
+        if (meetingActive) return;
+        meetingActive = true;
+        ensureRecBadge();
+        if (meetingTiles.length === 0) return; // no boardroom in this map — badge only
+        // Shared "don't interrupt real work" predicate — used for BOTH the roster-aware
+        // and the fallback path so a busy/erranding/broken agent is never yanked into
+        // the boardroom.
+        const isAvailable = (id: string, rt: Runtime): boolean => {
+          const agent = agentById(id);
+          if (!agent || agent.isGod) return false;
+          if (rt.brk || rt.err || rt.run) return false;
+          const busy = agent.status === 'working' || agent.status === 'thinking' || agent.status === 'compacting' || agent.status === 'blocked';
+          return !busy;
+        };
+        // Roster-aware attendance: an EXPLICIT (possibly empty) note-taker list means
+        // the meeting resolved to a project — gather exactly those relevant agents, in
+        // order (PM first ⇒ PM is scribe). We must distinguish "resolved but nobody
+        // free" (gather nobody — do NOT pull in unrelated agents) from "unresolved"
+        // (undefined list ⇒ fall back to whoever's idle).
+        const resolved = Array.isArray(noteTakerIds);
+        const free: Runtime[] = [];
+        if (resolved) {
+          for (const id of noteTakerIds as string[]) {
+            const rt = runtimes.get(id);
+            if (!rt || !isAvailable(id, rt)) continue;
+            free.push(rt);
+          }
+          // resolved-but-empty ⇒ intentionally gather nobody (badge only).
+        } else {
+          for (const [id, rt] of runtimes) {
+            if (!isAvailable(id, rt)) continue;
+            free.push(rt);
+          }
+        }
+        // Seat them around the table (first attendee = scribe, gets the notepad).
+        const seats = meetingTiles.slice(0, Math.min(free.length, meetingTiles.length));
+        free.slice(0, seats.length).forEach((rt, i) => {
+          const seat = seats[i];
+          const dir = meetingFacing(seat);
+          const scribe = i === 0;
+          rt.meeting = { seatDir: dir, scribe };
+          rt.character.setStatusGlyph('none');
+          rt.character.walkToAndThen(seat, () => {
+            if (!rt.meeting) return; // released mid-walk
+            rt.character.sitInPlace(dir);
+            rt.character.showThought(scribe ? 'taking minutes 📝' : 'watching the meeting 👀');
+          });
+        });
+      };
+
+      const releaseFromMeeting = (rt: Runtime): void => {
+        rt.meeting = undefined;
+        rt.character.hideThought();
+        // Send them home; applyState(force) right after will re-seat/idle correctly.
+        rt.character.walkToTile(rt.character.getDeskTile());
+      };
+
+      const endMeetingGather = (): void => {
+        if (!meetingActive) return;
+        meetingActive = false;
+        for (const [id, rt] of runtimes) {
+          if (!rt.meeting) continue;
+          releaseFromMeeting(rt);
+          const agent = agentById(id);
+          if (agent) applyState(agent, rt, true);
+        }
+      };
+
+      // Subscribe to meeting recorder lifecycle. Guarded like onHiveMessage so a
+      // stale preload bridge degrades gracefully. Seed from current status so a
+      // reload MID-recording re-gathers.
+      const offMeeting = window.cth.onMeetingEvent
+        ? window.cth.onMeetingEvent(({ event, payload }) => {
+            if (event === 'recording-started') {
+              const ids = (payload as { noteTakerIds?: string[] } | undefined)?.noteTakerIds;
+              startMeetingGather(Array.isArray(ids) ? ids : undefined);
+            } else if (event === 'recording-stopped' || event === 'cancelled' || event === 'failed') endMeetingGather();
+          })
+        : () => { /* onMeetingEvent unavailable this session */ };
+      (app as any).__offMeeting = offMeeting;
+      // Re-gather if the floor mounts while a recording is already in progress.
+      try {
+        void window.cth.meetingStatus?.().then((st) => {
+          if (st && st.recording) startMeetingGather();
+        }).catch(() => undefined);
+      } catch { /* status bridge unavailable */ }
+
       // Real path: the main-process router emits one event per routed message.
       // Guarded so a stale preload bridge (e.g. before a dev-server restart adds
       // this method) degrades to "no envelopes" rather than crashing the floor.
@@ -1628,9 +1787,13 @@ export function OfficeFloor() {
         }
       };
 
+      let recClock = 0;
       const onTick = (ticker: Ticker) => {
         const dt = ticker.deltaMS / 1000;
+        recClock += dt;
         camera.update(dt);
+        // Pulse the boardroom REC badge while a recording is active (no-op otherwise).
+        if (recBadge) drawRecBadge(recClock);
         // Thought clouds counter-scale against the camera so their text never
         // renders below 1:1 screen size when the window/world shrinks.
         const zoom = world.scale.x;
@@ -1685,6 +1848,7 @@ export function OfficeFloor() {
         (a as any).__resize?.disconnect?.();
         try { (a as any).__unsub?.(); } catch { /* noop */ }
         try { (a as any).__offMessage?.(); } catch { /* noop */ }
+        try { (a as any).__offMeeting?.(); } catch { /* noop */ }
         try { clearInterval((a as any).__taskBoardPoll); } catch { /* noop */ }
         safeDestroy(a);
       }

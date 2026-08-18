@@ -7,9 +7,12 @@ import { useStore } from '@/store/store';
 
 /** A card on the task kanban. Mirrors HiveTask in the main/preload process —
  *  re-declared locally so the renderer doesn't reach into the preload package
- *  (same convention as store/config.ts). Structurally compatible with
- *  window.cth.hiveWriteTasks. */
+ *  (same convention as store/config.ts). Structurally compatible with the
+ *  targeted task IPCs (hiveMoveTask / hiveDeleteTask / hiveInsertTask). */
 export interface HumanQA {
+  /** Stable entry id (present on main-minted entries); the resolve IPC targets it.
+   *  Legacy/god-written entries lack it and are matched on {q, askedAt}. */
+  qaId?: string;
   q: string;
   a?: string;
   askedAt?: string;
@@ -18,6 +21,33 @@ export interface HumanQA {
    *  answering — the question stays on the card (history is preserved) but
    *  openQuestion() stops returning it, so the card leaves ASK ME. */
   dismissedAt?: string;
+}
+
+/** Per-task review-gate record (mirrors main's TaskReview). The renderer treats
+ *  it as an OPAQUE passthrough — it never mutates it, only reads `state` for the
+ *  badge. (Renderer edits now go through targeted single-card IPCs in main, so the
+ *  gate can no longer be erased by a human kanban edit.) */
+export interface TaskReview {
+  required?: boolean;
+  state?: 'awaiting' | 'pending' | 'pass' | 'fail' | 'blocked' | 'skipped';
+  reviewerId?: string;
+  findings?: string;
+  classification?: string;
+  fixRounds?: number;
+  /** Deterministic verification-bookend outcome (mirrors main's TaskReview.verification).
+   *  OPAQUE passthrough — the renderer never mutates it; parseTasks preserves it so the
+   *  durable record (and any future badge) survives a human kanban edit. */
+  verification?: {
+    outcome?: 'tests-green+clean' | 'tests-fail' | 'dirty-worktree' | 'no-test-command' | 'infra-error';
+    reason?: string;
+    headSha?: string;
+    commandHash?: string;
+    exitCode?: number;
+    durationMs?: number;
+    outputTail?: string;
+    outputTruncated?: boolean;
+    at?: number;
+  };
 }
 
 export interface HiveTask {
@@ -32,6 +62,30 @@ export interface HiveTask {
   /** First-class human feedback: the god appends {q} when a card needs the
    *  human; the ASK ME view fills in {a}. Full history stays on the card. */
   humanQA?: HumanQA[];
+  // ─── Opaque passthrough fields (main-owned; renderer never mutates) ─────────
+  // `rev` is read back and passed as expectRev on the targeted move/delete IPCs.
+  // review/projectId/lease are the org model + gate. parseTasks preserves them.
+  review?: TaskReview;
+  projectId?: string;
+  rev?: number;
+  lease?: { agentId: string; at: number; until: number } | null;
+  source?: { kind: string; ref?: string };
+  due?: string;
+  rawOwner?: string;
+  result?: string;
+  slack?: { channel: string; thread_ts: string };
+  webhook?: { tokenHash: string };
+}
+
+/** Whether a card counts as an ACCEPTED completion (mirrors main's isAcceptedDone).
+ *  A gated card (review.required) is accepted only when its review passed/was
+ *  skipped; an ungated card is accepted purely on status:'done'. Used by the UI to
+ *  show "done, pending review" distinctly from "done, accepted". */
+export function isAcceptedDone(t: Pick<HiveTask, 'status' | 'review'>): boolean {
+  if (t.status !== 'done') return false;
+  const r = t.review;
+  if (!r || !r.required) return true;
+  return r.state === 'pass' || r.state === 'skipped';
 }
 
 /** The card's currently open question for the human, if any. An entry the human
@@ -105,7 +159,21 @@ export function parseTasks(raw: unknown): HiveTask[] {
             // resurface on the next poll (openQuestion would see it as open).
             dismissedAt: typeof e.dismissedAt === 'string' ? e.dismissedAt : undefined
           }))
-        : undefined
+        : undefined,
+      // OPAQUE passthrough — carry main-owned fields verbatim (rev drives the
+      // optimistic-concurrency checks on the targeted move/delete IPCs; review/lease/
+      // projectId are the org model + review gate). We do not validate their shape;
+      // main is the single writer.
+      review: (t.review && typeof t.review === 'object') ? (t.review as HiveTask['review']) : undefined,
+      projectId: typeof t.projectId === 'string' ? t.projectId : undefined,
+      rev: typeof t.rev === 'number' ? t.rev : undefined,
+      lease: (t.lease && typeof t.lease === 'object') ? (t.lease as HiveTask['lease']) : (t.lease === null ? null : undefined),
+      source: (t.source && typeof t.source === 'object') ? (t.source as HiveTask['source']) : undefined,
+      due: typeof t.due === 'string' ? t.due : undefined,
+      rawOwner: typeof t.rawOwner === 'string' ? t.rawOwner : undefined,
+      result: typeof t.result === 'string' ? t.result : undefined,
+      slack: (t.slack && typeof t.slack === 'object') ? (t.slack as HiveTask['slack']) : undefined,
+      webhook: (t.webhook && typeof t.webhook === 'object') ? (t.webhook as HiveTask['webhook']) : undefined
     }));
 }
 
@@ -134,14 +202,19 @@ export function TasksKanban() {
   // Operates on the RAW ledger (not the display-parsed state, which drops fields
   // like notes/conversation) so dismissing one card never strips the others.
   const dismissTask = useCallback(async (id: string) => {
+    // Read the card's current rev so the delete is optimistic-concurrency checked in
+    // MAIN (a stale board can't delete a card that changed under it). Then optimistic
+    // remove; on a conflict/failure the next poll re-syncs the true ledger.
+    // A legacy card (god-hand-written) may have no `rev`; treat that as 0 so the
+    // CAS is still enforced (undefined would OMIT the check and let a stale board
+    // delete a card that changed under it).
+    const rev = tasks.find((t) => t.id === id)?.rev ?? 0;
     setTasks((prev) => prev.filter((t) => t.id !== id)); // optimistic
     try {
-      const raw = (await window.cth.hiveTasks()) as { tasks?: unknown[] };
-      const arr = Array.isArray(raw?.tasks) ? raw.tasks : [];
-      const next = arr.filter((t) => !(t && typeof t === 'object' && (t as { id?: unknown }).id === id));
-      await window.cth.hiveWriteTasks(next as HiveTask[]);
-    } catch { /* keep last good; the next poll re-syncs from disk */ }
-  }, []);
+      const res = await window.cth.hiveDeleteTask(id, rev);
+      if (!res.ok) void refresh(); // stale-rev / missing → resync so the user sees truth
+    } catch { void refresh(); }
+  }, [tasks, refresh]);
 
   useEffect(() => {
     refresh();

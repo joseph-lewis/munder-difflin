@@ -228,26 +228,53 @@ export async function mainRepoRoot(cwd: string): Promise<string | null> {
   return stripped || gitDir;
 }
 
-/** Derive a safe `agent/<id>` branch name from a worktree path's basename. */
+/** Derive a safe `agent/<id>` branch name from a worktree path's basename.
+ *  LEGACY fallback: used only when the caller does not pass an explicit branch
+ *  (new code passes a main-generated, validated `agent/<owner>/<task>`). */
 function agentBranchFor(wtPath: string): string {
   const base = wtPath.split(/[\\/]/).filter(Boolean).pop() ?? 'agent';
   const slug = base.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'agent';
   return `agent/${slug}`;
 }
 
-/** Provision an isolated git worktree for an agent at `wtPath`, branching off
- *  `baseBranch`. Tries to create a fresh `agent/<id>` branch first; if that
- *  branch already exists, falls back to checking out `baseBranch` directly. */
+/** Provision an isolated git worktree for an agent at `wtPath`, on the agent's
+ *  OWN branch `agent/<id>` (branched off `baseBranch` the first time).
+ *
+ *  FAIL-CLOSED (security): an agent's worktree must land on its OWN branch and
+ *  NEVER on `baseBranch` (main). The previous behaviour fell back to checking
+ *  out `baseBranch` directly when the `agent/<id>` branch already existed — that
+ *  put the agent's cwd ON the protected branch, so a `git push` there targeted
+ *  main. We now:
+ *   1) try to create the fresh `agent/<id>` branch off base (first spawn);
+ *   2) on "branch already exists" (respawn), RE-ATTACH the worktree to that same
+ *      existing `agent/<id>` branch — not base;
+ *   3) if neither works, FAIL (never silently check out base).
+ *  The caller must treat `ok:false` as "do not spawn in this cwd" (no shared-cwd
+ *  fallback) so an agent is never dropped into the shared checkout on main. */
 export async function addWorktree(
-  cwd: string, wtPath: string, baseBranch: string
-): Promise<{ ok: boolean; error?: string }> {
-  const branch = agentBranchFor(wtPath);
+  cwd: string, wtPath: string, baseBranch: string, explicitBranch?: string
+): Promise<{ ok: boolean; error?: string; branch?: string }> {
+  // Prefer a caller-supplied, already-validated `agent/<owner>/<task>` name;
+  // fall back to the path-derived legacy name only when none is given.
+  const branch = explicitBranch && /^agent\/[A-Za-z0-9._/-]+$/.test(explicitBranch)
+    ? explicitBranch
+    : agentBranchFor(wtPath);
   const fresh = await runGit(cwd, ['worktree', 'add', wtPath, '-b', branch, baseBranch]);
-  if (fresh.ok) return { ok: true };
-  // Branch likely already exists (or the path is taken) — retry without -b.
-  const fallback = await runGit(cwd, ['worktree', 'add', wtPath, baseBranch]);
-  if (fallback.ok) return { ok: true };
-  return { ok: false, error: fallback.error };
+  if (fresh.ok) return { ok: true, branch };
+  // Fresh -b failed. The safe reason is "the agent/<id> branch already exists"
+  // (a respawn): re-attach the worktree to that SAME branch. We deliberately do
+  // NOT pass baseBranch here — checking out the agent's own existing branch is
+  // correct on respawn and keeps the agent off main.
+  const branchExists = await runGit(cwd, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]);
+  if (branchExists.ok) {
+    const reattach = await runGit(cwd, ['worktree', 'add', wtPath, branch]);
+    if (reattach.ok) return { ok: true, branch };
+    return { ok: false, error: `worktree re-attach to ${branch} failed: ${reattach.error || 'unknown'}` };
+  }
+  // The branch does NOT already exist, so the -b failure was something else
+  // (path taken, dirty index, git error). Fail closed — never fall back to
+  // checking out baseBranch, which would land the agent on the protected branch.
+  return { ok: false, error: `worktree add for ${branch} failed (not a pre-existing-branch case): ${fresh.error || 'unknown'}` };
 }
 
 /** Best-effort removal of an agent's worktree. Forced so a dirty tree doesn't

@@ -1,15 +1,20 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, powerMonitor, powerSaveBlocker, screen, shell, Notification } from 'electron';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import {
   rmSync, existsSync, readFileSync, readdirSync, statSync, cpSync, writeFileSync,
   unlinkSync, mkdirSync, renameSync, createWriteStream, copyFileSync, lstatSync,
-  readlinkSync, symlinkSync
+  readlinkSync, symlinkSync, appendFileSync
 } from 'node:fs';
 import { randomBytes, createHash, timingSafeEqual } from 'node:crypto';
 import { join, resolve, sep, basename, dirname } from 'node:path';
 import { request as httpsRequest } from 'node:https';
-import { PtyManager, type SpawnOptions } from './pty';
-import { resolveCommand as resolveCliCommand } from './shellEnv';
+import { PtyManager, type SpawnOptions, getLastCredSuppressed } from './pty';
+import { hardKillTree } from './procKill';
+import { applyAgentCredGuard } from './agentEnvGuard';
+import { GitContextRegistry, agentBranchName } from './gitContext';
+import { GitBroker } from './gitBroker';
+import { TaskBroker } from './taskBroker';
+import { resolveCommand as resolveCliCommand, userShellPath } from './shellEnv';
 import { initAutoUpdater } from './updater';
 import { RealtimeFloorWatcher } from './realtimeFloorWatcher';
 import {
@@ -22,16 +27,26 @@ import {
   addWorktree, removeWorktree, worktreeHasUnintegratedWork, worktreeIsGcSafe,
   getLogGraph, getCommitFiles, getFileAtRev, compareRefs, listWorktrees, checkoutRef
 } from './git';
-import { HiveManager, type AgentMeta, type HiveMessage, type HiveTask } from './hive';
+import { HiveManager, isAcceptedDone, type AgentMeta, type HiveMessage, type HiveTask } from './hive';
 import { HookServer } from './hooks';
-import { CircuitBreaker, type BreakerInput } from './breaker';
+import { CircuitBreaker, type BreakerInput, type RepoProgress } from './breaker';
+import { ProgressTracker, toolAttemptsRepoMutation } from './progressFingerprint';
 import type { UsageProvider } from './usage';
 import { MemoryManager } from './memory';
 import { KnowledgeManager } from './knowledge';
+import { MeetingManager } from './meeting';
+import type { MeetingSettings } from './meeting/types';
+import { analyzeMeeting, ALL_ANGLES, type AngleAssignment } from './meeting/analyze';
+import { crossReference, codebaseSource, mempalaceSource } from './meeting/crossref';
+import { jiraSource, type JiraRecordLite } from './meeting/jira';
+import { gmailSource, outlookSource, type EmailRecordLite } from './meeting/email';
+import { appleNotesSource } from './meeting/appleNotes';
+import { fileMemoryAngles } from './meeting/memory';
+import { resolveOwner, resolveMeetingProject, type ResolvableAgent, type ResolvableProject } from './meeting/resolve';
 import { MemoryReflector, type ReflectSettings } from './reflect';
 import { PersistStore } from './db';
 import { readAgentUsage, readContextTokens, seedSessionTranscript, resolveSessionCwd } from './transcript';
-import { listIssues, listCIRuns } from './github';
+import { listCIRuns } from './github';
 import { SlackWebhookServer, SlackReplyServer, postSlackReply, type SlackEventFile } from './slack';
 import {
   WebhookServer,
@@ -47,6 +62,7 @@ import {
   appendTriggerHistory, clearTriggerHistory, listTriggerHistory, updateTriggerHistory
 } from './triggerHistory';
 import { transcribeWithGroq, DEFAULT_GROQ_MODEL } from './freeflow';
+import { Transcriber, type WhisperModel } from './meeting/transcribe';
 import { registerRealtimeIpc } from './realtime';
 import { registerRealtimeActionIpc } from './realtimeActions';
 import { initCompletionWatcher } from './realtimeCompletionWatcher';
@@ -56,6 +72,9 @@ import { analytics } from './analytics';
 import { IntegrationBroker } from './integrationBroker';
 import * as integrations from './integrations';
 import { validateBaseUrl, buildAuthHeaders, resolveUpstreamUrl, secretRefFor, INTEGRATION_TEMPLATES } from '../shared/integrations';
+import * as mcpImport from './mcpImport';
+import { userMcpSecretRef } from '../shared/userMcp';
+import * as projects from './projects';
 import { RosterStore } from './roster';
 import { ControlRegistry } from './control';
 import { fetchHireManifest, readHireManifestFile } from './hire';
@@ -67,8 +86,11 @@ import {
   nonInteractiveEnvForProvider,
   providerPreset,
   installInfoForProvider,
+  canReceiveInbox,
   type AgentProvider
 } from '../shared/agentProvider';
+import { ReviewGateController, effectivePolicy, classifyVerification, verificationDisposition, commandHashOf, type GateTask, type DiffSnapshot, type GateProjectConfig } from './reviewGate';
+import { runVerification, recheckWorktreeClean } from './verifyRunner';
 import { buildMissingCliScript, chooseInstallRung } from './cliInstall';
 import { detectNodeVersion, nodeIsUsable, resolveNodeInstaller } from './nodeInstall';
 import {
@@ -171,11 +193,25 @@ async function enableCodexRemoteForSpawn(
     }
 
     const socket = join(alias, CODEX_REMOTE_SOCKET_RELATIVE);
-    const env: NodeJS.ProcessEnv = {
+    let env: NodeJS.ProcessEnv = {
       ...process.env,
       ...(opts.env ?? {}),
       CODEX_HOME: alias
     };
+    // Apply the same GitHub credential suppression as the agent PTY: the codex
+    // remote daemon is an agent-associated subprocess and would otherwise inherit
+    // the user's live GH_TOKEN/SSH_AUTH_SOCK/etc. HOME (and CODEX_HOME, set above)
+    // are preserved so provider auth still works. (Codex-review follow-up.)
+    const daemonHive = opts.env?.HIVE_ROOT;
+    if (daemonHive) {
+      try {
+        env = applyAgentCredGuard(env, daemonHive, agentId, opts.env?.AGENT_NAME).env;
+        env.CODEX_HOME = alias; // guard doesn't touch CODEX_HOME, but be explicit
+      } catch (e) {
+        console.error('[codex-remote] cred guard failed; minimal scrub:', e);
+        for (const k of ['GH_TOKEN', 'GITHUB_TOKEN', 'SSH_AUTH_SOCK', 'GIT_ASKPASS', 'SSH_ASKPASS', 'GIT_SSH_COMMAND']) delete env[k];
+      }
+    }
     // shellEnv's resolver mirrors PtyManager's (which is private + returns
     // {path, found}); the daemon just needs the best executable path.
     const executable = resolveCliCommand(opts.command);
@@ -213,6 +249,11 @@ async function enableCodexRemoteForSpawn(
 /** Live PTY id → its hive agent id, recorded at spawn. The pty:kill handler only
  *  gets the PTY id, so this lets a closed tab archive the right registry agent. */
 const ptyToAgent = new Map<string, string>();
+/** PTY id → the approval runtime id it committed at spawn. Lets teardown clear
+ *  the gate ONLY when this exact PTY still owns the agent's current runtime, so a
+ *  stale PTY A exiting can't erase a newer PTY B's live gate for the same agent
+ *  id (Codex R2 P1-4 ABA). */
+const ptyToRuntime = new Map<string, string>();
 /** PTY id → the spawn it should auto restart-and-continue into once a first-time
  *  CLI install finishes. The missing-CLI short-circuit runs the engine's installer
  *  in this PTY; when it exits cleanly the exit handler re-runs the SAME spawn (with
@@ -258,15 +299,461 @@ let breakerBeatTimer: ReturnType<typeof setInterval> | null = null;
 // Feed the breaker's api_error-storm trip from Oscar's OTel api_error spans —
 // Jim's one breaker input with no on-branch source (telemetry.onApiError seam).
 telemetry.onApiError((agentId) => breaker.recordError(agentId));
+// Mutation-stall tracker (Homer port): observes worktree fingerprints across
+// breaker beats so a worker that keeps ATTEMPTING repo changes while the tree never
+// moves is caught even when the same-tool / mtime arms miss it. Feeds the breaker's
+// mutation-stall arm via runBreakerBeat.
+const progressTracker = new ProgressTracker();
 // HookServer needs BOTH: Oscar's control registry (HITL pause/gate/steer/halt via
-// hook returns) AND Jim's breaker (feed recordToolUse on each PostToolUse).
-const hookServer = new HookServer(hive, () => liveWebContents(), () => readConfig(), control, breaker);
+// hook returns) AND Jim's breaker (feed recordToolUse on each PostToolUse). It also
+// forwards mutation ATTEMPTS to the tracker (repo-scoped classification below).
+const hookServer = new HookServer(
+  hive, () => liveWebContents(), () => readConfig(), control, breaker,
+  (agentId, toolName, toolInput, cwd, runtimeId) => {
+    // Reject a hook from a STALE runtime (Codex R2 round-2 P2): a delayed PostToolUse
+    // from a torn-down agent must not bump the counter of a NEW agent that reused the
+    // id — that would let a predecessor's activity fabricate a stall (or reset a real
+    // one) on its successor. If the hook is labelled with a runtime, it must match the
+    // agent's LIVE PTY runtime. Unlabelled hooks (no runtime) are accepted (legacy).
+    if (runtimeId !== undefined) {
+      const ptyId = ptyForAgent(agentId);
+      const liveRt = ptyId ? ptyToRuntime.get(ptyId) : undefined;
+      if (liveRt !== undefined && liveRt !== runtimeId) return; // stale runtime → ignore
+    }
+    // Only count as a mutation attempt if it targets THIS agent's worktree. Non-git
+    // cwds are handled at sample time (fingerprint 'not-git' → 'unknown'); here we
+    // just gate on the tool actually being a repo-scoped write. cwd is the agent's
+    // working dir from the hook payload; fall back to the registry cwd if absent.
+    const root = cwd || hive.getAgent(agentId)?.cwd;
+    if (!root) return;
+    if (toolAttemptsRepoMutation(toolName, toolInput, root)) {
+      progressTracker.recordMutationAttempt(agentId, runtimeId);
+    }
+  }
+);
 const memory = new MemoryManager(
   () => readConfig().harnessHome,
   () => { const c = readConfig(); return { enabled: c.semanticMemory !== false, model: c.embeddingModel ?? 'minilm' }; }
 );
 // Enterprise Knowledge Graph — file-backed store + agent CLI (default OFF).
 const knowledge = new KnowledgeManager();
+
+// ─── Meeting recorder (screen + audio capture → transcribe → file → purge) ──
+/** Resolve the compiled Swift capture sidecar. Dev: tools/meeting/MeetingCapture
+ *  in the repo. Packaged: process.resourcesPath (electron-builder extraResources). */
+function meetingSidecarPath(): string {
+  return app.isPackaged
+    ? join(process.resourcesPath, 'MeetingCapture')
+    : join(app.getAppPath(), 'tools', 'meeting', 'MeetingCapture');
+}
+/** Adapt HarnessConfig.meeting → the meeting module's MeetingSettings shape,
+ *  filling defaults so a config without the block still works. */
+function meetingSettings(): MeetingSettings {
+  const m = readConfig().meeting ?? {};
+  const rs = m.requiredSinks ?? {};
+  return {
+    enabled: m.enabled === true,
+    purgeAvAfterFiling: m.purgeAvAfterFiling !== false,
+    purgeGraceMs: typeof m.purgeGraceMs === 'number' ? m.purgeGraceMs : 0,
+    requiredSinks: {
+      obsidian: rs.obsidian === true,
+      todos: rs.todos === true,
+      mempalace: rs.mempalace === true,
+      localDossier: rs.localDossier !== false
+    },
+    whisperModel: m.whisperModel || 'base.en',
+    obsidianVaultPath: m.obsidianVaultPath,
+    obsidianFolder: m.obsidianFolder || 'Meetings',
+    meLabel: m.meLabel || 'Me',
+    processingAgentIds: Array.isArray(m.processingAgentIds) ? m.processingAgentIds : [],
+    // Auto-detect defaults ON: once the recorder is enabled, we want the office to
+    // NOTICE a meeting starting and offer to record it (confirm-first — it only
+    // suggests, never records silently). Explicit `false` still disables it.
+    autoDetect: m.autoDetect !== false
+  };
+}
+/** Resolve the endpoint URL + wire + key for an 'http' analysis angle provider. */
+function resolveHttpProvider(provider: string): { wire: 'openai' | 'anthropic'; url: string; apiKey?: string } | null {
+  const cfg = readConfig();
+  switch (provider) {
+    case 'anthropic':
+      return { wire: 'anthropic', url: 'https://api.anthropic.com/v1/messages', apiKey: integrations.getSecret(providerKeyRef('anthropic')) };
+    case 'openai':
+      return { wire: 'openai', url: 'https://api.openai.com/v1/chat/completions', apiKey: integrations.getSecret(providerKeyRef('openai')) };
+    case 'openrouter':
+      return { wire: 'openai', url: 'https://openrouter.ai/api/v1/chat/completions', apiKey: integrations.getSecret(providerKeyRef('openrouter')) };
+    case 'groq':
+      return { wire: 'openai', url: 'https://api.groq.com/openai/v1/chat/completions', apiKey: integrations.getSecret(providerKeyRef('groq')) };
+    case 'ollama': {
+      const base = (cfg.meeting?.localLlmBaseUrl || 'http://localhost:11434/v1').replace(/\/$/, '');
+      // Local servers usually need no key; send a placeholder so the guard passes.
+      return { wire: 'openai', url: `${base}/chat/completions`, apiKey: 'local' };
+    }
+    default:
+      return null;
+  }
+}
+
+/** Build the per-angle analysis assignments from config. Defaults to running
+ *  every angle on the local Claude Code CLI (no API key needed) when the user
+ *  hasn't customised assignments. */
+function buildAnalysisAssignments(): AngleAssignment[] {
+  const cfg = readConfig();
+  const custom = cfg.meeting?.analysisAngles;
+  const command = buildClaudeCommand();
+  // NOTE: claude-cli angles run in an isolated temp cwd created per-pass inside
+  // analyze.ts (no repo, no MCP, no MemPalace env) because the transcript is
+  // untrusted. We deliberately do NOT hand them the harness home or memory env.
+  const claudeModel = cfg.defaultModel || 'claude-sonnet-4-6';
+  if (!custom || custom.length === 0) {
+    return ALL_ANGLES.map((angle) => ({ angle, backend: 'claude-cli' as const, model: claudeModel, command }));
+  }
+  const out: AngleAssignment[] = [];
+  for (const a of custom) {
+    if (a.backend === 'claude-cli') {
+      out.push({ angle: a.angle, backend: 'claude-cli', model: a.model || claudeModel, command });
+    } else {
+      const p = resolveHttpProvider(a.provider || 'openai');
+      if (!p || !p.apiKey) continue; // skip an http angle with no key rather than fail
+      out.push({ angle: a.angle, backend: 'http', model: a.model, wire: p.wire, url: p.url, apiKey: p.apiKey });
+    }
+  }
+  return out;
+}
+
+/** The base `claude` command the app uses to spawn Claude Code (respects a
+ *  configured custom command / path). Falls back to bare 'claude'. */
+function buildClaudeCommand(): string {
+  return (readConfig().defaultCommand ?? 'claude').trim() || 'claude';
+}
+
+/** Only these local hostnames may receive a full meeting transcript (SSRF guard
+ *  for the 'ollama' provider). No public/LAN hosts — the point of a local model
+ *  is that the transcript never leaves the machine. */
+function isLoopbackBaseUrl(url: string): boolean {
+  try {
+    const u = new URL(url);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    const h = u.hostname.toLowerCase();
+    return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]';
+  } catch { return false; }
+}
+
+/** Schema-allowlist the renderer-editable meeting settings. Rejects unknown
+ *  keys, coerces types, and constrains the SSRF-sensitive `localLlmBaseUrl` to a
+ *  loopback address. Prevents a compromised renderer from redirecting transcript
+ *  egress or injecting arbitrary config through this generic setter. */
+function sanitizeMeetingSettings(
+  patch: Record<string, unknown>
+): { ok: true; value: Record<string, unknown> } | { ok: false; error: string } {
+  const out: Record<string, unknown> = {};
+  const bools = ['enabled', 'autoDetect', 'purgeAvAfterFiling',
+    'crossRefJira', 'crossRefGmail', 'crossRefOutlook', 'crossRefNotes'];
+  for (const k of bools) if (k in patch) out[k] = patch[k] === true;
+  // Integration-record id overrides — slug-shaped, bounded.
+  for (const k of ['jiraIntegrationId', 'gmailIntegrationId', 'outlookIntegrationId']) {
+    if (k in patch) {
+      if (typeof patch[k] !== 'string' || !/^[a-z0-9][a-z0-9-]{0,39}$/.test(patch[k] as string)) return { ok: false, error: `invalid ${k}` };
+      out[k] = patch[k];
+    }
+  }
+  if ('purgeGraceMs' in patch) {
+    const n = Number(patch.purgeGraceMs);
+    if (!Number.isFinite(n) || n < 0 || n > 86_400_000) return { ok: false, error: 'invalid purgeGraceMs' };
+    out.purgeGraceMs = Math.floor(n);
+  }
+  if ('whisperModel' in patch) {
+    const allowed = ['tiny.en', 'base.en', 'small.en', 'medium.en', 'large-v3', 'tiny', 'base', 'small', 'medium'];
+    if (typeof patch.whisperModel !== 'string' || !allowed.includes(patch.whisperModel)) return { ok: false, error: 'invalid whisperModel' };
+    out.whisperModel = patch.whisperModel;
+  }
+  for (const k of ['meLabel', 'obsidianFolder']) {
+    if (k in patch) {
+      if (typeof patch[k] !== 'string' || (patch[k] as string).length > 120) return { ok: false, error: `invalid ${k}` };
+      out[k] = patch[k];
+    }
+  }
+  if ('requiredSinks' in patch && patch.requiredSinks && typeof patch.requiredSinks === 'object') {
+    const rs = patch.requiredSinks as Record<string, unknown>;
+    out.requiredSinks = {
+      obsidian: rs.obsidian === true, todos: rs.todos === true,
+      mempalace: rs.mempalace === true, localDossier: rs.localDossier !== false
+    };
+  }
+  if ('crossRefRepoPaths' in patch) {
+    if (!Array.isArray(patch.crossRefRepoPaths)) return { ok: false, error: 'invalid crossRefRepoPaths' };
+    out.crossRefRepoPaths = patch.crossRefRepoPaths.filter((x): x is string => typeof x === 'string').slice(0, 50);
+  }
+  if ('localLlmBaseUrl' in patch) {
+    const u = patch.localLlmBaseUrl;
+    if (typeof u !== 'string' || !isLoopbackBaseUrl(u)) return { ok: false, error: 'localLlmBaseUrl must be a loopback (localhost/127.0.0.1) URL' };
+    out.localLlmBaseUrl = u;
+  }
+  if ('analysisAngles' in patch) {
+    if (!Array.isArray(patch.analysisAngles)) return { ok: false, error: 'invalid analysisAngles' };
+    const angles = new Set(['summary', 'action-items', 'decisions', 'risks', 'follow-ups', 'knowledge']);
+    const backends = new Set(['claude-cli', 'http']);
+    const providers = new Set(['openai', 'anthropic', 'openrouter', 'groq', 'ollama']);
+    const clean: Array<Record<string, unknown>> = [];
+    for (const a of patch.analysisAngles) {
+      if (!a || typeof a !== 'object') return { ok: false, error: 'invalid angle entry' };
+      const e = a as Record<string, unknown>;
+      if (!angles.has(String(e.angle)) || !backends.has(String(e.backend))) return { ok: false, error: 'invalid angle/backend' };
+      if (typeof e.model !== 'string' || e.model.length > 120) return { ok: false, error: 'invalid angle model' };
+      if (e.backend === 'http' && !providers.has(String(e.provider))) return { ok: false, error: 'invalid angle provider' };
+      clean.push({ angle: e.angle, backend: e.backend, model: e.model, provider: e.provider });
+    }
+    out.analysisAngles = clean;
+  }
+  // processingAgentIds (hive roster ids) — string array, bounded.
+  if ('processingAgentIds' in patch) {
+    if (!Array.isArray(patch.processingAgentIds)) return { ok: false, error: 'invalid processingAgentIds' };
+    out.processingAgentIds = patch.processingAgentIds.filter((x): x is string => typeof x === 'string').slice(0, 50);
+  }
+  // obsidianVaultPath is set only via the native folder picker (meeting:pickVault),
+  // never through this generic setter — reject it here.
+  if ('obsidianVaultPath' in patch) return { ok: false, error: 'obsidianVaultPath is set via the folder picker' };
+  return { ok: true, value: out };
+}
+
+const meeting = new MeetingManager({
+  getHome: () => readConfig().harnessHome,
+  getSettings: meetingSettings,
+  getSidecarPath: meetingSidecarPath,
+  // Resolve the meeting's project + note-taker agents at record start (snapshotted
+  // onto the manifest). Note-takers = the resolved project's PM + its members, so the
+  // office viz gathers the RELEVANT employees. Conservative: an unresolved project
+  // yields no note-takers (renderer falls back to available agents).
+  resolveProfile: (win) => {
+    try {
+      const cfg = readConfig();
+      const projSnaps: ResolvableProject[] = (cfg.projects ?? []).map((p) => ({
+        id: p.id, name: p.name,
+        aliases: [p.githubRepo ?? '', p.repoRoot ? p.repoRoot.split('/').pop() ?? '' : ''].filter(Boolean),
+        primaryManagerId: p.primaryManagerId ?? null
+      }));
+      const proj = resolveMeetingProject(
+        { windowApp: win.app, windowTitle: win.title, title: win.meetingTitle },
+        projSnaps
+      );
+      const reg = hive.registry();
+      let noteTakerIds: string[] = [];
+      if (proj.projectId) {
+        // The project's PM + every roster agent that belongs to this project (and is
+        // live). Deduped, PM first. Skip the god (Michael doesn't take notes).
+        const pm = projSnaps.find((p) => p.id === proj.projectId)?.primaryManagerId ?? null;
+        const members = Object.values(reg.agents)
+          .filter((a) => !a.archived && !a.isGod && (a.projects ?? []).includes(proj.projectId as string))
+          .map((a) => a.id);
+        noteTakerIds = [...new Set([...(pm ? [pm] : []), ...members])];
+      }
+      return {
+        agentIds: [],
+        projectId: proj.projectId,
+        projectMethod: proj.method,
+        noteTakerIds
+      };
+    } catch {
+      return null;
+    }
+  },
+  // Multi-agent analysis: dispatch each angle to its assigned model (Claude CLI
+  // by default; GPT/Codex/Anthropic/Ollama per config), then merge. The
+  // transcript is treated as untrusted input inside analyzeMeeting.
+  summarize: async (transcript: string) => {
+    const home = readConfig().harnessHome;
+    if (!home) return null;
+    const assignments = buildAnalysisAssignments();
+    if (assignments.length === 0) return null;
+    const meLabel = meetingSettings().meLabel || 'Me';
+    const res = await analyzeMeeting({ transcript, meLabel, assignments });
+
+    // Cross-reference proposed action items BEFORE they become TODOs, so we don't
+    // propose work that's already done / tracked. Sources: codebase (rg over the
+    // configured repos) + MemPalace semantic memory. (Jira/email/Notes join in
+    // Phase I.) Items classified `new` stay as TODOs; the rest get an annotation
+    // so the dossier shows they're already covered, with evidence.
+    // Keep the verdict STRUCTURED (not inline text). `new` items are real TODOs;
+    // covered items keep their verdict + evidence for display but are NOT handed
+    // to the task sink. `due` is preserved.
+    let actionItems: Array<{ text: string; owner?: string; due?: string; verdict?: string }> =
+      (res.actionItems ?? []).map((a) => ({ text: a.text, owner: a.owner, due: a.due, verdict: 'new' }));
+    try {
+      const mcfg = readConfig().meeting ?? {};
+      const repoPaths = mcfg.crossRefRepoPaths ?? [];
+      // Resolve an *enabled* integration record by id for the readonly sources.
+      // A record is only accepted if it uses a token-bearing auth type (bearer/
+      // header) with a stored secret — so a mis-typed or none-auth record can't
+      // silently become a target. Host pinning lives in each source module.
+      const toLite = (r: import('../shared/integrations').IntegrationRecord): (JiraRecordLite & EmailRecordLite) | undefined => {
+        if (!r.enabled) return undefined;
+        if (r.authType !== 'bearer' && r.authType !== 'header') return undefined;
+        if (!r.secretRef || !integrations.hasSecret(r.secretRef)) return undefined;
+        return { id: r.id, baseUrl: r.baseUrl, authType: r.authType, authHeader: r.authHeader, secretRef: r.secretRef, enabled: r.enabled };
+      };
+      const enabledRecord = (id: string): (JiraRecordLite & EmailRecordLite) | undefined => {
+        const r = integrations.getRecord(id);
+        return r ? toLite(r) : undefined;
+      };
+      // Resolve the record for a meeting source: prefer the explicitly-configured id;
+      // if that isn't a usable record, fall back to a record carrying the matching
+      // provider TAG — but ONLY when exactly one eligible candidate exists (ambiguity
+      // requires the user to pick in Settings). This closes the "connected but id
+      // didn't match" gap without magical, non-deterministic host-guessing.
+      const resolveSource = (
+        configuredId: string | undefined,
+        provider: import('../shared/integrations').IntegrationProvider
+      ): (JiraRecordLite & EmailRecordLite) | undefined => {
+        if (configuredId) {
+          const byId = enabledRecord(configuredId);
+          if (byId) return byId;
+        }
+        const byProvider = integrations.listRecords().filter((r) => r.provider === provider);
+        const usable = byProvider.map(toLite).filter((x): x is (JiraRecordLite & EmailRecordLite) => !!x);
+        if (usable.length === 1) {
+          if (usable[0].id !== configuredId) console.log(`[meeting] cross-ref ${provider}: auto-bound to connected record '${usable[0].id}'`);
+          return usable[0];
+        }
+        if (usable.length > 1) console.warn(`[meeting] cross-ref ${provider}: ${usable.length} connected records — pick one in Settings → Meetings`);
+        return undefined;
+      };
+      const jiraRec = resolveSource(mcfg.jiraIntegrationId || 'jira', 'jira');
+      const gmailRec = resolveSource(mcfg.gmailIntegrationId || 'gmail', 'gmail');
+      const outlookRec = resolveSource(mcfg.outlookIntegrationId || 'outlook', 'outlook');
+      const sources = [
+        codebaseSource(repoPaths),
+        mempalaceSource((q) => memory.search(q).then((r) => ({ ok: r.ok, output: r.output }))),
+        jiraSource({ getRecord: () => jiraRec, getSecret: integrations.getSecret }, mcfg.crossRefJira === true && !!jiraRec),
+        gmailSource({ getRecord: () => gmailRec, getSecret: integrations.getSecret }, mcfg.crossRefGmail === true && !!gmailRec),
+        outlookSource({ getRecord: () => outlookRec, getSecret: integrations.getSecret }, mcfg.crossRefOutlook === true && !!outlookRec),
+        appleNotesSource(mcfg.crossRefNotes === true)
+      ];
+      // Bound the fan-out: a transcript could yield many action items, each hitting
+      // every source. Cap the number we cross-reference (the rest stay `new`).
+      const MAX_XREF_ITEMS = 40;
+      const candidates = (res.actionItems ?? []).map((a) => ({ text: a.text, owner: a.owner, due: a.due }));
+      const toCheck = candidates.slice(0, MAX_XREF_ITEMS);
+      const overflow = candidates.slice(MAX_XREF_ITEMS);
+      const xref = [
+        ...(await crossReference(toCheck, sources)),
+        ...overflow.map((a) => ({ text: a.text, owner: a.owner, due: a.due, verdict: 'new' as const, evidence: [] }))
+      ];
+      actionItems = xref.map((r) => ({
+        text: r.text,
+        owner: r.owner,
+        due: r.due,
+        verdict: r.verdict,
+        evidence: r.evidence.map((e) => e.detail).join('; ') || undefined
+      }));
+    } catch {
+      // Cross-ref is best-effort; on any failure keep the raw action items as new.
+    }
+
+    // Analysis is "ok" if at least one angle produced usable output. A summary,
+    // any action items, decisions, risks, follow-ups, or notes all count.
+    const producedSomething =
+      !!res.summary || (res.actionItems?.length ?? 0) > 0 || (res.decisions?.length ?? 0) > 0 ||
+      (res.risks?.length ?? 0) > 0 || (res.followUps?.length ?? 0) > 0 || !!res.notes ||
+      res.provenance.some((p) => p.ok);
+
+    return {
+      summary: res.summary,
+      actionItems,
+      decisions: res.decisions,
+      risks: res.risks,
+      followUps: res.followUps,
+      notes: res.notes,
+      attendees: res.attendees,
+      ok: producedSomething
+    };
+  },
+  // Multi-angle memory filing: mine the meeting dir into MemPalace + write fresh
+  // action items into the hive task ledger. Returns receipts for the purge gate.
+  fileMemory: async (input) => {
+    return fileMemoryAngles(
+      {
+        mineDir: (dir, wing) => memory.mineDir(dir, wing),
+        addHiveTasks: (tasks) => {
+          if (!hive.enabled()) return { ok: false, error: 'hive disabled' };
+          try {
+            const now = new Date().toISOString();
+            const cfg = readConfig();
+            // Snapshot the live roster + projects ONCE for resolution.
+            const reg = hive.registry();
+            const agents: ResolvableAgent[] = Object.values(reg.agents).map((a) => ({
+              id: a.id, name: a.name, orgRole: a.orgRole, projects: a.projects, archived: a.archived
+            }));
+            const projSnaps: ResolvableProject[] = (cfg.projects ?? []).map((p) => ({
+              id: p.id, name: p.name, aliases: [p.githubRepo ?? '', p.repoRoot ? p.repoRoot.split('/').pop() ?? '' : ''].filter(Boolean), primaryManagerId: p.primaryManagerId ?? null
+            }));
+            // Resolve the meeting's project ONCE (independent of any owner). Prefer an
+            // explicit project stamped on the manifest profile; else fuzzy window/title.
+            const proj = resolveMeetingProject({
+              preferredProjectId: (input.manifest.profile as { projectId?: string } | undefined)?.projectId ?? null,
+              windowApp: input.manifest.window?.app,
+              windowTitle: input.manifest.window?.title,
+              title: input.manifest.title
+            }, projSnaps);
+            const projectId = proj.projectId ?? undefined;
+            // Validate the configured PM against the LIVE roster: it must be a real,
+            // non-archived, non-god agent. A stale/god PM id must NOT be written as an
+            // assignee (that's how "Joseph" could end up assigned to Michael).
+            const pmRaw = projectId ? projSnaps.find((p) => p.id === projectId)?.primaryManagerId ?? undefined : undefined;
+            const pmAgent = pmRaw ? reg.agents[pmRaw] : undefined;
+            const pm = (pmAgent && !pmAgent.archived && !pmAgent.isGod) ? pmRaw : undefined;
+
+            const ids: string[] = [];
+            tasks.forEach((t, i) => {
+              // DETERMINISTIC id: meeting id + item index ⇒ a re-file UPSERTS the same
+              // card instead of duplicating it (Codex: idempotent meeting filing).
+              const id = `mtg-${input.manifest.id.slice(0, 12)}-${i}`;
+              const owner = resolveOwner(t.owner, agents, projectId);
+              // Assignee policy:
+              //   - resolved agent  → that agent id.
+              //   - HUMAN (Joseph)  → leave UNASSIGNED (it's the human's own item; it
+              //                       must not be handed to a PM/agent).
+              //   - unresolved/ambiguous → route to the project's PM triage (or leave
+              //                       unassigned if there's no valid PM).
+              // NEVER write a raw transcript name as the assignee (it isn't an agent id).
+              const assignee = owner.kind === 'agent'
+                ? owner.agentId
+                : owner.kind === 'human'
+                  ? undefined
+                  : (pm ?? undefined);
+              hive.upsertTask({
+                id,
+                title: t.title,
+                description: `From meeting "${input.manifest.title || 'Meeting'}" (${t.source})`
+                  + (owner.kind === 'agent' ? '' : owner.kind === 'human' ? ' — owner: Joseph (human)' : ` — owner unresolved ("${owner.rawOwner}"); routed to PM triage`),
+                assignee,
+                rawOwner: t.owner || undefined,
+                projectId,
+                status: 'todo',
+                dependsOn: [],
+                priority: 3,
+                createdAt: now,
+                due: t.due,
+                source: { kind: 'meeting', ref: input.manifest.id }
+              });
+              ids.push(id);
+            });
+            return { ok: true, ids };
+          } catch (e) {
+            return { ok: false, error: e instanceof Error ? e.message : String(e) };
+          }
+        },
+        wing: 'munder-difflin'
+      },
+      input
+    );
+  }
+});
+// Crash recovery: a meeting left mid-flight by an unexpected shutdown is marked
+// FAILED (A/V retained, never auto-purged) so the user can retry / recover it.
+try { meeting.reconcileOnStartup(); } catch (e) { console.error('[meeting] reconcileOnStartup:', e); }
+// Sweep meetings whose purge grace window has elapsed (fail-closed purge only
+// fires from PURGE_ELIGIBLE with all required sinks verified).
+setInterval(() => { try { meeting.sweepPurgeEligible(); } catch { /* best-effort */ } }, 60_000).unref?.();
 /** Reads the reflect tunables from config each tick (defaults baked in here so a
  *  pre-existing config.json without the keys still gets sane values). */
 function reflectSettings(): ReflectSettings {
@@ -315,6 +802,12 @@ const worktreePaths = new Map<string, string>();
  *  `git worktree remove` from the parent tree, not the worktree itself). */
 const worktreeOrigins = new Map<string, string>();
 
+/** Authoritative "which agent owns which git branch" registry — the git broker's
+ *  source of truth. Populated at spawn (fresh + restore); an entry is what lets
+ *  the broker publish EXACTLY the agent's own branch and attribute PR comments to
+ *  the right agent/role/project. Keyed by pty/session id (== opts.id). */
+const gitContexts = new GitContextRegistry();
+
 /** A live god-triggered ephemeral worker, tracked from spawn to teardown. */
 interface WorkerRec {
   workerId: string;       // == the PTY id == hive agent id (`worker-<reqId>`)
@@ -341,6 +834,131 @@ const integrationBroker = new IntegrationBroker({
   getRecord: integrations.getRecord,
   getSecret: integrations.getSecret
 });
+
+/** The git broker (Phase: on-our-end GitHub gate). The ONLY path by which an
+ *  isolated agent performs its ALLOWED GitHub actions (publish its own branch,
+ *  open/comment/review PRs) — it holds NO credential itself; the broker runs real
+ *  git/gh with the USER's creds in a dedicated cwd, injecting attribution. Merge
+ *  is NOT here (human-only IPC). Deps are injected so the broker stays testable.
+ *  resolveExe/authEnv are defined below (need ptyManager/config); wired lazily. */
+let gitBroker: import('./gitBroker').GitBroker | null = null;
+/** Durable audit log of every broker write (attribution integrity trail). */
+function appendGitBrokerAudit(e: import('./gitBroker').GitBrokerAuditEvent): void {
+  try {
+    const home = readConfig().harnessHome;
+    if (!home) return;
+    const dir = join(home, 'git-broker');
+    mkdirSync(dir, { recursive: true });
+    appendFileSync(join(dir, 'audit.jsonl'), JSON.stringify(e) + '\n', 'utf8');
+  } catch (err) {
+    console.error('[gitBroker] audit append failed:', err);
+  }
+}
+
+let taskBroker: import('./taskBroker').TaskBroker | null = null;
+/** Durable audit log of every task-ledger broker op (content-free). */
+function appendTaskBrokerAudit(e: import('./taskBroker').TaskBrokerAuditEvent): void {
+  try {
+    const home = readConfig().harnessHome;
+    if (!home) return;
+    const dir = join(home, 'task-broker');
+    mkdirSync(dir, { recursive: true });
+    appendFileSync(join(dir, 'audit.jsonl'), JSON.stringify(e) + '\n', 'utf8');
+  } catch (err) {
+    console.error('[taskBroker] audit append failed:', err);
+  }
+}
+
+/** Dynamic GOD-session authorization for the task broker — checked on EVERY op, so a
+ *  token that outlives the session's god status (demoted, archived, or a stale/stolen
+ *  handle) is refused. Authorizes against AUTHORITATIVE main-process lifecycle state,
+ *  NOT the provider session id:
+ *    1. `sessionId` here is the app's PTY id (the value the token was granted against,
+ *       === opts.id at spawn). It must map to `agentId` in ptyToAgent (set at spawn,
+ *       cleared in teardownPty) AND still be a LIVE pty (ptyManager.list()).
+ *    2. the registry must name `agentId` as the CURRENT god (reg.godId) and it must not
+ *       be archived.
+ *  (Codex review: comparing the PTY id to hive.lastSession() — the PROVIDER session id
+ *  recorded from hook payloads — is a namespace mismatch that both wrongly 403s live
+ *  gods after the first hook AND accepts before any session is recorded.) */
+function isAuthorizedGodSession(sessionId: string, agentId: string): boolean {
+  try {
+    // 1) the token's PTY must currently belong to this agent and be live.
+    if (ptyToAgent.get(sessionId) !== agentId) return false;
+    if (!ptyManager.list().some((p) => p.id === sessionId)) return false;
+    // 2) the registry must STILL name this agent the (non-archived) god.
+    const reg = hive.registry();
+    if (reg.godId !== agentId) return false;
+    const meta = reg.agents[agentId];
+    if (!meta || meta.archived) return false;
+    return true;
+  } catch { return false; }
+}
+
+/** Env vars the git broker must NEVER inherit into its git/gh child (they are the
+ *  AGENT deny env, or would misroute config). We build the broker env from the
+ *  main process's REAL environment (which carries the user's gh/git auth) minus
+ *  these. */
+const GIT_BROKER_ENV_STRIP = new Set([
+  'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_COUNT',
+  'GIT_SSH_COMMAND', 'GIT_SSH_VARIANT', 'GIT_ASKPASS', 'SSH_ASKPASS', 'SSH_ASKPASS_REQUIRE',
+  'GH_CONFIG_DIR', 'GH_HOST', 'GH_REPO', 'GCM_INTERACTIVE'
+]);
+
+/** Clean env for broker git/gh: the main process's real env (user's gh/git auth
+ *  intact) minus the agent-deny/config-routing vars, plus non-interactive pins.
+ *  The user's GH_TOKEN/GITHUB_TOKEN (if present) and HOME/GH config are preserved
+ *  so gh authenticates as the user. Never returns the agent's stripped env. */
+function buildGitBrokerAuthEnv(): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v === undefined) continue;
+    if (GIT_BROKER_ENV_STRIP.has(k)) continue;
+    if (/^GIT_CONFIG_(KEY|VALUE)_\d+$/.test(k)) continue;
+    out[k] = v;
+  }
+  out.GH_PROMPT_DISABLED = '1';
+  out.GIT_TERMINAL_PROMPT = '0';
+  out.GH_NO_UPDATE_NOTIFIER = '1';
+  out.GH_PAGER = 'cat';
+  out.PAGER = 'cat';
+  return out;
+}
+
+/** Resolve a project id → canonical repo (owner/repo) + default branch for the
+ *  broker's --repo/--base. Reads HarnessConfig.projects. */
+function resolveBrokerProject(id: string | null | undefined): import('./gitBroker').ProjectResolved | undefined {
+  if (!id) return undefined;
+  const p = (readConfig().projects ?? []).find((x) => x.id === id);
+  if (!p) return undefined;
+  return { id: p.id, name: p.name, githubRepo: p.githubRepo, defaultBranch: p.defaultBranch, repoRoot: p.repoRoot };
+}
+
+/** A dedicated, agent-inaccessible cwd for broker gh/git ops (never a checkout). */
+let _gitBrokerWorkDir: string | null = null;
+function ensureGitBrokerWorkDir(): string {
+  if (_gitBrokerWorkDir) return _gitBrokerWorkDir;
+  const home = readConfig().harnessHome ?? app.getPath('temp');
+  const dir = join(home, 'git-broker', 'work');
+  try { mkdirSync(dir, { recursive: true }); } catch { /* fall back below */ }
+  _gitBrokerWorkDir = dir;
+  return dir;
+}
+
+/** Confirm the main process has gh auth (readiness signal). NEVER logs the token. */
+async function runGhAuthStatus(): Promise<void> {
+  try {
+    const { runTool } = await import('./gitBrokerRunner');
+    const r = await runTool(
+      { tool: 'gh', args: ['auth', 'status'], cwd: ensureGitBrokerWorkDir() },
+      { resolveExe: (t) => ptyManager.commandPath(t), authEnv: buildGitBrokerAuthEnv }
+    );
+    if (r.ok) console.log('[gitBroker] gh auth OK — broker can act as the user');
+    else console.warn('[gitBroker] gh auth NOT ready — agents can open PRs only once you `gh auth login`');
+  } catch (e) {
+    console.warn('[gitBroker] gh auth status check failed:', e instanceof Error ? e.message : String(e));
+  }
+}
 
 /** BYOK backend model-providers whose API keys the non-Claude CLI engines
  *  (OpenCode/Crush/pi/qwen) read from standard env vars. Keys are stored
@@ -390,12 +1008,30 @@ function teardownPty(id: string): void {
   // 0) Revoke this id's broker capability (if any). Idempotent + harmless for a
   //    non-worker PTY; ensures a dead worker's token can never reach an integration.
   try { integrationBroker.revoke(id); } catch { /* best-effort */ }
+  try { gitBroker?.revoke(id); } catch { /* best-effort */ }
+  try { taskBroker?.revoke(id); } catch { /* best-effort */ }
   // 1) Archive the agent — retained + flagged; only live-PTY agents are active.
   const agentId = ptyToAgent.get(id);
   if (agentId) {
     ptyToAgent.delete(id);
     // Drop breaker state so a dead agent can't leak/zombie a tripped level.
     try { breaker.forget(agentId); } catch { /* best-effort */ }
+    // Drop approval-gate state (pending requests, grants, denial tombstones,
+    // runtime classification) so a respawn can't inherit a stale decision — but
+    // ONLY if this exact PTY still owns the agent's current runtime. A stale PTY
+    // A exiting after PTY B re-seeded the same agent id must NOT wipe B's live
+    // gate (Codex R2 P1-4 ABA).
+    const rt = ptyToRuntime.get(id);
+    ptyToRuntime.delete(id);
+    // Clear the gate ONLY when this exact PTY still owns the agent's CURRENT
+    // runtime. If this PTY has no recorded runtime (never seeded a gate, or its
+    // seed failed), it must NOT clear anyone's gate — an unconditional forget here
+    // would let a stale PTY A wipe a newer PTY B's live gate (Codex R3 P1-4).
+    if (rt) { try { control.forgetAgentIfRuntime(agentId, rt); } catch { /* best-effort */ } }
+    // Drop mutation-stall tracker state (runtime-guarded like the gate above: a
+    // stale PTY must not wipe a newer session's tracker) and its last observation.
+    try { progressTracker.forget(agentId, rt); } catch { /* best-effort */ }
+    if (!rt || ptyForAgent(agentId) === undefined) lastRepoProgress.delete(agentId);
     // W1 — kill this agent's proxy-bridge sidecar (qwen), if any, so a dead
     // PTY never leaves an orphan loopback listener. No-op for non-proxy agents.
     try { hive.stopProxyBridge(agentId); } catch (e) { console.error('[hive] stopProxyBridge failed:', e); }
@@ -409,6 +1045,7 @@ function teardownPty(id: string): void {
     const origCwd = worktreeOrigins.get(id) ?? wtPath;
     worktreePaths.delete(id);
     worktreeOrigins.delete(id);
+    gitContexts.delete(id); // revoke the broker's authoritative context for this session
     // Ephemeral workers get a SAFETY-GATED teardown: never auto-remove a worktree
     // that holds unintegrated work. This sits INSIDE teardownPty so it covers ALL
     // teardown routes — a worker that finished (controller kill), crashed, or was
@@ -1025,6 +1662,68 @@ function breakerToast(title: string, body: string): void {
   catch { /* unsupported platform */ }
 }
 
+/** Latest repo-progress observation per agent from the async worktree sampler.
+ *  Read by the NEXT breaker beat (the beat never awaits git). */
+const lastRepoProgress = new Map<string, { obs: RepoProgress; runtimeId: string | undefined }>();
+/** Read-and-delete an agent's latest repo-progress observation (consume-once). A
+ *  fresh async sample re-populates it before the next beat; a skipped/failed sample
+ *  leaves it absent so the beat correctly sees 'unknown' instead of replaying stale
+ *  stall evidence (Codex R2 P2). The runtime is RE-VERIFIED at consume time (Codex R2
+ *  round-2 P2): if the agent was replaced between the sample writeback and this beat,
+ *  the predecessor's observation is dropped so it can't steer the successor. */
+function consumeRepoProgress(id: string): RepoProgress {
+  const v = lastRepoProgress.get(id);
+  if (v === undefined) return 'unknown';
+  lastRepoProgress.delete(id);
+  if (v.runtimeId !== undefined) {
+    const ptyId = ptyForAgent(id);
+    const liveRt = ptyId ? ptyToRuntime.get(ptyId) : undefined;
+    if (liveRt !== undefined && liveRt !== v.runtimeId) return 'unknown'; // replaced → drop
+  }
+  return v.obs;
+}
+/** True while a repo-progress sample is in flight — single-flight across beats so a
+ *  slow/locked repo can't stack overlapping git fleets. */
+let repoSampleInFlight = false;
+
+/** Fire an async worktree-fingerprint sample for the given agents and stash the
+ *  results for the next beat. Never throws; never blocks the beat. Skips entirely
+ *  when the mutation-stall arm is effectively disabled (mutationStallLimit <= 0),
+ *  so a user who turns it off pays zero git cost. */
+async function sampleRepoProgress(agentIds: string[]): Promise<void> {
+  if (repoSampleInFlight) return;                     // single-flight across beats
+  const cb = readConfig().circuitBreaker ?? {};
+  if (cb.enabled === false) return;                   // breaker off → no git
+  if (typeof cb.mutationStallLimit === 'number' && cb.mutationStallLimit <= 0) return; // arm off
+  const reqs: { agentId: string; root: string; runtimeId?: string }[] = [];
+  for (const id of agentIds) {
+    const root = hive.getAgent(id)?.cwd;
+    if (!root) continue;                              // no cwd → cannot fingerprint
+    const ptyId = ptyForAgent(id);
+    reqs.push({ agentId: id, root, runtimeId: ptyId ? ptyToRuntime.get(ptyId) : undefined });
+  }
+  if (reqs.length === 0) return;
+  repoSampleInFlight = true;
+  try {
+    const results = await progressTracker.sample(reqs);
+    for (const r of results) {
+      // Reject a result whose runtime no longer owns the agent: if the agent exited
+      // or was replaced while its git sample was in flight, writing the old runtime's
+      // observation back under the reused id would let a predecessor's stall steer
+      // its successor (Codex R2 P2). undefined runtime (unlabelled) is accepted.
+      if (r.runtimeId !== undefined) {
+        const ptyId = ptyForAgent(r.agentId);
+        const liveRt = ptyId ? ptyToRuntime.get(ptyId) : undefined;
+        if (liveRt !== undefined && liveRt !== r.runtimeId) continue; // stale → drop
+      }
+      // Store the runtime WITH the observation so consumeRepoProgress can re-verify
+      // ownership at beat time (the agent may be replaced in the interim).
+      lastRepoProgress.set(r.agentId, { obs: r.repoProgress, runtimeId: r.runtimeId });
+    }
+  } catch { /* measurement is best-effort; the arm just stays 'unknown' */ }
+  finally { repoSampleInFlight = false; }
+}
+
 /** One circuit-breaker beat: pull a fresh usage sample per active agent, append
  *  it to the durable cost ledger (the SOLE durable cost store), tick the breaker,
  *  emit each BreakerState on control:breakerState (Seam 2), and enforce any
@@ -1069,9 +1768,22 @@ function runBreakerBeat(progressWindowMs: number): void {
     inputs.push({
       agentId: id,
       sample,
-      progressing: now - lastCoordinationAt(id) < progressWindowMs || now - lastSpanAt < progressWindowMs
+      progressing: now - lastCoordinationAt(id) < progressWindowMs || now - lastSpanAt < progressWindowMs,
+      // Fold in the PRIOR beat's repo-progress observation (see below). Using the
+      // previous sample keeps the beat NON-BLOCKING — git never runs on the beat's
+      // critical path. CONSUME-ONCE (Codex R2 P2): read-and-delete so each async
+      // sample feeds the arm exactly once. If the next sample is skipped (still in
+      // flight / single-flighted) or throws, this beat sees 'unknown' — the arm does
+      // NOT re-consume a stale `unchanged_after_mutation` and inflate the stall count
+      // with no new mutation attempt. Absent (first beat) ⇒ 'unknown' ⇒ no arm.
+      repoProgress: consumeRepoProgress(id)
     });
   }
+  // Kick off THIS beat's async worktree sampling for the same eligible agents,
+  // WITHOUT awaiting it — results land in `lastRepoProgress` for the NEXT beat. This
+  // decouples git latency (and any slow/locked repo) from the breaker cadence and the
+  // Electron main thread. Dedup by root happens inside the tracker (single-flight).
+  void sampleRepoProgress(inputs.map((i) => i.agentId));
   for (const d of breaker.tick(inputs, now)) {
     try { liveWebContents()?.send('control:breakerState', d.state); } catch { /* window gone */ }
     if (d.action === 'none') continue;
@@ -1115,6 +1827,10 @@ function writeFleetSnapshot(): void {
           cwd: a.cwd,
           isGod: !!a.isGod,
           breaker: breaker.levelFor(id),
+          // Mutation-stall diagnostics (status-only, never file lists/content) so a
+          // false positive or a chronic git timeout is diagnosable from fleet.json.
+          repoProgress: progressTracker.diagnostics(id).repoProgress,
+          fingerprintStatus: progressTracker.diagnostics(id).fingerprintStatus,
           tokens,
           usd: u ? Number(u.usd.toFixed(4)) : 0,
           lastTool: spans.length ? spans[spans.length - 1].tool : null,
@@ -1388,6 +2104,23 @@ const TERMINAL_SLACK_ERRORS = new Set<string>([
   'not_in_channel', 'is_archived', 'restricted_action', 'org_login_required',
 ]);
 
+/** Whether a task's project GATES completion — i.e. a bare `done` is not yet
+ *  accepted because a gate must clear first. TWO gates count:
+ *    (1) an ACTIVE LLM review (reviewerIds + policy != off), OR
+ *    (2) a configured deterministic verification bookend (verifyCommand).
+ *  Either one means the completion consumers (Slack/webhook/PR-ready) must WAIT
+ *  for the gate controller to stamp a review record (pass/skipped/…) onto the card,
+ *  closing the brief pre-stamp window where a raw `done` would otherwise fire an
+ *  irreversible action before verification/review has run. */
+function isGatedTask(task: Pick<HiveTask, 'projectId'>): boolean {
+  if (!task.projectId) return false;
+  const proj = (readConfig().projects ?? []).find((p) => p.id === task.projectId);
+  if (!proj) return false;
+  const reviewOn = effectivePolicy(proj.reviewerIds, proj.reviewPolicy) !== 'off';
+  const verifyOn = typeof proj.verifyCommand === 'string' && proj.verifyCommand.trim().length > 0;
+  return reviewOn || verifyOn;
+}
+
 /** The single in-thread summary for a finished task. Sourced from the task's
  *  result/description (falling back to the title), trimmed Slack-friendly. */
 function slackDoneSummary(task: HiveTask): string {
@@ -1415,7 +2148,11 @@ async function pollSlackDoneTasks(): Promise<void> {
   // First tick seeds the baseline (ids already done) and posts nothing — so we
   // only ever fire on a transition observed live this session.
   if (slackDoneBaseline === null) {
-    slackDoneBaseline = new Set(tasks.filter((t) => t.status === 'done').map((t) => t.id));
+    // Gate on ACCEPTED completion (review passed/skipped or legacy ungated), not a
+    // raw 'done' — a card done-but-pending-review must not fire the Slack summary
+    // until its reviewer clears it. `gated` closes the pre-stamp window for a gated
+    // project (a bare 'done' in a gated project is not yet accepted).
+    slackDoneBaseline = new Set(tasks.filter((t) => isAcceptedDone(t, { gated: isGatedTask(t) })).map((t) => t.id));
     return;
   }
   const baseline = slackDoneBaseline;
@@ -1423,7 +2160,7 @@ async function pollSlackDoneTasks(): Promise<void> {
   slackDonePolling = true;
   try {
     for (const t of tasks) {
-      if (t.status !== 'done') continue;
+      if (!isAcceptedDone(t, { gated: isGatedTask(t) })) continue; // gated: wait for review to clear
       if (baseline.has(t.id) || notified.has(t.id)) continue; // already handled
       const slack = t.slack;
       if (!slack || !slack.channel || !slack.thread_ts) continue; // non-Slack-origin → leave alone
@@ -1666,8 +2403,6 @@ function dispatchWebhookWork(arg: {
   origin: 'webhook' | 'org';
 }): boolean {
   try {
-    const ledger = hive.tasks() as { tasks?: HiveTask[] };
-    const existing = Array.isArray(ledger?.tasks) ? ledger.tasks : [];
     const card: HiveTask = {
       id: arg.taskId,
       title: arg.title,
@@ -1678,7 +2413,14 @@ function dispatchWebhookWork(arg: {
       createdAt: new Date().toISOString(),
       ...(arg.tokenHash ? { webhook: { tokenHash: arg.tokenHash } } : {})
     };
-    hive.writeTasks([...existing, card]);
+    // insertTask is id-unique + fail-closed: a duplicate id (retry of the same
+    // webhook) is a no-op success rather than appending a second card; a corrupt
+    // ledger throws (caught below) instead of being overwritten.
+    const res = hive.insertTask(card);
+    if (!res.ok && res.reason !== 'duplicate') {
+      console.error('[webhook] could not create task card:', res.reason);
+      return false;
+    }
   } catch (e) {
     console.error('[webhook] could not create task card:', e instanceof Error ? e.message : e);
     return false;
@@ -1794,7 +2536,13 @@ function lookupWebhookStatus(token: string): WebhookTaskStatus | null {
     const have = Buffer.from(h);
     // Both are fixed-length sha-256 hex; compare in constant time defensively.
     if (have.length === wanted.length && timingSafeEqual(have, wanted)) {
-      return { status: t.status, title: t.title, result: t.result };
+      // A done-but-not-yet-accepted card (review pending/failed) must not report
+      // 'done' with its result to the external caller — surface it as still in
+      // progress until the review gate clears it.
+      const accepted = isAcceptedDone(t, { gated: isGatedTask(t) });
+      const status = (t.status === 'done' && !accepted) ? 'doing' : t.status;
+      const result = accepted ? t.result : undefined;
+      return { status, title: t.title, result };
     }
   }
   return null;
@@ -1829,7 +2577,7 @@ function pollWebhookDoneTasks(): void {
     tasks = Array.isArray(ledger?.tasks) ? ledger.tasks : [];
   } catch { return; } // unreadable/missing tasks.json → skip this tick
   const done = tasks.filter((t) =>
-    t.status === 'done' && (t.webhook != null || t.id.startsWith('webhook-')));
+    isAcceptedDone(t, { gated: isGatedTask(t) }) && (t.webhook != null || t.id.startsWith('webhook-')));
   if (done.length === 0) return;
   const recorded = webhookOutboundRecorded ?? (webhookOutboundRecorded = seedWebhookOutbound());
   const fresh = done.filter((t) => !recorded.has(t.id));
@@ -2184,6 +2932,28 @@ function createWindow(opts: { floor?: boolean } = {}): BrowserWindow {
     return { action: 'deny' };
   });
 
+  // Pin the main frame to the packaged app origin. Combined with
+  // senderIsTrustedWindow's origin check, this stops the renderer from ever
+  // navigating to an attacker-controlled page that could then drive privileged
+  // IPC such as the tool-approval grant handlers (Codex R2 P1-5, defense-in-depth).
+  const allowNavigation = (u: string): boolean => {
+    let parsed: URL;
+    try { parsed = new URL(u); } catch { return false; }
+    if (parsed.protocol === 'file:' || parsed.protocol === 'app:') return true;
+    // Dev only: the vite dev server on an EXACT loopback host (hostname compared
+    // exactly, so `localhost.evil` is rejected).
+    if (!app.isPackaged && parsed.protocol === 'http:') {
+      return parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname === '::1';
+    }
+    return false;
+  };
+  win.webContents.on('will-navigate', (e, url) => {
+    if (!allowNavigation(url)) { e.preventDefault(); try { shell.openExternal(url); } catch { /* best-effort */ } }
+  });
+  win.webContents.on('will-redirect', (e, url) => {
+    if (!allowNavigation(url)) e.preventDefault();
+  });
+
   // Close interception when live PTYs exist. The red-X destroys the window;
   // intercept it the same way before-quit does so PTY users aren't surprised.
   win.on('close', (e) => {
@@ -2343,7 +3113,11 @@ function findCodexHomeForSession(sessionId: string, siblingsRoot: string): strin
 
 /** Spawn options shared by the `pty:spawn` IPC handler and the god-triggered
  *  ephemeral-worker watcher. */
-type AgentSpawnOptions = SpawnOptions & { hive?: AgentMeta; isolate?: boolean; resume?: boolean; requireResume?: boolean; resumeSessionId?: string; provider?: AgentProvider; noAutoInstall?: boolean };
+// `isolate`: true → fail-CLOSED worktree isolation (abort spawn if it fails, so
+// the agent never lands on the shared/protected checkout). 'best-effort' → try
+// to isolate but fall back to the shared cwd on failure (legacy behaviour, opt-in
+// only). false/undefined → no isolation.
+type AgentSpawnOptions = SpawnOptions & { hive?: AgentMeta; isolate?: boolean | 'best-effort'; resume?: boolean; requireResume?: boolean; resumeSessionId?: string; provider?: AgentProvider; noAutoInstall?: boolean };
 
 ipcMain.handle('pty:spawn', async (evt, opts: AgentSpawnOptions) => {
   if (!opts || typeof opts.id !== 'string' || typeof opts.cwd !== 'string' || typeof opts.command !== 'string') {
@@ -2361,6 +3135,33 @@ ipcMain.handle('pty:spawn', async (evt, opts: AgentSpawnOptions) => {
  *  it can ALSO be invoked by the god-triggered ephemeral-worker watcher (which has
  *  no renderer `evt`). `owner` is the window that should receive this PTY's output
  *  (null → the primary window). Behavior-identical to the prior inline handler. */
+/**
+ * Does this spawn's ACTUAL invocation run Claude in bypass (unattended) mode?
+ * Parses argv as TOKENS (not flattened text) so a PROMPT that merely contains
+ * the string "--permission-mode bypassPermissions" can't misclassify an attended
+ * run, and both `--permission-mode bypassPermissions` and
+ * `--permission-mode=bypassPermissions` (and the legacy
+ * `--dangerously-skip-permissions`) are recognized. The LAST permission-mode
+ * occurrence wins (matches CLI last-flag semantics). (Codex P2-3.)
+ */
+function argvHasBypassPermissions(command: string | undefined, args: string[] | undefined): boolean {
+  // Build a token list from the resolved args when present, else tokenize the
+  // command string. Only real argv tokens are inspected — never a positional
+  // prompt's inner text (a prompt is a single token, so its content can't split
+  // into a `--permission-mode` + `bypassPermissions` pair).
+  const toks = (args && args.length > 0)
+    ? args
+    : (command ?? '').trim().split(/\s+/).filter(Boolean);
+  let bypass = false;
+  for (let i = 0; i < toks.length; i++) {
+    const t = toks[i];
+    if (t === '--dangerously-skip-permissions') { bypass = true; continue; }
+    if (t === '--permission-mode') { bypass = toks[i + 1] === 'bypassPermissions'; i++; continue; }
+    if (t.startsWith('--permission-mode=')) { bypass = t.slice('--permission-mode='.length) === 'bypassPermissions'; continue; }
+  }
+  return bypass;
+}
+
 async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebContents | null): Promise<{ ok: boolean; error?: string; cwd?: string; worktreePath?: string; resumeNotFound?: boolean; resumed?: boolean; seedPrompt?: string }> {
   // ── cwd INGESTION — expand `~` exactly once, here ───────────────────────────
   // This is the single door every agent spawn comes through (`pty:spawn` IPC and
@@ -2441,39 +3242,108 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
   }
   // Git isolation: when requested and the cwd is a real repo, give this agent
   // its own worktree on an `agent/<id>` branch so it can't clobber other agents'
-  // (or the user's) working tree. Best-effort — a failure falls back to the
-  // shared cwd rather than blocking the spawn.
-  // NOTE (tracked, not yet hardened): the restore flow passes isolate:false and
-  // re-enters the existing worktree by cwd, so it never reaches here. But a stale
-  // `isolate:true` recipe spawned against an already-existing worktree path would
-  // make addWorktree below conflict (path/branch exists) and fall back to the base
-  // cwd — reuse-existing-worktree handling here is the follow-up.
-  if (opts.isolate === true && await isRepo(opts.cwd)) {
+  // (or the user's) working tree — AND so it never sits on the protected branch.
+  //
+  // FAIL-CLOSED (security): when isolation is explicitly requested against a real
+  // repo, a worktree failure must ABORT the spawn — we must NOT fall back to the
+  // shared cwd, because the shared checkout is (typically) on `main`, and dropping
+  // an agent there is exactly the "agent can push to main" hole this whole gate
+  // exists to close. The prior behaviour logged and continued on the shared cwd;
+  // that is the fail-OPEN bug Codex flagged. If a caller truly wants best-effort
+  // isolation it can pass `isolate:'best-effort'` (string) instead of `true`.
+  //
+  // NOTE: the restore flow passes isolate:false and re-enters the existing
+  // worktree by cwd, so it never reaches here. `addWorktree` now re-attaches to
+  // the agent's OWN existing branch on respawn (never base), so a stale
+  // isolate:true recipe against an existing worktree path re-attaches instead of
+  // landing on base.
+  const isolateBestEffort = opts.isolate === 'best-effort';
+  if ((opts.isolate === true || isolateBestEffort) && await isRepo(opts.cwd)) {
+    let isolated = false;
+    let isoErr = 'unknown';
     try {
       const origCwd = opts.cwd;
       const wtRoot = join(readConfig().harnessHome ?? origCwd, 'worktrees');
       // The id is renderer-supplied (validated only as a string). Slugify it so a
       // crafted id can't inject path separators, then assert the resolved path
       // stays under the worktrees root (defends against bare '..' that slugify
-      // leaves intact). If it would escape, bail isolation → fall back to cwd.
+      // leaves intact).
       const seg = (opts.hive?.id ?? opts.id).replace(/[^A-Za-z0-9._-]/g, '-');
       const wtPath = join(wtRoot, seg);
       if (!resolve(wtPath).startsWith(resolve(wtRoot) + sep)) {
-        console.error('[worktree] refusing unsafe worktree path for id:', opts.hive?.id ?? opts.id);
+        isoErr = `refusing unsafe worktree path for id: ${opts.hive?.id ?? opts.id}`;
+        console.error('[worktree]', isoErr);
       } else {
+        // Resolve the PR base branch from the agent's project (its default
+        // branch), falling back to the checkout's current branch, then 'main'.
+        // The project also fixes the canonical repo the broker pushes/PRs to.
+        const agentIdForCtx = opts.hive?.id ?? opts.id;
+        const projList = readConfig().projects ?? [];
+        const proj = (opts.hive?.projects ?? [])
+          .map((pid) => projList.find((p) => p.id === pid))
+          .find((p) => !!p);
         const br = await getBranch(origCwd);
-        const baseBranch = 'current' in br && br.current ? br.current : 'main';
-        const wt = await addWorktree(origCwd, wtPath, baseBranch);
+        const baseBranch = proj?.defaultBranch
+          || ('current' in br && br.current ? br.current : 'main');
+        // Main-generated, validated agent/<owner>/<task> branch. Owner = agent id;
+        // task defaults to 'work' (a per-task branch is derived by the broker at
+        // publish time from the claimed task; the spawn-time branch is the agent's
+        // working branch).
+        const branch = agentBranchName(agentIdForCtx, 'work');
+        const wt = await addWorktree(origCwd, wtPath, baseBranch, branch);
         if (wt.ok) {
           opts.cwd = wtPath;
           worktreePaths.set(opts.id, wtPath);
           worktreeOrigins.set(opts.id, origCwd);
+          isolated = true;
+          // Establish the authoritative git context for the broker.
+          gitContexts.set({
+            sessionId: opts.id,
+            agentId: agentIdForCtx,
+            agentName: opts.hive?.name,
+            orgRole: opts.hive?.orgRole,
+            worktreePath: wtPath,
+            originRepo: origCwd,
+            branch: wt.branch ?? branch,
+            projectId: proj?.id ?? null,
+            baseBranch,
+            createdAt: Date.now()
+          });
+          // Grant this session a git-broker capability token + inject the broker
+          // URL/token into the agent's env so `md-git` can reach it. The token is
+          // a random handle (no credential); revoked in teardownPty. Only isolated
+          // agents (with a git context) get it.
+          // Wait (bounded) for the broker to finish binding if a spawn races
+          // startup (#18) — otherwise an early agent silently gets no token and
+          // md-git is dead for its whole session.
+          if (gitBroker && !gitBroker.running()) {
+            const deadline = Date.now() + 5000;
+            while (!gitBroker.running() && Date.now() < deadline) {
+              await new Promise((r) => setTimeout(r, 100));
+            }
+          }
+          if (gitBroker?.running()) {
+            const gbToken = gitBroker.grant(opts.id, agentIdForCtx);
+            opts.env = { ...(opts.env ?? {}), MD_GIT_BROKER_URL: gitBroker.url(), MD_GIT_BROKER_TOKEN: gbToken };
+          } else {
+            console.error('[gitBroker] not ready at spawn — agent', agentIdForCtx, 'has NO md-git access this session');
+          }
         } else {
-          console.error('[worktree] addWorktree failed:', wt.error);
+          isoErr = wt.error ?? 'addWorktree failed';
+          console.error('[worktree] addWorktree failed:', isoErr);
         }
       }
     } catch (e) {
+      isoErr = e instanceof Error ? e.message : String(e);
       console.error('[worktree] isolation failed:', e);
+    }
+    if (!isolated && !isolateBestEffort) {
+      // Fail closed: do NOT spawn on the shared checkout (likely `main`).
+      return {
+        ok: false,
+        error:
+          `git isolation failed — refusing to spawn on the shared checkout to keep the agent off the protected branch: ${isoErr}`
+      };
     }
   }
   // Proxy-tier CLIs (qwen/crush) route their LLM traffic through a loopback sidecar
@@ -2494,6 +3364,10 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
   // seedDelivery:'type-into-tui') rather than passed on argv. Surfaced in the spawn
   // result so the renderer types it through the per-pty write-chain. (ondev-b)
   let seedPrompt: string | undefined;
+  // Whether hook/settings provisioning (which wires the approval-gate shim via
+  // --settings) actually succeeded. A gate-required worker MUST NOT launch if this
+  // failed — it would run with no hooks and auto-allow every tool (Codex R3 P1-3).
+  let hiveProvisioned = false;
   if (opts.hive && hive.enabled()) {
     try {
       const inj = await hive.ensureAgent(
@@ -2504,14 +3378,54 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
           theme: readConfig().terminalTheme ?? 'light',
           // W3 — default-MCP consent state + the bundled skills source dir.
           mcpDefaults: readConfig().mcpDefaults,
-          skillsDir: skillsResourceDir()
+          // Office MCP library (user-imported): only entries granted to THIS agent
+          // (by id/role) + enabled are provisioned; secrets resolved main-only.
+          userMcpServers: readConfig().userMcpServers,
+          resolveUserMcpSecret: (serverId, key) => integrations.getSecret(userMcpSecretRef(serverId, key)),
+          skillsDir: skillsResourceDir(),
+          // Gate the read-only Apple Notes agent tool on the same opt-in as the
+          // meeting cross-referencer (default OFF). Prompt + launcher both refuse
+          // unless this is true, so a stale TCC grant can't leak private Notes.
+          notesToolEnabled: (readConfig().meeting ?? {}).crossRefNotes === true
         }
       );
       opts.args = [...(opts.args ?? []), ...inj.args];
       seedPrompt = inj.seedPrompt;
+      hiveProvisioned = true;
       // Point the agent's mempalace CLI at the shared palace + the `kg` CLI at the
       // enterprise knowledge store (both no-ops / empty when their flags are off).
       opts.env = { ...(opts.env ?? {}), ...inj.env, ...memory.env(), ...knowledge.env() };
+
+      // GOD-ONLY: grant a task-broker capability + inject its URL/token so the
+      // orchestrator's `md-task` CLI can reach the loopback TaskBroker. The god is
+      // typically NOT worktree-isolated, so this MUST live here (in the all-provider
+      // hive block) rather than inside the git-isolation branch above. Workers never
+      // get a token — the broker also re-checks (per op) that the session is still a
+      // live god, so a stolen token from a demoted session fails. If the broker isn't
+      // up yet, wait briefly (a spawn racing startup) so god isn't stranded without
+      // its only ledger-write path.
+      const agentIdForTask = opts.hive.id;
+      if (opts.hive.isGod) {
+        // Guard against a DUPLICATE spawn on a session id that's already a LIVE pty:
+        // grant() rotates (revokes-then-mints), which would strand the existing god's
+        // token before ptyManager rejects the dupe. Only (re)grant when this id has no
+        // live pty (a genuine respawn reuses the id only AFTER teardownPty cleared it).
+        const dupLive = ptyManager.list().some((p) => p.id === opts.id);
+        if (dupLive) {
+          console.warn('[taskBroker] spawn id', opts.id, 'already live — not rotating md-task token');
+        } else {
+          if (taskBroker && !taskBroker.running()) {
+            const deadline = Date.now() + 5000;
+            while (!taskBroker.running() && Date.now() < deadline) { await new Promise((r) => setTimeout(r, 100)); }
+          }
+          if (taskBroker?.running()) {
+            const ttToken = taskBroker.grant(opts.id, agentIdForTask);
+            opts.env = { ...(opts.env ?? {}), MD_TASK_BROKER_URL: taskBroker.url(), MD_TASK_BROKER_TOKEN: ttToken };
+          } else {
+            console.error('[taskBroker] not ready at spawn — god', agentIdForTask, 'has NO md-task access this session');
+          }
+        }
+      }
     } catch (e) {
       // Hive provisioning is best-effort; never block a spawn on it.
       console.error('[hive] ensureAgent failed:', e);
@@ -2633,9 +3547,84 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
       ...(resumeNotFound ? { resumeNotFound: true } : {})
     };
   }
-  // Remember which agent owns this PTY so closing the tab can archive it. A
-  // live terminal means active — ensureAgent above already cleared `archived`.
-  if (opts.hive?.id) ptyToAgent.set(opts.id, opts.hive.id);
+  // Feature A — PREPARE this spawn's approval runtime. We MINT the runtimeId here
+  // and inject it into the child env (HIVE_RUNTIME_ID) so every hook the child
+  // fires is bound to THIS spawn (the shim echoes it into the payload). But we do
+  // NOT commit ptyToAgent / control.setRuntime until AFTER ptyManager.spawn
+  // succeeds — a rejected duplicate spawn must not clear the gate on the live
+  // worker that already owns this id (Codex P1-3). Classification is from the
+  // ACTUAL argv (parsed as tokens, not flattened text) — never live config.
+  let approvalSeed: { agentId: string; runtimeId: string; unattended: boolean; tools: string[] } | null = null;
+  if (opts.hive?.id) {
+    // Two-phase so a seeding FAILURE for a gate-required worker aborts the spawn
+    // rather than launching it ungated (Codex R2 P1-3). We first classify; if the
+    // worker is unattended with a non-empty policy, the seed MUST succeed and the
+    // child MUST carry HIVE_GATE_TOOLS (so its shim fails closed when the harness
+    // is unreachable). Any throw in that case → abort. A non-gated worker never
+    // blocks spawn on seeding.
+    const agentId = opts.hive.id;
+    let seedErr: unknown = null;
+    let gateRequired = false;
+    // Worst-case guard: if seeding throws before we can classify, treat a
+    // claude bypass worker as potentially gate-required so we abort rather than
+    // launch it ungated. Computed defensively (its own try) so it can't itself
+    // throw out of the guard.
+    let couldBeGated = false;
+    try { couldBeGated = claudeProvider && argvHasBypassPermissions(opts.command, opts.args) && !(!!opts.hive.isGod || hive.isGod(agentId)); }
+    catch { couldBeGated = claudeProvider; }
+    try {
+      const isBypass = argvHasBypassPermissions(opts.command, opts.args);
+      const isGod = !!opts.hive.isGod || hive.isGod(agentId);
+      const unattended = claudeProvider && isBypass && !isGod;
+      // Read the AUTHORITATIVE projects/floater flag from the registry (ensureAgent
+      // ran above and merged them) — opts.hive omits them on restore/revive paths
+      // (Codex P1-2). Fall back to opts.hive for a brand-new agent not yet written.
+      const rec = hive.getAgent(agentId);
+      const pol = { projects: rec?.projects ?? opts.hive.projects, canWorkAnyProject: rec?.canWorkAnyProject ?? opts.hive.canWorkAnyProject };
+      const tools = unattended ? projects.effectiveApprovalTools(pol) : [];
+      gateRequired = unattended && tools.length > 0;
+      const runtimeId = `rt_${Date.now().toString(36)}_${randomBytes(6).toString('hex')}`;
+      opts.env = { ...(opts.env ?? {}), HIVE_RUNTIME_ID: runtimeId };
+      // The shim reads HIVE_GATE_TOOLS to know which PreToolUse calls to hard-deny
+      // if it can't reach the harness. Only set for a gated worker.
+      if (gateRequired) opts.env.HIVE_GATE_TOOLS = JSON.stringify(tools);
+      approvalSeed = { agentId, runtimeId, unattended, tools };
+    } catch (e) { seedErr = e; }
+    // Roll back resources provisioned BEFORE these pre-spawn refusals (worktree,
+    // broker grants) so a refused spawn can't leak a git worktree or a live broker
+    // capability keyed to this id (Codex R4 P2). No PTY exists yet, so we don't
+    // archive the agent — just release what we allocated.
+    const rollbackPreSpawn = (): void => {
+      try { integrationBroker.revoke(opts.id); } catch { /* best-effort */ }
+      try { gitBroker?.revoke(opts.id); } catch { /* best-effort */ }
+      try { taskBroker?.revoke(opts.id); } catch { /* best-effort */ }
+      const wt = worktreePaths.get(opts.id);
+      if (wt) {
+        const origCwd = worktreeOrigins.get(opts.id) ?? opts.cwd;
+        worktreePaths.delete(opts.id);
+        worktreeOrigins.delete(opts.id);
+        gitContexts.delete(opts.id);
+        try { void removeWorktree(origCwd, wt); } catch { /* best-effort */ }
+      }
+    };
+    if (seedErr && (gateRequired || couldBeGated)) {
+      // A worker that SHOULD be gated but whose seed failed must not launch — it
+      // would auto-allow the very tools we mean to hold for a human. When the
+      // failure happened before we could classify, `couldBeGated` still forces the
+      // safe refusal for any claude bypass worker.
+      rollbackPreSpawn();
+      return { ok: false, error: 'approval-gate seeding failed; refusing to spawn an ungated bypass worker' };
+    }
+    // The gate lives in the hook shim, which is wired ONLY when ensureAgent
+    // provisioned the agent's --settings. If provisioning did not happen for a
+    // gate-required (or possibly-gated) claude bypass worker, the shim never runs
+    // and every tool auto-allows — refuse the spawn (Codex R3/R4 P1-3). This holds
+    // even if the hive is disabled: a bypass worker with no gate must not launch.
+    if (!hiveProvisioned && (gateRequired || couldBeGated)) {
+      rollbackPreSpawn();
+      return { ok: false, error: 'approval-gate hooks were not provisioned; refusing to spawn an ungated bypass worker' };
+    }
+  }
   // Pre-accept Claude Code's bypass-mode warning + folder-trust dialog so the
   // agent (spawned with --permission-mode bypassPermissions) doesn't stall on an
   // interactive prompt it can't answer and exit code 1. Best-effort, never blocks.
@@ -2709,7 +3698,39 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
     await enableCodexRemoteForSpawn(opts, opts.hive.id);
   }
   const res = ptyManager.spawn(opts, owner);
-  if (res.ok) analytics.track('agent_spawned', { provider });
+  if (res.ok) {
+    analytics.track('agent_spawned', { provider });
+    // Only NOW that the PTY is genuinely live: bind it to its agent and seed the
+    // approval runtime with the SAME id we injected into the child env. A rejected
+    // spawn (e.g. duplicate id) leaves the incumbent worker's gate untouched.
+    if (opts.hive?.id) ptyToAgent.set(opts.id, opts.hive.id);
+    if (approvalSeed) {
+      const gateRequired = approvalSeed.unattended && approvalSeed.tools.length > 0;
+      try {
+        control.setRuntime(approvalSeed.agentId, approvalSeed.runtimeId, approvalSeed.unattended, approvalSeed.tools);
+        ptyToRuntime.set(opts.id, approvalSeed.runtimeId);
+      }
+      catch (e) {
+        // If we could NOT commit the gate for a gate-required worker, the live PTY
+        // would run ungated (HookServer's approvalRequired returns false without a
+        // seeded runtime). A graceful kill is only SIGHUP + a delayed SIGKILL, so
+        // the worker could run a policy tool during the grace window. HARD-KILL the
+        // whole process group IMMEDIATELY (SIGKILL) so it can execute nothing, then
+        // tear down. (Codex R3/R4 P1-3.) Non-gated workers just proceed.
+        if (gateRequired) {
+          console.error('[control] setRuntime failed for a gated worker — hard-killing the ungated PTY:', e);
+          try {
+            const pid = ptyManager.list().find((p) => p.id === opts.id)?.pid;
+            if (typeof pid === 'number') hardKillTree(pid); // synchronous SIGKILL to the group
+          } catch { /* fall through to graceful teardown */ }
+          try { ptyManager.kill(opts.id); } catch { /* best-effort */ }
+          try { teardownPty(opts.id); } catch { /* best-effort */ }
+          return { ok: false, error: 'approval-gate runtime commit failed; spawned PTY was terminated to avoid an ungated bypass worker' };
+        }
+        /* non-gated: never block spawn on approval-policy seeding */
+      }
+    }
+  }
   syncKeepAwake(); // arm the power-save blocker while ≥1 agent PTY is alive (#18)
   // Hand the resolved worktree path back to the renderer so it can persist it on
   // the agent (only set when isolation actually provisioned a worktree above).
@@ -2763,6 +3784,140 @@ ipcMain.handle('app:readClipboard', () => {
 // `claude config set -g theme`, which would also restyle the user's own
 // Claude sessions outside the app.
 
+// ─── IPC: git broker — PR panel reads + HUMAN-ONLY merge ────────────────────
+// These are reachable ONLY from a validated app window (never the agent broker
+// socket). Merge runs gh with the user's creds, bound to the exact head SHA.
+
+/** Validate that an IPC event came from a real, live app window whose frame is
+ *  the main frame — the guard for privileged (merge) operations. */
+function senderIsTrustedWindow(evt: Electron.IpcMainInvokeEvent): boolean {
+  const win = BrowserWindow.fromWebContents(evt.sender);
+  if (!win || win.isDestroyed()) return false;
+  if (!allWindows.has(win) && win !== mainWindow) return false;
+  // Must be the window's MAIN frame, not a sub-frame/iframe (#11).
+  try {
+    const sf = evt.senderFrame;
+    if (sf) {
+      if (sf.parent) return false;
+      if (sf !== evt.sender.mainFrame) return false;
+      // Only the packaged app origin may drive privileged IPC. In dev the app is
+      // served over http(s) from the vite dev server; in prod it's file://. We
+      // reject anything that navigated to a remote http(s) origin in prod.
+      const u = sf.url || '';
+      const okScheme = u.startsWith('file:') || u.startsWith('app://')
+        || (!app.isPackaged && (u.startsWith('http://localhost') || u.startsWith('http://127.0.0.1') || u.startsWith('http://[::1]')));
+      if (!okScheme) return false;
+    }
+  } catch { /* older electron — fall back to window-membership check above */ }
+  return true;
+}
+
+/** Build the GitMergeDeps (same runner + clean auth env as the broker). */
+function gitMergeDeps(): import('./gitMerge').GitMergeDeps {
+  return {
+    resolveExe: (t) => ptyManager.commandPath(t),
+    authEnv: buildGitBrokerAuthEnv,
+    brokerWorkDir: ensureGitBrokerWorkDir,
+    audit: (e) => {
+      // Reuse the broker audit log; tag it as a human merge.
+      appendGitBrokerAudit({ eventId: 'merge', at: e.at, agentId: 'human', op: e.op, repo: e.repo, prNumber: e.prNumber, oid: e.sha, ok: e.ok, error: e.error });
+    }
+  };
+}
+
+/** Resolve the repo (owner/repo) for a projectId, for the PR panel. */
+function repoForProject(projectId: string): string | null {
+  const p = (readConfig().projects ?? []).find((x) => x.id === projectId);
+  return p?.githubRepo && /^[^/\s]+\/[^/\s]+$/.test(p.githubRepo) ? p.githubRepo : null;
+}
+
+ipcMain.handle('git:guardStatus', async () => {
+  // Honest tiered label for the UI. "best-effort" is the ceiling without an OS
+  // sandbox; we NEVER claim "Enforced".
+  const suppressed = getLastCredSuppressed();
+  return {
+    brokerRunning: !!gitBroker && gitBroker.running(),
+    credSuppressed: suppressed === true,
+    // tier: 'active' once at least one agent spawned with full suppression;
+    // 'unknown' before any isolated spawn; 'degraded' if a spawn ran without it.
+    tier: suppressed === undefined ? 'unknown' : suppressed ? 'active' : 'degraded'
+  };
+});
+
+ipcMain.handle('git:prList', async (_evt, projectId: string, state?: string) => {
+  const repo = typeof projectId === 'string' ? repoForProject(projectId) : null;
+  if (!repo) return { ok: false as const, error: 'project has no configured githubRepo' };
+  const { listPrsForPanel } = await import('./gitMerge');
+  return listPrsForPanel(repo, gitMergeDeps(), typeof state === 'string' ? state : 'open');
+});
+
+ipcMain.handle('git:prView', async (_evt, projectId: string, number: number) => {
+  const repo = typeof projectId === 'string' ? repoForProject(projectId) : null;
+  if (!repo) return { ok: false as const, error: 'project has no configured githubRepo' };
+  const { viewPr } = await import('./gitMerge');
+  return viewPr(repo, Number(number), gitMergeDeps());
+});
+
+ipcMain.handle('git:prMerge', async (evt, args: { projectId: string; number: number; sha: string; strategy: 'squash' | 'merge' | 'rebase'; deleteBranch?: boolean }) => {
+  // HARD GATE: only a trusted app window can invoke merge.
+  if (!senderIsTrustedWindow(evt)) return { ok: false as const, error: 'merge must be initiated from the app window' };
+  if (!args || typeof args.projectId !== 'string') return { ok: false as const, error: 'invalid merge request' };
+  const repo = repoForProject(args.projectId);
+  if (!repo) return { ok: false as const, error: 'project has no configured githubRepo' };
+  const win = BrowserWindow.fromWebContents(evt.sender);
+  const { viewPr, mergePr } = await import('./gitMerge');
+  const deps = gitMergeDeps();
+  // Re-fetch for the native confirm dialog (show the user exactly what merges).
+  const cur = await viewPr(repo, Number(args.number), deps);
+  if (!cur.ok || !cur.pr) return { ok: false as const, error: cur.error || 'could not fetch PR' };
+  if (cur.pr.headSha && args.sha && cur.pr.headSha !== args.sha) {
+    return { ok: false as const, error: `head moved since you reviewed (now ${cur.pr.headSha.slice(0, 8)}) — refresh and re-review` };
+  }
+  const sha = cur.pr.headSha || args.sha;
+  const base = cur.pr.baseRefName;
+  const strategy = ['squash', 'merge', 'rebase'].includes(args.strategy) ? args.strategy : 'squash';
+  // Bind the base to the project's configured default (#12): refuse to merge a PR
+  // that targets anything other than the project's known base branch.
+  const proj = (readConfig().projects ?? []).find((x) => x.id === args.projectId);
+  const expectedBase = proj?.defaultBranch;
+  if (expectedBase && base && base !== expectedBase) {
+    return { ok: false as const, error: `PR targets '${base}', not the project base '${expectedBase}' — refusing to merge` };
+  }
+  // Native confirm dialog attached to the window — a real OS gesture, not a
+  // renderer modal. Shows repo/#/title/base←head/SHA/strategy.
+  const detail =
+    `${repo} #${cur.pr.number}\n${cur.pr.title}\n${base} ← ${cur.pr.headRefName}\n` +
+    `head ${sha.slice(0, 10)}\nstrategy: ${strategy}\n\nOnly you can merge. This runs with your GitHub credentials.`;
+  const choice = await dialog.showMessageBox(win ?? undefined as unknown as BrowserWindow, {
+    type: 'warning',
+    buttons: ['Cancel', `Merge (${strategy})`],
+    defaultId: 0,
+    cancelId: 0,
+    title: 'Confirm merge',
+    message: `Merge PR #${cur.pr.number}?`,
+    detail
+  });
+  if (choice.response !== 1) return { ok: false as const, error: 'cancelled' };
+  return mergePr({ repo, number: Number(args.number), sha, base, strategy: strategy as 'squash' | 'merge' | 'rebase', deleteBranch: !!args.deleteBranch }, deps);
+});
+
+ipcMain.handle('git:prReady', async (evt, args: { projectId: string; number: number }) => {
+  // HUMAN-ONLY: mark a draft PR ready. Only from a trusted app window (#16).
+  if (!senderIsTrustedWindow(evt)) return { ok: false as const, error: 'must be initiated from the app window' };
+  if (!args || typeof args.projectId !== 'string') return { ok: false as const, error: 'invalid request' };
+  const repo = repoForProject(args.projectId);
+  if (!repo) return { ok: false as const, error: 'project has no configured githubRepo' };
+  const win = BrowserWindow.fromWebContents(evt.sender);
+  const choice = await dialog.showMessageBox(win ?? undefined as unknown as BrowserWindow, {
+    type: 'question', buttons: ['Cancel', 'Mark ready'], defaultId: 0, cancelId: 0,
+    title: 'Mark PR ready', message: `Mark PR #${args.number} ready for review?`,
+    detail: `${repo} #${args.number}\n\nThis takes the PR out of draft so it can be merged.`
+  });
+  if (choice.response !== 1) return { ok: false as const, error: 'cancelled' };
+  const { markReady } = await import('./gitMerge');
+  return markReady({ repo, number: Number(args.number) }, gitMergeDeps());
+});
+
 // ─── IPC: folder picker ─────────────────────────────────────────────────────
 ipcMain.handle('dialog:chooseFolder', async (evt) => {
   const win = BrowserWindow.fromWebContents(evt.sender);
@@ -2806,6 +3961,30 @@ ipcMain.handle('integrations:remove', (_evt, payload: unknown) => {
   const p = (payload ?? {}) as { id?: unknown };
   if (typeof p.id !== 'string' || !p.id) return { ok: false, error: 'id required' };
   return integrations.removeRecord(p.id);
+});
+// ─── IPC: MCP library (import user's Cursor MCP servers) ─────────────────────
+// Read-only PREVIEW of importable servers from ~/.cursor/mcp.json (secrets
+// redacted to key names / host only), the import action (persists metadata to
+// config + secret VALUES to safeStorage), and per-server enable/grant/remove. The
+// office library is empty + ungranted by default; nothing is provisioned to an
+// agent until the user enables a server AND grants it (by id/role).
+ipcMain.handle('mcp:listImportable', () => mcpImport.listImportCandidates());
+ipcMain.handle('mcp:import', (_evt, payload: unknown) => {
+  const p = (payload ?? {}) as { keys?: unknown };
+  const keys = Array.isArray(p.keys) ? p.keys.filter((k): k is string => typeof k === 'string') : [];
+  if (!keys.length) return { ok: false, error: 'no servers selected' };
+  return mcpImport.importServers(keys);
+});
+ipcMain.handle('mcp:listUser', () => mcpImport.listUserMcpServers());
+ipcMain.handle('mcp:updateUser', (_evt, payload: unknown) => {
+  const p = (payload ?? {}) as { id?: unknown; patch?: unknown };
+  if (typeof p.id !== 'string' || !p.id) return { ok: false, error: 'id required' };
+  return mcpImport.updateUserMcpServer(p.id, (p.patch ?? {}) as Record<string, never>);
+});
+ipcMain.handle('mcp:removeUser', (_evt, payload: unknown) => {
+  const p = (payload ?? {}) as { id?: unknown };
+  if (typeof p.id !== 'string' || !p.id) return { ok: false, error: 'id required' };
+  return mcpImport.removeUserMcpServer(p.id);
 });
 // ─── IPC: per-CLI-provider BYOK keys (write-only) ────────────────────────────
 // API keys for the backend model-providers the non-Claude CLIs use are stored
@@ -2857,7 +4036,26 @@ ipcMain.handle('integrations:test', async (_evt, payload: unknown) => {
 // ─── IPC: config ────────────────────────────────────────────────────────────
 ipcMain.handle('config:get', (): HarnessConfig => readConfig());
 ipcMain.handle('config:update', (_evt, patch: Partial<HarnessConfig>) => {
-  const next = writeConfig(patch);
+  // Sanitize the GLOBAL approval-tool policy on the way in (same gate the
+  // per-project path uses) so junk never persists. Contract-preserving: this
+  // handler returns HarnessConfig, so a malformed list is COERCED to its valid
+  // subset (blanks/dupes/malformed dropped, capped) rather than failing the
+  // whole config write. `effectiveApprovalTools` also re-sanitizes at read time,
+  // so even a hand-edited config on disk can never mis-gate a worker.
+  let safePatch = patch;
+  if (patch && Object.prototype.hasOwnProperty.call(patch, 'approvalTools')) {
+    // Coerce (drop bad entries individually) — a single malformed tool name must
+    // not silently erase the whole valid list (Codex P1-5). The sanitized value
+    // is returned in `next`, so the UI reconciles its text field to it.
+    safePatch = { ...patch, approvalTools: projects.coerceToolList(patch.approvalTools) };
+  }
+  // PRIVILEGED-FIELD FIREWALL (verification bookends): projects[] carries the
+  // per-project `verifyCommand` — intentional automatic code execution. It may be
+  // written ONLY through `projects:upsert` (trusted-window + native confirm). Strip
+  // any privileged keys that ride in on this generic bulk-config path so they can
+  // never bypass those gates (an unvalidated blob would also skip the sanitizers).
+  safePatch = projects.stripPrivilegedConfigFields(safePatch as Record<string, unknown>) as Partial<HarnessConfig>;
+  const next = writeConfig(safePatch);
   // Live opt-in/out from Settings → Privacy (TELEMETRY.md).
   if (typeof patch?.telemetryEnabled === 'boolean') analytics.setEnabled(patch.telemetryEnabled);
   return next;
@@ -2900,6 +4098,8 @@ ipcMain.handle('config:changeHome', async (_evt, payload: unknown) => {
   try { stopWebhookDoneObserver(); } catch (e) { console.error('[changeHome] stopWebhookDoneObserver:', e); }
   try { stopEphemeralWorkerWatcher(); } catch (e) { console.error('[changeHome] stopWorkerWatcher:', e); }
   try { integrationBroker.stop(); } catch (e) { console.error('[changeHome] broker.stop:', e); }
+  try { gitBroker?.stop(); gitBroker = null; } catch (e) { console.error('[changeHome] gitBroker.stop:', e); }
+  try { taskBroker?.stop(); taskBroker = null; } catch (e) { console.error('[changeHome] taskBroker.stop:', e); }
   try { hive.stopRouter(); } catch (e) { console.error('[changeHome] stopRouter:', e); }
   try { hookServer.stop(); } catch (e) { console.error('[changeHome] hookServer.stop:', e); }
   try { stopSlackServer(); } catch (e) { console.error('[changeHome] slack.stop:', e); }
@@ -2936,6 +4136,9 @@ ipcMain.handle('config:changeHome', async (_evt, payload: unknown) => {
   // (Identical recovery path to resetAll — relaunch is the clean re-bind.)
   allowQuit = true;
   writeConfig({ harnessHome: newHome });
+  // app.exit() below skips will-quit, so stop the capture sidecar here (bounded,
+  // synchronous) or we'd orphan it and leave a meeting stuck in CAPTURING.
+  try { meeting.detector.stop(); meeting.capture.killSync(); } catch (e) { console.error('[changeHome] meeting.killSync:', e); }
   try { ptyManager.killAll(); } catch (e) { console.error('[changeHome] killAll:', e); }
   app.relaunch();
   app.exit(0);
@@ -3076,17 +4279,143 @@ ipcMain.handle('hive:send', (_evt, partial: Partial<HiveMessage>, from: unknown)
   const msg = hive.send(partial ?? {}, typeof from === 'string' ? from : 'system');
   return { ok: true, message: msg };
 });
-ipcMain.handle('hive:writeTasks', (_evt, tasks: unknown) => {
-  if (!Array.isArray(tasks)) return { ok: false, error: 'invalid tasks' };
-  if (!hive.enabled()) return { ok: false, error: 'hive disabled (no harnessHome)' };
-  hive.writeTasks(tasks as HiveTask[]);
-  return { ok: true };
+// Transactional, single-card task mutations (replaces the old wholesale
+// hive:writeTasks, which let the renderer persist a stale full-ledger snapshot).
+// Each validates its payload and routes through a rev-checked / semantic-CAS
+// primitive in hive.ts. A corrupt ledger makes the strict read THROW, which we
+// turn into {ok:false} here rather than overwriting the board.
+ipcMain.handle('hive:moveTask', (_evt, arg: unknown) => {
+  if (!hive.enabled()) return { ok: false, reason: 'hive disabled (no harnessHome)' };
+  const a = (arg ?? {}) as Record<string, unknown>;
+  const id = a.id;
+  const status = a.status;
+  if (typeof id !== 'string') return { ok: false, reason: 'invalid id' };
+  if (status !== 'todo' && status !== 'doing' && status !== 'blocked' && status !== 'done') {
+    return { ok: false, reason: 'invalid status' };
+  }
+  const expectRev = typeof a.expectRev === 'number' ? a.expectRev : undefined;
+  try {
+    return hive.moveTask(id, status, { expectRev });
+  } catch (e) {
+    return { ok: false, reason: e instanceof Error ? e.message : 'ledger error' };
+  }
+});
+ipcMain.handle('hive:insertTask', (_evt, card: unknown) => {
+  if (!hive.enabled()) return { ok: false, reason: 'hive disabled (no harnessHome)' };
+  const c = (card ?? {}) as Record<string, unknown>;
+  if (typeof c.id !== 'string' || typeof c.title !== 'string') return { ok: false, reason: 'invalid card (id+title required)' };
+  // Normalize the minimum shape; ignore any client-sent rev (insert always rev:0).
+  const clean: HiveTask = {
+    id: c.id,
+    title: c.title,
+    description: typeof c.description === 'string' ? c.description : undefined,
+    status: 'todo',
+    dependsOn: Array.isArray(c.dependsOn) ? (c.dependsOn.filter((x) => typeof x === 'string') as string[]) : [],
+    priority: typeof c.priority === 'number' ? c.priority : 1,
+    createdAt: typeof c.createdAt === 'string' ? c.createdAt : new Date().toISOString(),
+    ...(c.slack && typeof c.slack === 'object' ? { slack: c.slack as HiveTask['slack'] } : {})
+  };
+  try {
+    return hive.insertTask(clean);
+  } catch (e) {
+    return { ok: false, reason: e instanceof Error ? e.message : 'ledger error' };
+  }
+});
+ipcMain.handle('hive:deleteTask', (_evt, arg: unknown) => {
+  if (!hive.enabled()) return { ok: false, reason: 'hive disabled (no harnessHome)' };
+  const a = (arg ?? {}) as Record<string, unknown>;
+  if (typeof a.id !== 'string') return { ok: false, reason: 'invalid id' };
+  const expectRev = typeof a.expectRev === 'number' ? a.expectRev : undefined;
+  try {
+    return hive.deleteTask(a.id, { expectRev });
+  } catch (e) {
+    return { ok: false, reason: e instanceof Error ? e.message : 'ledger error' };
+  }
+});
+ipcMain.handle('hive:resolveHumanQuestion', (_evt, arg: unknown) => {
+  if (!hive.enabled()) return { ok: false, reason: 'hive disabled (no harnessHome)' };
+  const a = (arg ?? {}) as Record<string, unknown>;
+  if (typeof a.id !== 'string') return { ok: false, reason: 'invalid id' };
+  const t = (a.target ?? {}) as Record<string, unknown>;
+  const target = {
+    qaId: typeof t.qaId === 'string' ? t.qaId : undefined,
+    q: typeof t.q === 'string' ? t.q : undefined,
+    askedAt: typeof t.askedAt === 'string' ? t.askedAt : undefined
+  };
+  if (!target.qaId && target.q === undefined) return { ok: false, reason: 'no target (need qaId or q)' };
+  const act = (a.action ?? {}) as Record<string, unknown>;
+  let action: { kind: 'answer'; answer: string } | { kind: 'dismiss' };
+  if (act.kind === 'answer') {
+    if (typeof act.answer !== 'string' || !act.answer.trim()) return { ok: false, reason: 'empty answer' };
+    action = { kind: 'answer', answer: act.answer };
+  } else if (act.kind === 'dismiss') {
+    action = { kind: 'dismiss' };
+  } else {
+    return { ok: false, reason: 'invalid action (answer|dismiss)' };
+  }
+  try {
+    return hive.resolveHumanQuestion(a.id, target, action);
+  } catch (e) {
+    return { ok: false, reason: e instanceof Error ? e.message : 'ledger error' };
+  }
 });
 ipcMain.handle('hive:setArchived', (_evt, id: unknown, archived: unknown) => {
   if (typeof id !== 'string') return { ok: false, error: 'invalid id' };
   if (!hive.enabled()) return { ok: false, error: 'hive disabled (no harnessHome)' };
   hive.setArchived(id, archived === true);
   return { ok: true };
+});
+// Update an agent's org metadata (rank / report-chain / projects / model / floater).
+// Validated + persisted in hive.updateAgentMeta (rejects cycles, protected god, etc.).
+ipcMain.handle('hive:updateAgentMeta', (_evt, id: unknown, patch: unknown) => {
+  if (typeof id !== 'string') return { ok: false, reason: 'invalid id' };
+  if (!hive.enabled()) return { ok: false, reason: 'hive disabled (no harnessHome)' };
+  const p = (patch ?? {}) as Record<string, unknown>;
+  const clean: Parameters<typeof hive.updateAgentMeta>[1] = {};
+  if (typeof p.orgRole === 'string') clean.orgRole = p.orgRole as import('./hive').OrgRole;
+  if (p.reportsTo === null || typeof p.reportsTo === 'string') clean.reportsTo = p.reportsTo as string | null;
+  if (Array.isArray(p.projects)) clean.projects = p.projects.filter((x): x is string => typeof x === 'string');
+  if (p.model === null || typeof p.model === 'string') clean.model = p.model as string | null;
+  if (typeof p.canWorkAnyProject === 'boolean') clean.canWorkAnyProject = p.canWorkAnyProject;
+  return hive.updateAgentMeta(id, clean);
+});
+// ─── IPC: projects registry (validated CRUD over config.projects) ────────────
+ipcMain.handle('projects:list', () => projects.listProjects());
+ipcMain.handle('projects:upsert', async (evt, project: unknown) => {
+  // TRUSTED-WINDOW ONLY: a project carries the verifyCommand — INTENTIONAL automatic
+  // code execution on task completion. Writing it from anything but the app window is
+  // refused so a compromised/renderer-injected path can't provision a payload.
+  if (!senderIsTrustedWindow(evt)) return { ok: false as const, error: 'projects can only be edited from the app window' };
+  // Validate FIRST (so we compare a sanitized command, and reject junk up front).
+  const validated = projects.validateProject(project);
+  if (!validated.ok) return validated;
+  // NATIVE CONFIRM on a verifyCommand CHANGE (add or edit). The command runs with
+  // your privileges whenever a task on this project completes — a real OS gesture is
+  // required to arm it, so it can never be enabled silently.
+  const prev = projects.listProjects().find((p) => p.id === validated.value.id);
+  const nextCmd = validated.value.verifyCommand ?? '';
+  const prevCmd = prev?.verifyCommand ?? '';
+  if (nextCmd && nextCmd !== prevCmd) {
+    const win = BrowserWindow.fromWebContents(evt.sender);
+    const choice = await dialog.showMessageBox(win ?? undefined as unknown as BrowserWindow, {
+      type: 'warning',
+      buttons: ['Cancel', 'Enable verification command'],
+      defaultId: 0,
+      cancelId: 0,
+      title: 'Confirm verification command',
+      message: `Run this command automatically when a task on "${validated.value.name}" completes?`,
+      detail:
+        `${nextCmd}\n\n` +
+        'This is NOT a sandbox — it runs in the project worktree with YOUR privileges every time a task finishes, ' +
+        'like a git hook you configured. Only enable a command you trust.'
+    });
+    if (choice.response !== 1) return { ok: false as const, error: 'cancelled' };
+  }
+  return projects.upsertProject(validated.value);
+});
+ipcMain.handle('projects:remove', (evt, id: unknown) => {
+  if (!senderIsTrustedWindow(evt)) return { ok: false as const, error: 'projects can only be edited from the app window' };
+  return typeof id === 'string' ? projects.removeProject(id) : { ok: false };
 });
 
 // ─── IPC: semantic memory (MemPalace CLI) ───────────────────────────────────
@@ -3148,6 +4477,122 @@ ipcMain.handle('kg:addFiles', async (evt) => {
     }
   });
   return { ok: true as const, results };
+});
+
+// ─── IPC: meeting recorder ──────────────────────────────────────────────────
+// Latest auto-detect suggestions, kept so a window that opens/reloads after the
+// event still sees the current suggestion via meeting:status. Cleared once acted
+// on (recording started/stopped) or dismissed by the user. TTL guards staleness.
+const SUGGEST_TTL_MS = 90_000;
+let lastSuggestStart: { at: number; window: unknown } | null = null;
+let lastSuggestEnd: { at: number } | null = null;
+
+// A DEDICATED display-sleep blocker held ONLY while a meeting is recording — the
+// screen must stay awake or ScreenCaptureKit stops producing frames. Independent
+// of the agents keep-awake so stopping one never affects the other.
+let meetingKeepAwakeId: number | null = null;
+function setMeetingKeepAwake(on: boolean): void {
+  try {
+    if (on && meetingKeepAwakeId === null) {
+      meetingKeepAwakeId = powerSaveBlocker.start('prevent-display-sleep');
+      console.log('[power] keep-awake ON (prevent-display-sleep) — meeting recording');
+    } else if (!on && meetingKeepAwakeId !== null) {
+      if (powerSaveBlocker.isStarted(meetingKeepAwakeId)) powerSaveBlocker.stop(meetingKeepAwakeId);
+      meetingKeepAwakeId = null;
+      console.log('[power] keep-awake off — meeting recording ended');
+    }
+  } catch (e) { console.error('[power] meeting keep-awake:', e); }
+}
+// Forward manager lifecycle events to every live window so the Meetings tab can
+// react in real time (recording state, frame-health, progress, failures).
+for (const ev of ['recording-started', 'recording-stopped', 'cancelled', 'progress', 'failed', 'warning', 'frames', 'stream_stopped', 'capture-error', 'suggest-start', 'suggest-end']) {
+  meeting.on(ev, (payload: unknown) => {
+    // Remember the latest auto-detect suggestion so a window opening AFTER the
+    // event still sees it via meeting:status (events are fire-and-forget).
+    if (ev === 'suggest-start') lastSuggestStart = { at: Date.now(), window: payload };
+    else if (ev === 'recording-started' || ev === 'cancelled') lastSuggestStart = null;
+    if (ev === 'suggest-end') lastSuggestEnd = { at: Date.now() };
+    else if (ev === 'recording-stopped' || ev === 'recording-started') lastSuggestEnd = null;
+    // Hold a display-sleep blocker for the lifetime of the capture only.
+    if (ev === 'recording-started') setMeetingKeepAwake(true);
+    else if (ev === 'recording-stopped' || ev === 'cancelled' || ev === 'failed' || ev === 'capture-error') setMeetingKeepAwake(false);
+    // Broadcast to EVERY live window, not just the primary — any floor may have
+    // the Meetings tab open.
+    for (const w of allWindows) {
+      if (w.isDestroyed() || w.webContents.isDestroyed()) continue;
+      try { w.webContents.send('meeting:event', { event: ev, payload }); } catch { /* window gone */ }
+    }
+  });
+}
+ipcMain.handle('meeting:status', () => {
+  const base = meeting.status();
+  // Suggestions expire (TTL) and are meaningless once recording, so only surface
+  // a suggest-start when idle and a suggest-end when recording.
+  const now = Date.now();
+  const freshStart = lastSuggestStart && now - lastSuggestStart.at < SUGGEST_TTL_MS ? lastSuggestStart.window : null;
+  const freshEnd = lastSuggestEnd && now - lastSuggestEnd.at < SUGGEST_TTL_MS;
+  return {
+    ...base,
+    suggestStart: !base.recording ? freshStart : null,
+    suggestEnd: base.recording ? !!freshEnd : false
+  };
+});
+// The user dismissed a suggestion in one window — clear it for all windows.
+ipcMain.handle('meeting:dismissSuggestion', (_evt, which: unknown) => {
+  if (which === 'start') lastSuggestStart = null;
+  else if (which === 'end') lastSuggestEnd = null;
+  else { lastSuggestStart = null; lastSuggestEnd = null; }
+  return { ok: true };
+});
+ipcMain.handle('meeting:listWindows', () => meeting.listWindows());
+ipcMain.handle('meeting:list', () => meeting.store.list());
+// Meeting ids are randomUUID()s. Validate strictly before any of them reaches a
+// filesystem path (defence against `..`/separators escaping <home>/meetings).
+const isMeetingId = (v: unknown): v is string =>
+  typeof v === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v);
+ipcMain.handle('meeting:get', (_evt, id: unknown) =>
+  (isMeetingId(id) ? meeting.store.read(id) : null));
+ipcMain.handle('meeting:start', (_evt, opts: unknown) => {
+  const o = (opts ?? {}) as Record<string, unknown>;
+  if (typeof o.windowId !== 'number') return { ok: false, error: 'windowId required' };
+  return meeting.startRecording({
+    windowId: o.windowId,
+    title: typeof o.title === 'string' ? o.title : 'Meeting',
+    app: typeof o.app === 'string' ? o.app : '',
+    bundleId: typeof o.bundleId === 'string' ? o.bundleId : '',
+    mic: o.mic !== false,
+    system: o.system !== false
+  });
+});
+ipcMain.handle('meeting:stop', () => meeting.stopRecording());
+ipcMain.handle('meeting:cancel', () => meeting.cancelRecording());
+ipcMain.handle('meeting:purge', (_evt, id: unknown) => {
+  if (!isMeetingId(id)) return Promise.resolve({ ok: false, error: 'invalid meeting id' });
+  return meeting.requestPurge(id);
+});
+ipcMain.handle('meeting:getSettings', () => readConfig().meeting ?? {});
+ipcMain.handle('meeting:setSettings', (_evt, patch: unknown) => {
+  if (!patch || typeof patch !== 'object') return { ok: false, error: 'invalid settings' };
+  const v = sanitizeMeetingSettings(patch as Record<string, unknown>);
+  if (!v.ok) return { ok: false, error: v.error };
+  const cur = readConfig().meeting ?? {};
+  writeConfig({ meeting: { ...cur, ...v.value } });
+  meeting.transcriber.resetCache();
+  meeting.syncDetector(); // enable/disable the auto-detect poll loop on the fly
+  return { ok: true, meeting: readConfig().meeting };
+});
+// Pick an Obsidian vault folder for filing meeting notes.
+ipcMain.handle('meeting:pickVault', async (evt) => {
+  const win = BrowserWindow.fromWebContents(evt.sender);
+  if (!win) return { ok: false as const, error: 'no window' };
+  const res = await dialog.showOpenDialog(win, {
+    properties: ['openDirectory'],
+    title: 'Choose your Obsidian vault (or any folder) for meeting notes'
+  });
+  if (res.canceled || res.filePaths.length === 0) return { ok: false as const, error: 'cancelled' };
+  const cur = readConfig().meeting ?? {};
+  writeConfig({ meeting: { ...cur, obsidianVaultPath: res.filePaths[0] } });
+  return { ok: true as const, path: res.filePaths[0] };
 });
 
 // ─── IPC: composer attachments (images + arbitrary files, attached by PATH) ──
@@ -3216,6 +4661,8 @@ function teardownAndQuit(): void {
   try { stopWebhookDoneObserver(); } catch (e) { console.error('[quit] stopWebhookDoneObserver:', e); }
   try { stopEphemeralWorkerWatcher(); } catch (e) { console.error('[quit] stopWorkerWatcher:', e); }
   try { integrationBroker.stop(); } catch (e) { console.error('[quit] broker.stop:', e); }
+  try { gitBroker?.stop(); } catch (e) { console.error('[quit] gitBroker.stop:', e); }
+  try { taskBroker?.stop(); } catch (e) { console.error('[quit] taskBroker.stop:', e); }
   try { hive.stopRouter(); } catch (e) { console.error('[quit] stopRouter:', e); }
   try { hookServer.stop(); } catch (e) { console.error('[quit] hookServer.stop:', e); }
   try { telemetry.stop(); } catch (e) { console.error('[quit] telemetry.stop:', e); }
@@ -3225,6 +4672,10 @@ function teardownAndQuit(): void {
   try { reflector.stop(); } catch (e) { console.error('[quit] reflector.stop:', e); }
   try { persist.close(); } catch (e) { console.error('[quit] persist.close:', e); }
   try { hive.stopAllProxyBridges(); } catch (e) { console.error('[quit] stopAllProxyBridges:', e); }
+  // Stop the meeting detector poll now; the capture sidecar itself is finalized
+  // gracefully in the will-quit handler (which app.quit() below triggers), so we
+  // don't SIGKILL it here and corrupt in-flight media.
+  try { meeting.detector.stop(); } catch (e) { console.error('[quit] meeting.detector.stop:', e); }
   try { ptyManager.killAll(); } catch (e) { console.error('[quit] killAll:', e); }
   app.quit();
 }
@@ -3261,6 +4712,199 @@ const closingTime = new ClosingTimeController(
   control
 );
 hive.setRoutedObserver((msg, targets) => closingTime.onRouted(msg, targets));
+// Escalation routing needs the live project→PM map. Provide it lazily from config
+// so the Hive stays decoupled (it never imports config.ts). Absent/empty projects
+// ⇒ escalation falls back to reportsTo then god (legacy flat behaviour).
+hive.setProjectsProvider(() =>
+  (readConfig().projects ?? []).map((p) => ({ id: p.id, primaryManagerId: p.primaryManagerId ?? null }))
+);
+
+// ─── Per-task REVIEW GATE ("Sentinel in the loop", ported from Homer) ─────────
+// When a card whose project declares reviewerIds reaches 'done', an INDEPENDENT
+// reviewer agent judges the pinned diff (fail-closed PASS/FAIL). See reviewGate.ts
+// + docs/ORG_MODEL_HIERARCHY.md. This is an IN-APP org gate; it never touches
+// GitHub mergeability (the human is still the only merger — docs/GIT_BROKER_GATE.md).
+const REVIEW_DIFF_MAX_BYTES = 200_000; // hard cap on the patch we embed for a reviewer
+
+/** Read-only main-side git — no creds needed, scoped to a worktree. Never throws. */
+function readonlyGit(cwd: string, args: string[]): { ok: boolean; out: string } {
+  try {
+    const r = spawnSync('git', ['-c', 'core.hooksPath=/dev/null', ...args], {
+      cwd, encoding: 'utf8', timeout: 10_000, maxBuffer: 8 * 1024 * 1024
+    });
+    return { ok: r.status === 0, out: r.stdout ?? '' };
+  } catch { return { ok: false, out: '' }; }
+}
+
+/** Compute the pinned diff for a done card's assignee, main-side + read-only,
+ *  from the agent's authoritative git context (worktree + base branch). Diffs the
+ *  merge-base of base..HEAD so only THIS branch's work is shown. Returns null when
+ *  there is no live git context (⇒ the gate parks the card as an infra block). */
+function computeReviewDiff(task: GateTask): DiffSnapshot | null {
+  const assignee = task.assignee;
+  if (!assignee) return null;
+  const ctx = gitContexts.getByAgent(assignee);
+  if (!ctx || !ctx.worktreePath || !existsSync(ctx.worktreePath)) return null;
+  const cwd = ctx.worktreePath;
+  const head = readonlyGit(cwd, ['rev-parse', 'HEAD']);
+  if (!head.ok || !head.out.trim()) return null;
+  const headSha = head.out.trim();
+  // Base = merge-base(baseBranch, HEAD) so we show only this branch's commits.
+  const baseRef = ctx.baseBranch || 'HEAD';
+  const mb = readonlyGit(cwd, ['merge-base', baseRef, 'HEAD']);
+  const baseSha = (mb.ok && mb.out.trim()) ? mb.out.trim() : baseRef;
+  const nameStatusR = readonlyGit(cwd, ['diff', '--name-status', `${baseSha}..${headSha}`]);
+  const patchR = readonlyGit(cwd, ['diff', `${baseSha}..${headSha}`]);
+  // FAIL-CLOSED: if EITHER git read failed we cannot trust the review input — return
+  // null so the gate parks the card as a diff_error (never review/accept a partial
+  // or empty result that a failed command produced).
+  if (!nameStatusR.ok || !patchR.ok) return null;
+  const nameStatus = nameStatusR.out ?? '';
+  let patch = patchR.out ?? '';
+  const truncated = Buffer.byteLength(patch, 'utf8') > REVIEW_DIFF_MAX_BYTES;
+  if (truncated) patch = patch.slice(0, REVIEW_DIFF_MAX_BYTES);
+  const empty = !nameStatus.trim() && !patch.trim();
+  const diffHash = createHash('sha256').update(`${baseSha}\n${headSha}\n${nameStatus}\n${patch}`).digest('hex').slice(0, 16);
+  return { baseSha, headSha, diffHash, patch, nameStatus, truncated, empty };
+}
+
+/** Run the deterministic verification bookend for a task's worktree. Resolves the
+ *  worktree from the AUTHORITATIVE git context (must match the task's project), runs
+ *  the project's verifyCommand via the bounded, scrubbed-env, process-tree-killing
+ *  runner, and classifies the facts. Returns null when verification isn't configured. */
+async function computeVerification(task: GateTask, proj: GateProjectConfig): Promise<{
+  result: ReturnType<typeof classifyVerification>;
+  disposition: 'pass' | 'work-defect' | 'infra';
+  headSha?: string; commandHash?: string; durationMs?: number; outputTail?: string; outputTruncated?: boolean;
+} | null> {
+  const command = (proj.verifyCommand ?? '').trim();
+  if (!command) return null; // not configured
+  const assignee = task.assignee;
+  // Worktree IDENTITY guard (Codex plan review + review P1): resolve ONLY from the
+  // authoritative git context, and require it to belong to the SAME project as the
+  // task, with BOTH ids present and EXACTLY equal. A missing task.projectId or a
+  // context with projectId:null (agent spawned/restored without a project) must
+  // REFUSE — we never run a project's shell command in an unbound/unrelated worktree.
+  const ctx = assignee ? gitContexts.getByAgent(assignee) : undefined;
+  const projectBound = !!ctx && !!ctx.projectId && !!task.projectId && ctx.projectId === task.projectId;
+  if (!ctx || !ctx.worktreePath || !existsSync(ctx.worktreePath) || !projectBound) {
+    const facts = { hasCommand: true, cleanBefore: null as boolean | null };
+    const result = classifyVerification(facts);
+    return { result, disposition: verificationDisposition(result.outcome) };
+  }
+  const timeoutMs = projects.effectiveVerifyTimeout(proj.verifyTimeoutMs);
+  // Login-shell PATH: a Finder-launched packaged app inherits a minimal PATH that
+  // lacks node/npm/nvm etc, which would make `npm test` exit 127 and be misread as a
+  // worker test failure. Seed the command with the same PATH the user's shell sees.
+  const facts = await runVerification({
+    cwd: ctx.worktreePath, expectedRoot: ctx.worktreePath, command, timeoutMs,
+    resolvedPath: userShellPath()
+  });
+  const result = classifyVerification(facts);
+  const commandHash = commandHashOf(command); // shared w/ the controller cache
+  return {
+    result,
+    disposition: verificationDisposition(result.outcome),
+    headSha: facts.headAfter ?? facts.headBefore ?? undefined,
+    commandHash,
+    durationMs: facts.durationMs,
+    outputTail: facts.outputTail,
+    outputTruncated: facts.outputTruncated
+  };
+}
+
+/** Execution-free worktree-clean probe for reviewer-PASS finalization (review P1).
+ *  Same authoritative worktree-identity guard as computeVerification, but reads only
+ *  git status/HEAD — never runs the command. Returns null when verification isn't
+ *  configured (nothing to re-check). */
+async function computeRecheck(task: GateTask, proj: GateProjectConfig): Promise<{ kind: 'clean' | 'dirty' | 'infra'; headSha?: string | null; reason?: string } | null> {
+  const command = (proj.verifyCommand ?? '').trim();
+  if (!command) return null;
+  const assignee = task.assignee;
+  const ctx = assignee ? gitContexts.getByAgent(assignee) : undefined;
+  const projectBound = !!ctx && !!ctx.projectId && !!task.projectId && ctx.projectId === task.projectId;
+  if (!ctx || !ctx.worktreePath || !existsSync(ctx.worktreePath) || !projectBound) {
+    return { kind: 'infra', reason: 'worktree_context_unavailable' };
+  }
+  return recheckWorktreeClean({ cwd: ctx.worktreePath, expectedRoot: ctx.worktreePath });
+}
+
+const reviewGate = new ReviewGateController({
+  readTasks: () => {
+    try { return ((hive.tasks() as { tasks?: GateTask[] }).tasks ?? []); } catch { return []; }
+  },
+  readProjects: () => (readConfig().projects ?? []).map((p) => ({
+    id: p.id, reviewerIds: p.reviewerIds, reviewPolicy: p.reviewPolicy,
+    reviewMaxRounds: p.reviewMaxRounds, primaryManagerId: p.primaryManagerId ?? null,
+    verifyCommand: p.verifyCommand, verifyTimeoutMs: p.verifyTimeoutMs
+  })),
+  readAgents: () => hive.registry().agents,
+  liveIds: () => new Set(ptyToAgent.values()),
+  receivable: (provider) => canReceiveInbox(provider as AgentProvider | undefined),
+  computeDiff: computeReviewDiff,
+  currentHead: (task) => {
+    const ctx = task.assignee ? gitContexts.getByAgent(task.assignee) : undefined;
+    if (!ctx || !ctx.worktreePath || !existsSync(ctx.worktreePath)) return null;
+    const head = readonlyGit(ctx.worktreePath, ['rev-parse', 'HEAD']);
+    return head.ok && head.out.trim() ? head.out.trim() : null;
+  },
+  verify: computeVerification,
+  recordVerification: (taskId, attemptId, payload, opts) => hive.recordVerificationResult(taskId, attemptId, payload, opts),
+  recheckClean: computeRecheck,
+  finalizeVerifiedPass: (taskId, binding, check, opts) => hive.finalizeVerifiedPass(taskId, binding, check, opts),
+  openReview: (taskId, pin) => hive.openReview(taskId, pin),
+  markPending: (taskId, attemptId, reviewerId, requestMessageId) => hive.markReviewPending(taskId, attemptId, reviewerId, requestMessageId),
+  markSkipped: (taskId, pin, reason) => { hive.markReviewSkipped(taskId, pin, reason); },
+  blockInfra: (taskId, classification) => { hive.blockReviewInfra(taskId, classification); },
+  recordVerdict: (taskId, reply, opts) => hive.recordReviewVerdict(taskId, reply, opts),
+  send: (partial, from) => hive.send(partial as Partial<HiveMessage>, from).id,
+  log: (line) => { console.log('[reviewGate]', line); }
+});
+// Capture reviewer verdict replies as they route (additive subscriber — does not
+// clobber the closing-time observer).
+hive.subscribeRoutedObserver((msg) => reviewGate.onRouted(msg));
+// Reconciliation tick: dispatches reviews for newly-done cards + recovers pending
+// reviews after a restart. 5s cadence matches the Slack/webhook observers.
+// tick() is async (a card may need a verification suite run). Guard against
+// overlapping ticks with a re-entrancy flag, and never let a rejection break the
+// loop. The controller itself single-flights per task and caps concurrency.
+let reviewGateTickInFlight = false;
+const reviewGateTimer = setInterval(() => {
+  if (reviewGateTickInFlight) return;
+  reviewGateTickInFlight = true;
+  void reviewGate.tick()
+    .catch((e) => console.error('[reviewGate] tick failed:', e))
+    .finally(() => { reviewGateTickInFlight = false; });
+}, 5000);
+if (typeof reviewGateTimer.unref === 'function') reviewGateTimer.unref();
+// Real human endpoint: a message to 'human' parks a durable ASK-ME/approval record
+// and surfaces it on the floor. This is what makes the human merge/deploy gate real
+// (the god can no longer self-approve as "the human"). Best-effort renderer nudge.
+hive.setHumanObserver((msg) => {
+  try {
+    const wc = liveWebContents();
+    wc?.send('hive:humanAsk', {
+      id: msg.id,
+      from: msg.from,
+      subject: msg.subject,
+      body: msg.body,
+      projectId: msg.projectId ?? null,
+      at: msg.created_at
+    });
+  } catch { /* best-effort: the durable on-disk human-inbox record is the source of truth */ }
+});
+// Human ASK-ME endpoint: list + acknowledge parked human escalations. Durable
+// source is hive/human-inbox on disk (survives restarts); these back the renderer
+// board so an escalated decision is never silently lost on reload.
+ipcMain.handle('hive:humanAskList', () => {
+  if (!hive.enabled()) return [];
+  return hive.listHumanAsks();
+});
+ipcMain.handle('hive:humanAskAck', (_e, id: unknown, answer: unknown) => {
+  if (!hive.enabled()) return { ok: false, error: 'hive disabled' };
+  if (typeof id !== 'string' || !id) return { ok: false, error: 'invalid id' };
+  return hive.ackHumanAsk(id, typeof answer === 'string' ? answer : undefined);
+});
 ipcMain.handle('app:startClosingTime', () => closingTime.start());
 ipcMain.handle('app:cancelClosingTime', () => closingTime.cancel());
 
@@ -3273,6 +4917,8 @@ ipcMain.handle('app:resetAll', () => {
   try { stopWebhookDoneObserver(); } catch (e) { console.error('[reset] stopWebhookDoneObserver:', e); }
   try { stopEphemeralWorkerWatcher(); } catch (e) { console.error('[reset] stopWorkerWatcher:', e); }
   try { integrationBroker.stop(); } catch (e) { console.error('[reset] broker.stop:', e); }
+  try { gitBroker?.stop(); gitBroker = null; } catch (e) { console.error('[reset] gitBroker.stop:', e); }
+  try { taskBroker?.stop(); taskBroker = null; } catch (e) { console.error('[reset] taskBroker.stop:', e); }
   try { hive.stopRouter(); } catch (e) { console.error('[reset] stopRouter:', e); }
   try { hookServer.stop(); } catch (e) { console.error('[reset] hookServer.stop:', e); }
   try { telemetry.stop(); } catch (e) { console.error('[reset] telemetry.stop:', e); }
@@ -3295,6 +4941,9 @@ ipcMain.handle('app:resetAll', () => {
   // sessions and memory are gone.
   try { roster.archive(); }
   catch (e) { console.error('[reset] roster.archive:', e); }
+  // Stop the meeting capture sidecar before app.exit() (which skips will-quit),
+  // so a reset while recording doesn't orphan the native recorder.
+  try { meeting.detector.stop(); meeting.capture.killSync(); } catch (e) { console.error('[reset] meeting.killSync:', e); }
   // Back to first-run defaults, then relaunch clean so all in-memory services
   // re-bootstrap from scratch and the renderer lands on onboarding.
   resetConfig();
@@ -3425,6 +5074,78 @@ ipcMain.handle('control:halt', (_evt, agentId: unknown) => {
 ipcMain.handle('control:snapshot', (_evt, agentId: unknown) =>
   typeof agentId === 'string' ? control.snapshot(agentId) : null);
 
+// ─── IPC: tool-approval board (Feature A) — human approve/deny of a worker's ──
+// designated-risky tool call. All three are trusted-window-only (they act on a
+// worker's execution). Approve installs a one-shot grant for the EXACT call and
+// wakes the worker (durable inbox + steer) to re-attempt it once; deny leaves a
+// runtime tombstone and steers the worker to stop trying.
+ipcMain.handle('control:listApprovals', (evt) => {
+  if (!senderIsTrustedWindow(evt)) return { ok: false as const, error: 'must be initiated from the app window' };
+  const pending = control.listPendingApprovals().map((r) => ({
+    requestId: r.requestId,
+    agentId: r.agentId,
+    agentName: hive.agentName(r.agentId) ?? r.agentId,
+    tool: r.tool,
+    preview: r.preview,
+    createdAt: r.createdAt
+  }));
+  return { ok: true as const, pending };
+});
+ipcMain.handle('control:approveApproval', async (evt, args: unknown) => {
+  if (!senderIsTrustedWindow(evt)) return { ok: false as const, error: 'must be initiated from the app window' };
+  const a = (args ?? {}) as { agentId?: unknown; requestId?: unknown };
+  if (typeof a.agentId !== 'string' || typeof a.requestId !== 'string') return { ok: false as const, error: 'invalid request' };
+  // MAIN-OWNED NATIVE CONFIRMATION (Codex R3 P1-5 + full-input inspection). A
+  // provenance check on the IPC sender proves the call came from our window, NOT
+  // that a human actually intends to authorize THIS exact call. Granting a bypass
+  // worker a risky tool is high-consequence, so require an OS-native confirm that
+  // shows the FULL input and cannot be forged by a compromised renderer.
+  const pend = control.getPendingApproval(a.agentId, a.requestId);
+  if (!pend) return { ok: false as const, error: 'already-resolved' };
+  const who = hive.agentName(a.agentId) ?? a.agentId;
+  const win = BrowserWindow.fromWebContents(evt.sender) ?? mainWindow ?? undefined;
+  const detail = pend.fullInputTruncated
+    ? `${pend.fullInputJson}\n\n⚠️ Input too large to show in full — inspect the agent's transcript before approving.`
+    : pend.fullInputJson;
+  let choice = 1; // default to Cancel
+  try {
+    const r = await dialog.showMessageBox(win as BrowserWindow, {
+      type: 'warning',
+      buttons: ['Approve this exact call', 'Cancel'],
+      defaultId: 1,
+      cancelId: 1,
+      noLink: true,
+      message: `Approve ${who}'s ${pend.tool} call?`,
+      detail: `This grants ONE run of exactly this ${pend.tool} input:\n\n${detail}`
+    });
+    choice = r.response;
+  } catch { choice = 1; }
+  if (choice !== 0) return { ok: false as const, error: 'cancelled' };
+  // Re-fetch nothing: grantOnce is atomic on the requestId and refuses if the
+  // request was resolved or the runtime changed while the dialog was open.
+  const res = control.grantOnce(a.agentId, a.requestId);
+  if (!res.ok) return { ok: false as const, error: res.reason };
+  // Wake the worker: a durable inbox note (delivered on idle) + an in-turn steer.
+  const msg = `HUMAN APPROVED your ${res.tool} request. Re-attempt that EXACT tool call ONCE now — changing its input will require another approval.`;
+  try { hive.send({ to: res.agentId, act: 'inform', subject: `Approved: ${res.tool}`, body: msg }, 'human'); } catch { /* best-effort */ }
+  try { control.steer(res.agentId, msg); } catch { /* best-effort */ }
+  liveWebContents()?.send('control:approvalsChanged');
+  return { ok: true as const };
+});
+ipcMain.handle('control:denyApproval', (evt, args: unknown) => {
+  if (!senderIsTrustedWindow(evt)) return { ok: false as const, error: 'must be initiated from the app window' };
+  const a = (args ?? {}) as { agentId?: unknown; requestId?: unknown; reason?: unknown };
+  if (typeof a.agentId !== 'string' || typeof a.requestId !== 'string') return { ok: false as const, error: 'invalid request' };
+  const res = control.denyApproval(a.agentId, a.requestId);
+  if (!res.ok) return { ok: false as const, error: res.reason };
+  const extra = typeof a.reason === 'string' && a.reason.trim() ? ` Reason: ${a.reason.trim().slice(0, 300)}` : '';
+  const msg = `HUMAN DECLINED your ${res.tool} request.${extra} Do NOT retry that call — find another approach or report that you're blocked.`;
+  try { hive.send({ to: res.agentId, act: 'inform', subject: `Declined: ${res.tool}`, body: msg }, 'human'); } catch { /* best-effort */ }
+  try { control.steer(res.agentId, msg); } catch { /* best-effort */ }
+  liveWebContents()?.send('control:approvalsChanged');
+  return { ok: true as const };
+});
+
 // ─── IPC: scheduled missions (recurring auto-dispatch) ──────────────────────
 ipcMain.handle('missions:list', () => readConfig().missions ?? []);
 ipcMain.handle('missions:save', (_evt, missions) => {
@@ -3480,15 +5201,153 @@ ipcMain.handle('hive:textSearch', (_evt, query: unknown) => {
   return { ok: true, results };
 });
 
-// ─── IPC: GitHub issue ingestion (gh CLI) ────────────────────────────────────
-ipcMain.handle('github:issues', (_evt, cwd: unknown) =>
-  typeof cwd === 'string' ? listIssues(cwd) : { ok: false, error: 'no cwd' }
-);
+// ─── IPC: GitHub issue ingestion + human-confirmed close/reopen (gh CLI) ─────
+// Authority comes from a TRUSTED projectId resolved to owner/repo in MAIN
+// (repoForProject) — never a renderer-supplied cwd. Reads are gated to a trusted
+// window (private issue/CI metadata); mutations (close/reopen) ALSO require a
+// native confirm dialog and are reachable ONLY from a trusted window, never from
+// an agent capability. Every gh call goes through the hardened runner (runTool).
+
+/** Auth env for the human-initiated GitHub ISSUE path. Starts from the hardened
+ *  broker env (non-interactive pins, agent-deny/config-routing stripped) but
+ *  RE-ADDS the user's GitHub host/config routing from the TRUSTED main-process
+ *  env — GH_HOST (GitHub Enterprise) and GH_CONFIG_DIR (a custom auth profile) —
+ *  which the broker strips to deny agent redirection. These are safe here: every
+ *  issue call pins an explicit `--repo owner/repo`, so GH_REPO is deliberately
+ *  NOT re-added (we never want an implicit repo override), only host/auth. */
+function buildGitHubIssueAuthEnv(): Record<string, string> {
+  const out = buildGitBrokerAuthEnv();
+  for (const k of ['GH_HOST', 'GH_CONFIG_DIR']) {
+    const v = process.env[k];
+    if (typeof v === 'string' && v !== '') out[k] = v;
+  }
+  return out;
+}
+
+/** GitHubIssueDeps — same hardened runner as the merge path, with the issue auth
+ *  env that preserves the user's GH host/config routing. */
+function githubIssueDeps(): import('./githubIssues').GitHubIssueDeps {
+  return {
+    resolveExe: (t) => ptyManager.commandPath(t),
+    authEnv: buildGitHubIssueAuthEnv,
+    brokerWorkDir: ensureGitBrokerWorkDir,
+    audit: (e) => appendGitBrokerAudit({
+      eventId: `${e.op}-${Date.now().toString(36)}`, at: e.at, agentId: 'human',
+      op: e.op, repo: e.repo, issueNumber: e.number, ok: e.ok, error: e.error
+    })
+  };
+}
+
+/** List issues (bounded metadata, no bodies) for a project's configured repo. */
+ipcMain.handle('github:issuesForProject', async (evt, args: unknown) => {
+  if (!senderIsTrustedWindow(evt)) return { ok: false as const, error: 'must be initiated from the app window' };
+  const a = (args ?? {}) as { projectId?: unknown; state?: unknown };
+  const repo = typeof a.projectId === 'string' ? repoForProject(a.projectId) : null;
+  if (!repo) return { ok: false as const, error: 'project has no configured githubRepo' };
+  const { listIssuesForPanel } = await import('./githubIssues');
+  const state = a.state === 'closed' || a.state === 'all' ? a.state : 'open';
+  return listIssuesForPanel(repo, githubIssueDeps(), { state });
+});
+
+/** Fetch one issue in full (body + node id) for the adopt/detail view. */
+ipcMain.handle('github:viewIssue', async (evt, args: unknown) => {
+  if (!senderIsTrustedWindow(evt)) return { ok: false as const, error: 'must be initiated from the app window' };
+  const a = (args ?? {}) as { projectId?: unknown; number?: unknown };
+  const repo = typeof a.projectId === 'string' ? repoForProject(a.projectId) : null;
+  if (!repo) return { ok: false as const, error: 'project has no configured githubRepo' };
+  const { viewIssue } = await import('./githubIssues');
+  return viewIssue(repo, Number(a.number), githubIssueDeps());
+});
+
+/** Adopt a GitHub issue into a real HiveTask: fetch it in MAIN, fence the body,
+ *  mint a task carrying github provenance (repo/number/url/nodeId), and hand god
+ *  a fenced DATA block referencing the new card. Trusted-window only. Dedups on
+ *  the stable node id so re-adopting the same issue updates, never duplicates. */
+ipcMain.handle('github:adoptIssue', async (evt, args: unknown) => {
+  if (!senderIsTrustedWindow(evt)) return { ok: false as const, error: 'must be initiated from the app window' };
+  const a = (args ?? {}) as { projectId?: unknown; number?: unknown };
+  if (typeof a.projectId !== 'string') return { ok: false as const, error: 'invalid request' };
+  const repo = repoForProject(a.projectId);
+  if (!repo) return { ok: false as const, error: 'project has no configured githubRepo' };
+  if (!hive.enabled()) return { ok: false as const, error: 'hive not enabled' };
+  const { viewIssue, fenceIssueForPrompt, safeTitleLine } = await import('./githubIssues');
+  const cur = await viewIssue(repo, Number(a.number), githubIssueDeps());
+  if (!cur.ok || !cur.issue) return { ok: false as const, error: cur.error || 'could not fetch issue' };
+  const iss = cur.issue;
+  // Dedup: reuse an existing card with the SAME github node id (or repo#number).
+  const existing = hive.listTasksStrict().find((t) => {
+    const s = t.source;
+    return s?.kind === 'github' && ((iss.nodeId && s.nodeId === iss.nodeId) || (s.repo === repo && s.number === iss.number));
+  });
+  const title = `#${iss.number} ${safeTitleLine(iss.title, 120)}`.trim();
+  const source = { kind: 'github' as const, repo, number: iss.number, url: iss.url, nodeId: iss.nodeId || undefined };
+  let taskId: string;
+  if (existing) {
+    taskId = existing.id;
+    // Reuse the existing card, but also re-home it to the CURRENT project: an
+    // issue transferred to a repo owned by a different project must follow its
+    // new provenance, or pull-work eligibility + escalation keep routing it to
+    // the old project's agents.
+    hive.patchTask(existing.id, { title, source, projectId: a.projectId }, { expectRev: existing.rev ?? 0 });
+  } else {
+    taskId = `gh_${randomBytes(6).toString('hex')}`;
+    const ins = hive.insertTask({
+      id: taskId,
+      title,
+      status: 'todo',
+      dependsOn: [],
+      priority: 0,
+      createdAt: new Date().toISOString(),
+      projectId: a.projectId,
+      source,
+      rev: 0
+    });
+    if (!ins.ok) return { ok: false as const, error: `could not create task (${ins.reason})` };
+  }
+  const fenced = fenceIssueForPrompt({ number: iss.number, title: iss.title, url: iss.url, body: iss.body });
+  return { ok: true as const, taskId, title, fenced, state: iss.state };
+});
+
+/** Close/reopen an issue — HUMAN-ONLY (trusted window + native confirm). */
+async function handleIssueStateChange(evt: Electron.IpcMainInvokeEvent, op: 'close' | 'reopen', args: unknown): Promise<{ ok: boolean; error?: string; state?: string }> {
+  if (!senderIsTrustedWindow(evt)) return { ok: false, error: 'must be initiated from the app window' };
+  const a = (args ?? {}) as { projectId?: unknown; number?: unknown };
+  if (typeof a.projectId !== 'string') return { ok: false, error: 'invalid request' };
+  const repo = repoForProject(a.projectId);
+  if (!repo) return { ok: false, error: 'project has no configured githubRepo' };
+  const number = Number(a.number);
+  if (!Number.isInteger(number) || number <= 0) return { ok: false, error: 'invalid issue number' };
+  const { viewIssue, setIssueState, safeTitleLine } = await import('./githubIssues');
+  const win = BrowserWindow.fromWebContents(evt.sender);
+  // Re-fetch for the confirm dialog so the human sees exactly what they act on.
+  const cur = await viewIssue(repo, number, githubIssueDeps());
+  if (!cur.ok || !cur.issue) return { ok: false, error: cur.error || 'could not fetch issue' };
+  const verb = op === 'close' ? 'Close' : 'Reopen';
+  const detail =
+    `${repo} #${cur.issue.number}\n${safeTitleLine(cur.issue.title, 120)}\ncurrently ${cur.issue.state.toLowerCase()}\n\n` +
+    `Only you can ${op} this issue. This runs with your GitHub credentials.`;
+  const choice = await dialog.showMessageBox(win ?? undefined as unknown as BrowserWindow, {
+    type: 'warning', buttons: ['Cancel', `${verb} issue`], defaultId: 0, cancelId: 0,
+    title: `Confirm ${op}`, message: `${verb} issue #${cur.issue.number}?`, detail
+  });
+  if (choice.response !== 1) return { ok: false, error: 'cancelled' };
+  return setIssueState(op, repo, number, githubIssueDeps());
+}
+ipcMain.handle('github:closeIssue', (evt, args: unknown) => handleIssueStateChange(evt, 'close', args));
+ipcMain.handle('github:reopenIssue', (evt, args: unknown) => handleIssueStateChange(evt, 'reopen', args));
 
 // ─── IPC: GitHub CI status watcher (gh CLI) ──────────────────────────────────
-ipcMain.handle('github:ciRuns', (_evt, cwd: unknown) =>
-  typeof cwd === 'string' ? listCIRuns(cwd) : { ok: false, error: 'no cwd' }
-);
+// Also projectId-based + trusted-window gated (private CI metadata; no renderer
+// cwd authority). listCIRuns still takes a cwd, so we resolve the project's
+// repoRoot in main and pass THAT (a trusted path), never a renderer string.
+ipcMain.handle('github:ciRunsForProject', async (evt, args: unknown) => {
+  if (!senderIsTrustedWindow(evt)) return { ok: false as const, error: 'must be initiated from the app window' };
+  const a = (args ?? {}) as { projectId?: unknown };
+  const proj = typeof a.projectId === 'string' ? (readConfig().projects ?? []).find((x) => x.id === a.projectId) : null;
+  const root = proj?.repoRoot;
+  if (!root) return { ok: false as const, error: 'project has no configured repoRoot' };
+  return listCIRuns(root);
+});
 
 // ─── IPC: desktop notifications toggle ──────────────────────────────────────
 ipcMain.handle('app:setNotifications', (_evt, val) => writeConfig({ notifications: val === true }));
@@ -3799,28 +5658,116 @@ function upsertLegacyWebhookTrigger(patch: { secret?: string; enabled?: boolean 
 // the Fn key to Electron (electron#16714) and a faithful native Fn helper
 // (CGEventTap) is deferred; hold-Option is the human-chosen v1 activation.
 
+/** Valid on-device whisper models for Free Flow (mirrors WhisperModel). Anything
+ *  else is rejected so a bad config value can't reach the whisper CLI. */
+const FREEFLOW_WHISPER_MODELS: readonly WhisperModel[] = ['tiny.en', 'base.en', 'small.en', 'medium.en', 'large-v3'];
+
+/** Dedicated Free Flow local transcriber — its OWN instance (never the meeting
+ *  manager's), reading the Free Flow whisper model from config. Both instances
+ *  share the process-wide whisper slot inside transcribe.ts, so a meeting and a
+ *  dictation can't run whisper at the same time even though they're separate
+ *  objects. Lazily created; cache reset when the model/config changes on save. */
+let freeflowTranscriber: Transcriber | null = null;
+function getFreeflowTranscriber(): Transcriber {
+  if (!freeflowTranscriber) {
+    freeflowTranscriber = new Transcriber(() => {
+      const m = readConfig().freeflowWhisperModel;
+      return { model: (m && FREEFLOW_WHISPER_MODELS.includes(m) ? m : 'tiny.en') as WhisperModel };
+    });
+  }
+  return freeflowTranscriber;
+}
+
 ipcMain.handle('freeflow:setConfig', (_evt, patch: unknown) => {
-  const p = (patch ?? {}) as { enabled?: unknown; apiKey?: unknown; model?: unknown };
+  const p = (patch ?? {}) as { enabled?: unknown; apiKey?: unknown; model?: unknown; provider?: unknown; whisperModel?: unknown };
   const next: Partial<HarnessConfig> = {};
   if (typeof p.enabled === 'boolean') next.freeflowEnabled = p.enabled;
   // Trim string fields; an emptied key clears back to undefined.
   if (typeof p.apiKey === 'string') next.groqApiKey = p.apiKey.trim() || undefined;
   if (typeof p.model === 'string') next.freeflowModel = p.model.trim() || DEFAULT_GROQ_MODEL;
+  if (p.provider === 'groq' || p.provider === 'local') next.freeflowProvider = p.provider;
+  if (typeof p.whisperModel === 'string' && FREEFLOW_WHISPER_MODELS.includes(p.whisperModel as WhisperModel)) {
+    next.freeflowWhisperModel = p.whisperModel as HarnessConfig['freeflowWhisperModel'];
+  }
   writeConfig(next);
+  // The model may have changed; drop the transcriber's cached bin resolution so a
+  // freshly-installed whisper/ffmpeg is re-detected without an app restart.
+  try { freeflowTranscriber?.resetCache(); } catch { /* best-effort */ }
   return { ok: true };
 });
 
-/** Transcribe one captured audio clip via Groq. Gated on the flag + a key being
- *  present, so a disabled feature can NEVER reach the network. The Groq key stays
- *  in main — only the audio bytes cross IPC inbound and the transcript outbound. */
+/** Report Free Flow readiness for the renderer's mic-button/hold-Option gates:
+ *  the active provider, and whether it can actually transcribe right now (a Groq
+ *  key is present for 'groq', or local whisper+ffmpeg are on PATH for 'local').
+ *
+ *  IMPORTANT (perf): resolving the local whisper/ffmpeg CLIs runs a login-shell
+ *  `which`/`where` (a synchronous spawn with a 3s timeout each) whose result is
+ *  cached. We therefore only probe locally when we actually need to:
+ *    - provider === 'local' (the answer depends on it), OR
+ *    - the caller explicitly asks (`probeLocal: true` — the Settings picker),
+ *      which also FORCES a re-resolution so a whisper/ffmpeg installed after
+ *      first launch is picked up without an app restart.
+ *  For a default Groq user this makes startup status a pure key-presence read —
+ *  no shell spawn, no multi-second stall. */
+ipcMain.handle('freeflow:status', (_evt, arg?: unknown) => {
+  const cfg = readConfig();
+  const provider: 'groq' | 'local' = cfg.freeflowProvider === 'local' ? 'local' : 'groq';
+  // An EXPLICIT probe (Settings toggled/opened) forces a fresh binary resolution so
+  // a just-installed whisper CLI is seen. The IMPLICIT provider==='local' path (now
+  // the default, hit on every startup status read) must NOT force a re-resolve —
+  // otherwise startup runs two login-shell spawnSync lookups (up to 3s each) on the
+  // main thread on EVERY read. The Transcriber caches its bin lookups, so the very
+  // first local probe resolves once and every later read is a cached, cheap answer.
+  const explicitProbe = (arg as { probeLocal?: boolean } | undefined)?.probeLocal === true;
+  const probeLocal = provider === 'local' || explicitProbe;
+
+  let localAvailable = false;
+  let localModel = cfg.freeflowWhisperModel ?? 'tiny.en';
+  if (probeLocal) {
+    const tr = getFreeflowTranscriber();
+    if (explicitProbe) tr.resetCache(); // only Settings pays for a fresh re-resolve
+    const st = tr.status();
+    localAvailable = st.available;
+    localModel = st.model;
+  }
+
+  const available = provider === 'local' ? localAvailable : !!cfg.groqApiKey;
+  return {
+    enabled: !!cfg.freeflowEnabled,
+    provider,
+    available,
+    hasGroqKey: !!cfg.groqApiKey,
+    localAvailable,
+    localModel
+  };
+});
+
+/** Transcribe one captured audio clip. Gated on the flag; for the 'groq' provider
+ *  a key must be present (so a keyless/disabled feature can NEVER reach the
+ *  network), for 'local' whisper+ffmpeg must be on PATH. The Groq key stays in
+ *  main; for local, the audio never leaves the machine — only the audio bytes
+ *  cross IPC inbound and the transcript outbound either way. */
 ipcMain.handle('freeflow:transcribe', async (_evt, arg: unknown) => {
   const cfg = readConfig();
   if (!cfg.freeflowEnabled) return { ok: false, error: 'Free Flow is disabled' };
-  if (!cfg.groqApiKey) return { ok: false, error: 'no Groq API key set' };
   const a = (arg ?? {}) as { audio?: unknown; mimeType?: unknown; filename?: unknown; language?: unknown };
   if (!(a.audio instanceof ArrayBuffer) && !(a.audio instanceof Uint8Array)) {
     return { ok: false, error: 'no audio' };
   }
+  const provider: 'groq' | 'local' = cfg.freeflowProvider === 'local' ? 'local' : 'groq';
+
+  if (provider === 'local') {
+    const bytes = a.audio instanceof ArrayBuffer ? new Uint8Array(a.audio) : a.audio;
+    const out = await getFreeflowTranscriber().transcribeClip(
+      bytes,
+      typeof a.mimeType === 'string' ? a.mimeType : undefined
+    );
+    if (out.ok) analytics.trackFeature('voice_dictation');
+    return out;
+  }
+
+  // provider === 'groq'
+  if (!cfg.groqApiKey) return { ok: false, error: 'no Groq API key set' };
   const out = await transcribeWithGroq({
     apiKey: cfg.groqApiKey,
     audio: a.audio,
@@ -3852,6 +5799,9 @@ registerRealtimeIpc();
 // (so Michael speaks them unprompted), and bridge waitFor / queue-drain over IPC.
 const completionWatcher = initCompletionWatcher({
   readTasks: () => { const t = hive.tasks() as { tasks?: TaskCard[] }; return Array.isArray(t?.tasks) ? t.tasks : []; },
+  // Close the pre-stamp window for the voice notifier: a gated project's bare `done`
+  // (verifyCommand or reviewers) is PENDING until the gate controller stamps a review.
+  isProjectGated: (projectId) => isGatedTask({ projectId }),
   // Voice dispatches go out as from:michael-voice, so assignee done-replies land here.
   readInbox: () => {
     // Voice dispatches go out from:michael-voice, so done-replies normally land in its
@@ -3874,7 +5824,10 @@ registerRealtimeActionIpc({
   hiveEnabled: () => hive.enabled(),
   hiveSend: (partial, from) => hive.send(partial, from),
   hiveTasks: () => hive.tasks(),
-  hiveWriteTasks: (tasks) => hive.writeTasks(tasks),
+  hiveInsertTask: (card) => hive.insertTask(card),
+  hivePatchTask: (id, patch, opts) => hive.patchTask(id, patch, opts),
+  hiveMoveTask: (id, status, opts) => hive.moveTask(id, status, opts),
+  hiveDeleteTask: (id, opts) => hive.deleteTask(id, opts),
   hiveRegistry: () => hive.registry(),
   hiveLog: (event) => hive.appendLog(event),
   controlPause: (id, on) => control.pause(id, on),
@@ -4401,6 +6354,51 @@ function bootstrapHiveServices(): void {
     if (r.ok) console.log('[broker] integration broker listening on', integrationBroker.url());
     else console.error('[broker] failed to start:', r.error);
   });
+  // The git broker — the ONLY path an isolated agent uses to touch GitHub (it has
+  // no creds). Runs real git/gh with the USER's creds (authEnv preserves the
+  // main process's real environment, which carries the user's gh/git auth) in a
+  // dedicated cwd. Bound before workers spawn so each isolated spawn can be
+  // granted a capability token + MD_GIT_BROKER_* env.
+  if (!gitBroker) {
+    gitBroker = new GitBroker({
+      contexts: gitContexts,
+      resolveExe: (tool) => ptyManager.commandPath(tool),
+      authEnv: buildGitBrokerAuthEnv,
+      getProject: resolveBrokerProject,
+      brokerWorkDir: ensureGitBrokerWorkDir,
+      audit: appendGitBrokerAudit
+    });
+  }
+  void gitBroker.start().then((r) => {
+    if (r.ok) {
+      console.log('[gitBroker] listening on', gitBroker?.url());
+      // Confirm the main process actually has gh auth (never logs the token).
+      void runGhAuthStatus();
+    } else {
+      console.error('[gitBroker] failed to start:', r.error);
+    }
+  });
+  // The TASK broker — the ONLY path the GOD agent uses to mutate the task ledger
+  // (tasks.json is broker-owned; a direct file edit is denied at the hook boundary).
+  // Every op routes to main's transactional, rev-checked HiveManager primitives.
+  // Bound before the god spawns so its session can be granted a token + MD_TASK_* env.
+  if (!taskBroker) {
+    taskBroker = new TaskBroker({
+      isAuthorizedGodSession,
+      createTask: (input) => hive.createGodTask(input),
+      moveTask: (id, status, opts) => hive.moveTask(id, status, opts),
+      patchTask: (id, patch, opts) => hive.patchTask(id, patch, opts),
+      deleteTask: (id, opts) => hive.deleteTask(id, opts),
+      askHumanQuestion: (id, q, opts) => hive.askHumanQuestion(id, q, opts),
+      getTask: (id) => hive.getTaskStrict(id),
+      listTasks: () => hive.listTasksStrict(),
+      audit: appendTaskBrokerAudit
+    });
+  }
+  void taskBroker.start().then((r) => {
+    if (r.ok) console.log('[taskBroker] listening on', taskBroker?.url());
+    else console.error('[taskBroker] failed to start:', r.error);
+  });
   ensureDefaultMissions(); // one-time: seed the built-in hourly ops standup
   syncMissions(); // arm recurring auto-dispatch missions now the router is live
   syncContextTriggers(); // …and the context trigger's own compact/clear cadences
@@ -4527,6 +6525,12 @@ app.whenReady().then(() => {
   // setMicGate(true)); macOS TCC stays a second gate regardless.
   if (readConfig().realtimeVoiceEnabled) writeConfig({ realtimeVoiceEnabled: false });
 
+  // Free Flow local-transcription crash recovery: a dictation that died mid-run
+  // (hard crash before its `finally` swept the temp dir) can leave a md-freeflow-*
+  // dir in the OS temp. Sweep any orphans at startup. Best-effort; only touches
+  // our own prefix.
+  void Transcriber.sweepStaleClipDirs();
+
   // Anonymous product analytics (PostHog) — the full contract lives in
   // TELEMETRY.md. No-op unless a build-time key was injected (official releases
   // only), and gated on DO_NOT_TRACK + the telemetryEnabled config (opt-out).
@@ -4622,8 +6626,13 @@ app.on('will-quit', (e) => {
   analyticsFlushed = true;
   e.preventDefault();
   const finish = (): void => app.quit();
+  // will-quit fires on EVERY real quit path (Cmd-Q, dock-quit, teardownAndQuit's
+  // app.quit()) except app.exit() — so this is the one place to guarantee the
+  // meeting capture sidecar is finalized/stopped before the process dies, no
+  // matter how quit was triggered. Bounded so a stuck sidecar can't wedge quit.
+  try { setMeetingKeepAwake(false); } catch { /* noop */ }
   Promise.race([
-    analytics.endSession(),
-    new Promise<void>((r) => setTimeout(r, 1200))
+    Promise.allSettled([analytics.endSession(), meeting.shutdown()]).then(() => undefined),
+    new Promise<void>((r) => setTimeout(r, 9000))
   ]).then(finish, finish);
 });

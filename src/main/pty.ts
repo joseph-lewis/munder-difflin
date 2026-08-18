@@ -6,6 +6,14 @@ import { spawnSync } from 'node:child_process';
 import { ensureKilled } from './procKill';
 import { expandTilde } from './fs';
 import { captureFromLoginShell, userShellPath } from './shellEnv';
+import { applyAgentCredGuard } from './agentEnvGuard';
+
+/** Tracks whether the most recent agent spawn had full git/gh credential
+ *  suppression in place. Read by the UI to show an HONEST guardrail label
+ *  ("best-effort guardrails active" — never "Enforced"). Undefined until the
+ *  first isolated agent spawns. */
+let lastCredSuppressed: boolean | undefined;
+export function getLastCredSuppressed(): boolean | undefined { return lastCredSuppressed; }
 
 /** APPEND the hive's bundled-node dir (`<HIVE_ROOT>/bin/runtime`, which holds a
  *  shim literally named `node`) to a child's PATH.
@@ -327,21 +335,58 @@ export class PtyManager {
           ? buildCmdCommandLine(resolved, opts.args ?? [])
           : (opts.args ?? []);
       }
+      // Base env we would hand any PTY.
+      let childEnv: Record<string, string> = {
+        ...process.env,
+        PATH: userPath,
+        TERM: 'xterm-256color',
+        COLORTERM: 'truecolor',
+        // Help apps that look for a real interactive shell
+        FORCE_COLOR: '1',
+        // Per-agent hive identity (AGENT_ID, HIVE_ROOT, …) when provided.
+        ...(opts.env ?? {})
+      } as Record<string, string>;
+
+      // ── GITHUB CREDENTIAL SUPPRESSION for hive agents ─────────────────────
+      // If this PTY is a hive agent (carries HIVE_ROOT + AGENT_ID), strip every
+      // inherited GitHub/git/ssh credential from its environment and point git &
+      // gh at credential-less, harness-owned config, so a plain `git push` / `gh`
+      // / `curl` to GitHub has nothing to authenticate with — no matter how the
+      // agent invokes it (absolute path, reset PATH, --no-verify, `gh api`, …).
+      //
+      // CRITICAL: HOME is left REAL. The LLM provider CLIs read their OAuth login
+      // from ~ (claude→~/.claude, gemini→~/.gemini, grok→~/.grok); repointing HOME
+      // would kill agent auth. We isolate ONLY git/gh/ssh. (Honest same-UID scope
+      // → "best-effort guardrails", not "Enforced". See agentEnvGuard.ts.)
+      //
+      // The allowed writes (publish own branch, open PR, comment, review) go
+      // through the main-process broker, which holds the user's creds; the human
+      // merges. User-launched terminals (no HIVE_ROOT) are untouched.
+      const hiveRoot = opts.env?.HIVE_ROOT;
+      const agentId = opts.env?.AGENT_ID;
+      if (hiveRoot && agentId) {
+        try {
+          const guarded = applyAgentCredGuard(childEnv, hiveRoot, agentId, opts.env?.AGENT_NAME);
+          childEnv = guarded.env;
+          lastCredSuppressed = guarded.suppressed;
+          // Re-apply the computed PATH LAST (scrub preserves it, but be explicit).
+          childEnv.PATH = userPath;
+        } catch (e) {
+          // Fail-safe: if guard setup throws we still strip the well-known
+          // credential vars so we never silently hand an agent the user's token.
+          console.error('[pty] agent credential suppression failed; applying minimal scrub:', e);
+          for (const k of ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'SSH_AUTH_SOCK', 'SSH_AGENT_PID', 'GIT_ASKPASS', 'SSH_ASKPASS', 'GIT_SSH_COMMAND']) {
+            delete childEnv[k];
+          }
+        }
+      }
+
       const proc = pty.spawn(file, spawnArgs, {
         name: 'xterm-256color',
         cols: opts.cols ?? 100,
         rows: opts.rows ?? 30,
         cwd: opts.cwd,
-        env: {
-          ...process.env,
-          PATH: userPath,
-          TERM: 'xterm-256color',
-          COLORTERM: 'truecolor',
-          // Help apps that look for a real interactive shell
-          FORCE_COLOR: '1',
-          // Per-agent hive identity (AGENT_ID, HIVE_ROOT, …) when provided.
-          ...(opts.env ?? {})
-        } as Record<string, string>
+        env: childEnv
       });
 
       // Capture THIS session object so the proc's callbacks can tell whether the
