@@ -154,9 +154,9 @@ function fakeHive(initial = []) {
   return {
     _tasks: tasks,
     createTask: ({ title }) => { const id = `task_${++seq}`; const c = { id, title, status: 'todo', dependsOn: [], priority: 0, createdAt: 'now', source: { kind: 'god' }, rev: 0 }; tasks.set(id, c); return { ok: true, task: c }; },
-    moveTask: (id, status, opts) => { const c = tasks.get(id); if (!c) return { ok: false, reason: 'missing' }; if (opts.expectRev !== (c.rev ?? 0)) return { ok: false, reason: 'stale-rev', currentRev: c.rev ?? 0 }; const n = bump({ ...c, status }); tasks.set(id, n); return { ok: true, task: n }; },
+    moveTask: (id, status, opts) => { const c = tasks.get(id); if (!c) return { ok: false, reason: 'missing' }; if (opts.expectRev !== (c.rev ?? 0)) return { ok: false, reason: 'stale-rev', currentRev: c.rev ?? 0 }; if (opts.guardHumanQuestion && c.status === 'blocked' && status !== 'blocked' && (c.humanQA ?? []).some((e) => !e.a && !e.dismissedAt)) return { ok: false, reason: 'open-human-question' }; const n = bump({ ...c, status }); tasks.set(id, n); return { ok: true, task: n }; },
     patchTask: (id, patch, opts) => { const c = tasks.get(id); if (!c) return { ok: false, reason: 'missing' }; if (opts.expectRev !== (c.rev ?? 0)) return { ok: false, reason: 'stale-rev', currentRev: c.rev ?? 0 }; const n = bump({ ...c, ...patch }); tasks.set(id, n); return { ok: true, task: n }; },
-    deleteTask: (id, opts) => { const c = tasks.get(id); if (!c) return { ok: false, reason: 'missing' }; if (opts.expectRev !== (c.rev ?? 0)) return { ok: false, reason: 'stale-rev', currentRev: c.rev ?? 0 }; tasks.delete(id); return { ok: true }; },
+    deleteTask: (id, opts) => { const c = tasks.get(id); if (!c) return { ok: false, reason: 'missing' }; if (opts.expectRev !== (c.rev ?? 0)) return { ok: false, reason: 'stale-rev', currentRev: c.rev ?? 0 }; if (opts.guardHumanQuestion && (c.humanQA ?? []).some((e) => !e.a && !e.dismissedAt)) return { ok: false, reason: 'open-human-question' }; tasks.delete(id); return { ok: true }; },
     askHumanQuestion: (id, q, opts) => { const c = tasks.get(id); if (!c) return { ok: false, reason: 'missing' }; if (opts.expectRev !== (c.rev ?? 0)) return { ok: false, reason: 'stale-rev', currentRev: c.rev ?? 0 }; const n = bump({ ...c, status: 'blocked', lease: null, humanQA: [...(c.humanQA ?? []), { qaId: 'qa1', q, askedAt: 'now' }] }); tasks.set(id, n); return { ok: true, task: n, qaId: 'qa1' }; },
     getTask: (id) => tasks.get(id),
     listTasks: () => [...tasks.values()]
@@ -261,6 +261,29 @@ test('TaskBroker: ask blocks the card in one op; there is NO resolve op', async 
   const noResolve = await callOp(broker, token, 'resolve', { id: 'T1' });
   assert.equal(noResolve.status, 404);
   assert.equal(noResolve.json.code, 'unknown_op');
+});
+
+test('TaskBroker: delete/move-out-of-blocked with an OPEN question → 409 open_human_question', async (t) => {
+  const fh = fakeHive([card('T1', { status: 'blocked', humanQA: [{ qaId: 'q1', q: 'approve?', askedAt: 'now' }], rev: 0 })]);
+  const { broker } = await brokerWith(t, fh);
+  const token = broker.grant('sess-1', 'god-1');
+  const del = await callOp(broker, token, 'delete', { id: 'T1', expectRev: 0 });
+  assert.equal(del.status, 409);
+  assert.equal(del.json.code, 'open_human_question');
+  const mv = await callOp(broker, token, 'move', { id: 'T1', status: 'doing', expectRev: 0 });
+  assert.equal(mv.status, 409);
+  assert.equal(mv.json.code, 'open_human_question');
+});
+
+test('TaskBroker: parseExpectRev rejects "5junk"/"5.9" (no silent coercion)', async (t) => {
+  const fh = fakeHive([card('T1', { rev: 5 })]);
+  const { broker } = await brokerWith(t, fh);
+  const token = broker.grant('sess-1', 'god-1');
+  for (const bad of ['5junk', '5.9', '', 'abc']) {
+    const r = await callOp(broker, token, 'move', { id: 'T1', status: 'doing', expectRev: bad });
+    assert.equal(r.status, 400, `expectRev="${bad}" refused`);
+    assert.equal(r.json.code, 'need_rev');
+  }
 });
 
 test('TaskBroker: revoke kills the session token', async (t) => {

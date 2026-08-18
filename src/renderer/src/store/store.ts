@@ -226,6 +226,13 @@ interface State {
    *  by Settings on save. */
   hasGroqKey: boolean;
   setHasGroqKey: (has: boolean) => void;
+  /** Whether Free Flow can transcribe RIGHT NOW under the active provider: a Groq
+   *  key is present ('groq'), or local whisper+ffmpeg are on PATH ('local').
+   *  Provider-agnostic readiness so BOTH the composer mic button and the
+   *  hold-Option gesture enable/disable consistently. Hydrated from
+   *  window.cth.freeflowStatus() by App on load and by Settings on save. */
+  freeflowAvailable: boolean;
+  setFreeflowAvailable: (on: boolean) => void;
   /** Mirror of BYOK OpenAI key presence (boolean only — the key lives in the main
    *  secret broker, never the store). Gates the Realtime Michael voice toggle the
    *  way hasGroqKey gates the Free Flow mic. Set by App on load via
@@ -715,6 +722,8 @@ export const useStore = create<State>((set) => ({
   setFreeflowEnabled: (on) => set({ freeflowEnabled: on }),
   hasGroqKey: false,
   setHasGroqKey: (has) => set({ hasGroqKey: has }),
+  freeflowAvailable: false,
+  setFreeflowAvailable: (on) => set({ freeflowAvailable: on }),
   hasOpenAiKey: false,
   setHasOpenAiKey: (has) => set({ hasOpenAiKey: has }),
   officeTheme: 'office',

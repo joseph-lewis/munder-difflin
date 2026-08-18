@@ -16,8 +16,9 @@
  * testable as a plain Node module.
  */
 import { existsSync } from 'node:fs';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile, writeFile, mkdtemp, rm, readdir } from 'node:fs/promises';
 import { join, dirname, basename } from 'node:path';
+import { tmpdir } from 'node:os';
 import { spawn, spawnSync } from 'node:child_process';
 import { ensureKilled } from '../procKill';
 
@@ -67,18 +68,117 @@ export interface TranscribeConfig {
 const WHISPER_TIMEOUT_MS = 60 * 60_000; // 1h
 const FFMPEG_TIMEOUT_MS = 10 * 60_000;
 
+/** Short-clip ceilings for Free Flow push-to-talk dictation. A dictation is a
+ *  few seconds of speech, not a meeting — cap it far tighter so a wedged
+ *  whisper/ffmpeg on a dictation is swept in seconds, not an hour. The first
+ *  clip after install may still download the model, so the whisper cap is
+ *  generous-but-bounded rather than tiny. */
+const CLIP_WHISPER_TIMEOUT_MS = 5 * 60_000; // 5m (first run may fetch the model)
+const CLIP_FFMPEG_TIMEOUT_MS = 60_000;      // 1m
+/** Max bytes we'll accept for a single dictation clip (well under Groq's 25 MB
+ *  cloud ceiling — a push-to-talk clip is tiny). Fail-closed above this. */
+const MAX_CLIP_BYTES = 8 * 1024 * 1024; // 8 MB
+/** Cap accumulated child stderr so a chatty/looping tool can't balloon memory. */
+const MAX_STDERR_BYTES = 64 * 1024;
+/** Prefix for our per-clip temp dirs — used both to create and to sweep them. */
+const CLIP_TMP_PREFIX = 'md-freeflow-';
+
+/** Map an inbound clip MIME to a safe file extension. The renderer-supplied
+ *  filename is IGNORED for path construction (never trust it); we derive the
+ *  extension from an allowlist so a hostile `filename` can't do path tricks or
+ *  smuggle an odd container. ffmpeg demuxes by content anyway, so the extension
+ *  is a hint, not authority. Unknown types fall back to a neutral container. */
+const MIME_EXT: Record<string, string> = {
+  'audio/webm': 'webm',
+  'audio/ogg': 'ogg',
+  'audio/wav': 'wav',
+  'audio/x-wav': 'wav',
+  'audio/wave': 'wav',
+  'audio/mp4': 'mp4',
+  'audio/m4a': 'm4a',
+  'audio/x-m4a': 'm4a',
+  'audio/mpeg': 'mp3',
+  'audio/mp3': 'mp3',
+  'audio/flac': 'flac'
+};
+/** Exported for unit tests: derive a safe file extension from a clip MIME. */
+export function extForMime(mime: string | undefined): string {
+  const base = (mime ?? '').split(';')[0].trim().toLowerCase();
+  return MIME_EXT[base] ?? 'bin';
+}
+
+/**
+ * A tiny process-wide semaphore serialising local whisper runs across the WHOLE
+ * app (the meeting recorder AND Free Flow dictation share it). Two large Python/
+ * whisper processes at once would thrash CPU/RAM, so we cap concurrency at 1.
+ *
+ *  - `acquire()` — await a slot (meetings queue behind a busy slot; a long meeting
+ *    is worth waiting for).
+ *  - `tryAcquire()` — take a slot ONLY if free, else return false immediately, so
+ *    interactive dictation fails fast with "local transcription busy" instead of
+ *    stalling behind an hour-long meeting.
+ */
+export class WhisperSemaphore {
+  private busy = false;
+  private waiters: Array<() => void> = [];
+  async acquire(): Promise<void> {
+    if (!this.busy) { this.busy = true; return; }
+    await new Promise<void>((resolve) => this.waiters.push(resolve));
+  }
+  tryAcquire(): boolean {
+    if (this.busy) return false;
+    this.busy = true;
+    return true;
+  }
+  release(): void {
+    const next = this.waiters.shift();
+    if (next) { next(); return; } // hand the slot straight to the next waiter
+    this.busy = false;
+  }
+}
+/** The single shared whisper slot for the whole main process. */
+const whisperSlot = new WhisperSemaphore();
+
 /** Resolve a CLI against the login shell PATH + common install spots. Mirrors
- *  MemoryManager.bin() so behaviour is consistent across the app. */
+ *  MemoryManager.bin() so behaviour is consistent across the app. Cross-platform:
+ *  on Windows it uses `where` + `.exe`/`.cmd`/`.bat` candidates (a POSIX login
+ *  shell + bare Unix paths never find `whisper.exe`). */
 function resolveBin(name: string, extraCandidates: string[] = []): string | null {
+  const isWin = process.platform === 'win32';
+  // On Windows we only accept a directly-spawnable `.exe`. We deliberately do NOT
+  // accept `.cmd`/`.bat` shims: `spawn(bin, args)` (used by normaliseToWav /
+  // runWhisperLocked) can't execute a batch file without a shell, so accepting one
+  // would report "available" and then fail at transcription time (fail-open). Both
+  // whisper (openai-whisper) and ffmpeg ship real `.exe`s, so this is safe.
+  const winSpawnable = (p: string): boolean => existsSync(p) && p.toLowerCase().endsWith('.exe');
   try {
-    const res = spawnSync(process.env.SHELL ?? '/bin/zsh', ['-ilc', `which ${name}`], {
-      encoding: 'utf8',
-      timeout: 3000
-    });
-    const p = res.stdout.trim().split('\n').pop();
-    if (p && existsSync(p)) return p;
+    if (isWin) {
+      // `where` prints one match per line; take the first spawnable `.exe`.
+      const res = spawnSync('where', [name], { encoding: 'utf8', timeout: 3000 });
+      const first = res.stdout.split(/\r?\n/).map((s) => s.trim()).find((p) => p && winSpawnable(p));
+      if (first) return first;
+    } else {
+      const res = spawnSync(process.env.SHELL ?? '/bin/zsh', ['-ilc', `which ${name}`], {
+        encoding: 'utf8',
+        timeout: 3000
+      });
+      const p = res.stdout.trim().split('\n').pop();
+      if (p && existsSync(p)) return p;
+    }
   } catch {
     /* fall through */
+  }
+  if (isWin) {
+    const pf = process.env['ProgramFiles'] ?? 'C:/Program Files';
+    const local = process.env['LOCALAPPDATA'] ?? '';
+    // Only `.exe` — see winSpawnable above (batch shims aren't spawnable here).
+    const roots = [
+      `${local}/Programs/${name}/${name}`,
+      `${pf}/${name}/${name}`,
+      `C:/${name}/${name}`
+    ];
+    for (const r of roots) { const c = `${r}.exe`; if (winSpawnable(c)) return c; }
+    return null;
   }
   const home = process.env.HOME ?? '';
   const candidates = [
@@ -135,7 +235,7 @@ export class Transcriber {
    * Normalise an arbitrary audio/video file to 16 kHz mono WAV via ffmpeg.
    * Returns the path to the normalised WAV (written next to the source).
    */
-  private normaliseToWav(src: string, outDir: string): Promise<{ ok: boolean; wav?: string; error?: string }> {
+  private normaliseToWav(src: string, outDir: string, timeoutMs = FFMPEG_TIMEOUT_MS): Promise<{ ok: boolean; wav?: string; error?: string }> {
     return new Promise((resolve) => {
       const ff = this.ffmpegBin();
       if (!ff) {
@@ -148,7 +248,7 @@ export class Transcriber {
         stdio: ['ignore', 'ignore', 'pipe']
       });
       let err = '';
-      proc.stderr?.on('data', (d) => (err += d.toString()));
+      proc.stderr?.on('data', (d) => { if (err.length < MAX_STDERR_BYTES) err += d.toString(); });
       const timer = setTimeout(() => {
         try {
           proc.kill('SIGTERM');
@@ -156,7 +256,7 @@ export class Transcriber {
           /* gone */
         }
         ensureKilled(proc.pid);
-      }, FFMPEG_TIMEOUT_MS);
+      }, timeoutMs);
       timer.unref?.();
       proc.on('close', (code) => {
         clearTimeout(timer);
@@ -173,8 +273,23 @@ export class Transcriber {
   /**
    * Run whisper on a single WAV, returning parsed JSON segments. Whisper writes
    * `<name>.json` into outDir with `--output_format json`.
+   *
+   * Acquires the process-wide whisper slot for the duration (meetings queue
+   * behind a busy slot). The `transcribeClip` path already holds the slot, so it
+   * calls `runWhisperLocked` directly to avoid re-acquiring (which would deadlock
+   * on the single-slot semaphore).
    */
-  private runWhisper(wav: string, outDir: string): Promise<{ ok: boolean; segments?: Array<{ start: number; end: number; text: string }>; error?: string }> {
+  private async runWhisper(wav: string, outDir: string, timeoutMs = WHISPER_TIMEOUT_MS): Promise<{ ok: boolean; segments?: Array<{ start: number; end: number; text: string }>; error?: string }> {
+    await whisperSlot.acquire();
+    try {
+      return await this.runWhisperLocked(wav, outDir, timeoutMs);
+    } finally {
+      whisperSlot.release();
+    }
+  }
+
+  /** The actual whisper invocation. Caller MUST already hold the whisper slot. */
+  private runWhisperLocked(wav: string, outDir: string, timeoutMs: number): Promise<{ ok: boolean; segments?: Array<{ start: number; end: number; text: string }>; error?: string }> {
     return new Promise((resolve) => {
       const bin = this.whisperBin();
       if (!bin) {
@@ -193,7 +308,7 @@ export class Transcriber {
       ];
       const proc = spawn(bin, args, { stdio: ['ignore', 'ignore', 'pipe'] });
       let err = '';
-      proc.stderr?.on('data', (d) => (err += d.toString()));
+      proc.stderr?.on('data', (d) => { if (err.length < MAX_STDERR_BYTES) err += d.toString(); });
       const timer = setTimeout(() => {
         try {
           proc.kill('SIGTERM');
@@ -201,7 +316,7 @@ export class Transcriber {
           /* gone */
         }
         ensureKilled(proc.pid);
-      }, WHISPER_TIMEOUT_MS);
+      }, timeoutMs);
       timer.unref?.();
       proc.on('close', async (code) => {
         clearTimeout(timer);
@@ -298,6 +413,72 @@ export class Transcriber {
     // channel succeeded. The caller uses allTracksOk to decide whether purging
     // is safe — a failed channel's audio must NOT be deleted.
     return { ok: true, segments: all, markdown, error: errors.length ? errors.join('; ') : undefined, tracks, allTracksOk };
+  }
+
+  /**
+   * Transcribe ONE short in-memory audio clip (Free Flow push-to-talk dictation)
+   * fully on-device, returning flattened plain text. Reuses the same ffmpeg
+   * normalise + whisper pipeline as meetings, but:
+   *   - fails FAST when the shared whisper slot is busy ("local transcription
+   *     busy") rather than queueing behind a long meeting;
+   *   - owns its own private mkdtemp dir and removes it in `finally` (WAV + JSON
+   *     + the raw clip all live there and are swept together);
+   *   - IGNORES the renderer-supplied filename for path construction — the
+   *     extension is derived from an allowlisted MIME map;
+   *   - uses tight clip timeouts and a size cap.
+   *
+   * Never throws — returns `{ ok:false, error }` for the caller to surface.
+   */
+  async transcribeClip(bytes: Uint8Array, mimeType: string | undefined): Promise<{ ok: boolean; text?: string; error?: string; busy?: boolean }> {
+    if (!this.available()) {
+      return { ok: false, error: 'local transcription unavailable (need whisper + ffmpeg on PATH)' };
+    }
+    if (!bytes || bytes.byteLength === 0) return { ok: false, error: 'no audio' };
+    if (bytes.byteLength > MAX_CLIP_BYTES) {
+      return { ok: false, error: `clip too large (${Math.round(bytes.byteLength / 1024)} KB > ${MAX_CLIP_BYTES / 1024 / 1024} MB)` };
+    }
+    // Fail fast if a meeting (or another dictation) already holds the whisper
+    // slot — interactive dictation should not stall for minutes behind a meeting.
+    if (!whisperSlot.tryAcquire()) {
+      return { ok: false, busy: true, error: 'local transcription busy — try again in a moment' };
+    }
+    let dir: string | null = null;
+    try {
+      dir = await mkdtemp(join(tmpdir(), CLIP_TMP_PREFIX));
+      const ext = extForMime(mimeType);
+      const clipPath = join(dir, `clip.${ext}`);
+      await writeFile(clipPath, bytes, { mode: 0o600 });
+      const norm = await this.normaliseToWav(clipPath, dir, CLIP_FFMPEG_TIMEOUT_MS);
+      if (!norm.ok || !norm.wav) return { ok: false, error: norm.error ?? 'audio normalise failed' };
+      // We already hold the slot — call the locked runner so we don't re-acquire.
+      const w = await this.runWhisperLocked(norm.wav, dir, CLIP_WHISPER_TIMEOUT_MS);
+      if (!w.ok || !w.segments) return { ok: false, error: w.error ?? 'whisper failed' };
+      const text = w.segments.map((s) => (s.text ?? '').trim()).filter(Boolean).join(' ').trim();
+      if (!text) return { ok: false, error: 'no speech detected' };
+      return { ok: true, text };
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : String(e) };
+    } finally {
+      whisperSlot.release();
+      if (dir) { try { await rm(dir, { recursive: true, force: true }); } catch { /* best-effort sweep */ } }
+    }
+  }
+
+  /**
+   * Crash-recovery: remove any Free Flow clip temp dirs left behind by a previous
+   * run that died mid-transcription (normally `finally` removes them). Best-effort;
+   * called once at startup. Only touches dirs matching our own prefix.
+   */
+  static async sweepStaleClipDirs(): Promise<void> {
+    try {
+      const base = tmpdir();
+      const entries = await readdir(base, { withFileTypes: true });
+      await Promise.all(
+        entries
+          .filter((e) => e.isDirectory() && e.name.startsWith(CLIP_TMP_PREFIX))
+          .map((e) => rm(join(base, e.name), { recursive: true, force: true }).catch(() => {}))
+      );
+    } catch { /* best-effort */ }
   }
 
   /** Render segments to a speaker-prefixed, timestamped markdown transcript. */

@@ -45,7 +45,7 @@ import { resolveOwner, resolveMeetingProject, type ResolvableAgent, type Resolva
 import { MemoryReflector, type ReflectSettings } from './reflect';
 import { PersistStore } from './db';
 import { readAgentUsage, readContextTokens, seedSessionTranscript, resolveSessionCwd } from './transcript';
-import { listIssues, listCIRuns } from './github';
+import { listCIRuns } from './github';
 import { SlackWebhookServer, SlackReplyServer, postSlackReply, type SlackEventFile } from './slack';
 import {
   WebhookServer,
@@ -61,6 +61,7 @@ import {
   appendTriggerHistory, clearTriggerHistory, listTriggerHistory, updateTriggerHistory
 } from './triggerHistory';
 import { transcribeWithGroq, DEFAULT_GROQ_MODEL } from './freeflow';
+import { Transcriber, type WhisperModel } from './meeting/transcribe';
 import { registerRealtimeIpc } from './realtime';
 import { registerRealtimeActionIpc } from './realtimeActions';
 import { initCompletionWatcher } from './realtimeCompletionWatcher';
@@ -4964,15 +4965,153 @@ ipcMain.handle('hive:textSearch', (_evt, query: unknown) => {
   return { ok: true, results };
 });
 
-// ─── IPC: GitHub issue ingestion (gh CLI) ────────────────────────────────────
-ipcMain.handle('github:issues', (_evt, cwd: unknown) =>
-  typeof cwd === 'string' ? listIssues(cwd) : { ok: false, error: 'no cwd' }
-);
+// ─── IPC: GitHub issue ingestion + human-confirmed close/reopen (gh CLI) ─────
+// Authority comes from a TRUSTED projectId resolved to owner/repo in MAIN
+// (repoForProject) — never a renderer-supplied cwd. Reads are gated to a trusted
+// window (private issue/CI metadata); mutations (close/reopen) ALSO require a
+// native confirm dialog and are reachable ONLY from a trusted window, never from
+// an agent capability. Every gh call goes through the hardened runner (runTool).
+
+/** Auth env for the human-initiated GitHub ISSUE path. Starts from the hardened
+ *  broker env (non-interactive pins, agent-deny/config-routing stripped) but
+ *  RE-ADDS the user's GitHub host/config routing from the TRUSTED main-process
+ *  env — GH_HOST (GitHub Enterprise) and GH_CONFIG_DIR (a custom auth profile) —
+ *  which the broker strips to deny agent redirection. These are safe here: every
+ *  issue call pins an explicit `--repo owner/repo`, so GH_REPO is deliberately
+ *  NOT re-added (we never want an implicit repo override), only host/auth. */
+function buildGitHubIssueAuthEnv(): Record<string, string> {
+  const out = buildGitBrokerAuthEnv();
+  for (const k of ['GH_HOST', 'GH_CONFIG_DIR']) {
+    const v = process.env[k];
+    if (typeof v === 'string' && v !== '') out[k] = v;
+  }
+  return out;
+}
+
+/** GitHubIssueDeps — same hardened runner as the merge path, with the issue auth
+ *  env that preserves the user's GH host/config routing. */
+function githubIssueDeps(): import('./githubIssues').GitHubIssueDeps {
+  return {
+    resolveExe: (t) => ptyManager.commandPath(t),
+    authEnv: buildGitHubIssueAuthEnv,
+    brokerWorkDir: ensureGitBrokerWorkDir,
+    audit: (e) => appendGitBrokerAudit({
+      eventId: `${e.op}-${Date.now().toString(36)}`, at: e.at, agentId: 'human',
+      op: e.op, repo: e.repo, issueNumber: e.number, ok: e.ok, error: e.error
+    })
+  };
+}
+
+/** List issues (bounded metadata, no bodies) for a project's configured repo. */
+ipcMain.handle('github:issuesForProject', async (evt, args: unknown) => {
+  if (!senderIsTrustedWindow(evt)) return { ok: false as const, error: 'must be initiated from the app window' };
+  const a = (args ?? {}) as { projectId?: unknown; state?: unknown };
+  const repo = typeof a.projectId === 'string' ? repoForProject(a.projectId) : null;
+  if (!repo) return { ok: false as const, error: 'project has no configured githubRepo' };
+  const { listIssuesForPanel } = await import('./githubIssues');
+  const state = a.state === 'closed' || a.state === 'all' ? a.state : 'open';
+  return listIssuesForPanel(repo, githubIssueDeps(), { state });
+});
+
+/** Fetch one issue in full (body + node id) for the adopt/detail view. */
+ipcMain.handle('github:viewIssue', async (evt, args: unknown) => {
+  if (!senderIsTrustedWindow(evt)) return { ok: false as const, error: 'must be initiated from the app window' };
+  const a = (args ?? {}) as { projectId?: unknown; number?: unknown };
+  const repo = typeof a.projectId === 'string' ? repoForProject(a.projectId) : null;
+  if (!repo) return { ok: false as const, error: 'project has no configured githubRepo' };
+  const { viewIssue } = await import('./githubIssues');
+  return viewIssue(repo, Number(a.number), githubIssueDeps());
+});
+
+/** Adopt a GitHub issue into a real HiveTask: fetch it in MAIN, fence the body,
+ *  mint a task carrying github provenance (repo/number/url/nodeId), and hand god
+ *  a fenced DATA block referencing the new card. Trusted-window only. Dedups on
+ *  the stable node id so re-adopting the same issue updates, never duplicates. */
+ipcMain.handle('github:adoptIssue', async (evt, args: unknown) => {
+  if (!senderIsTrustedWindow(evt)) return { ok: false as const, error: 'must be initiated from the app window' };
+  const a = (args ?? {}) as { projectId?: unknown; number?: unknown };
+  if (typeof a.projectId !== 'string') return { ok: false as const, error: 'invalid request' };
+  const repo = repoForProject(a.projectId);
+  if (!repo) return { ok: false as const, error: 'project has no configured githubRepo' };
+  if (!hive.enabled()) return { ok: false as const, error: 'hive not enabled' };
+  const { viewIssue, fenceIssueForPrompt, safeTitleLine } = await import('./githubIssues');
+  const cur = await viewIssue(repo, Number(a.number), githubIssueDeps());
+  if (!cur.ok || !cur.issue) return { ok: false as const, error: cur.error || 'could not fetch issue' };
+  const iss = cur.issue;
+  // Dedup: reuse an existing card with the SAME github node id (or repo#number).
+  const existing = hive.listTasksStrict().find((t) => {
+    const s = t.source;
+    return s?.kind === 'github' && ((iss.nodeId && s.nodeId === iss.nodeId) || (s.repo === repo && s.number === iss.number));
+  });
+  const title = `#${iss.number} ${safeTitleLine(iss.title, 120)}`.trim();
+  const source = { kind: 'github' as const, repo, number: iss.number, url: iss.url, nodeId: iss.nodeId || undefined };
+  let taskId: string;
+  if (existing) {
+    taskId = existing.id;
+    // Reuse the existing card, but also re-home it to the CURRENT project: an
+    // issue transferred to a repo owned by a different project must follow its
+    // new provenance, or pull-work eligibility + escalation keep routing it to
+    // the old project's agents.
+    hive.patchTask(existing.id, { title, source, projectId: a.projectId }, { expectRev: existing.rev ?? 0 });
+  } else {
+    taskId = `gh_${randomBytes(6).toString('hex')}`;
+    const ins = hive.insertTask({
+      id: taskId,
+      title,
+      status: 'todo',
+      dependsOn: [],
+      priority: 0,
+      createdAt: new Date().toISOString(),
+      projectId: a.projectId,
+      source,
+      rev: 0
+    });
+    if (!ins.ok) return { ok: false as const, error: `could not create task (${ins.reason})` };
+  }
+  const fenced = fenceIssueForPrompt({ number: iss.number, title: iss.title, url: iss.url, body: iss.body });
+  return { ok: true as const, taskId, title, fenced, state: iss.state };
+});
+
+/** Close/reopen an issue — HUMAN-ONLY (trusted window + native confirm). */
+async function handleIssueStateChange(evt: Electron.IpcMainInvokeEvent, op: 'close' | 'reopen', args: unknown): Promise<{ ok: boolean; error?: string; state?: string }> {
+  if (!senderIsTrustedWindow(evt)) return { ok: false, error: 'must be initiated from the app window' };
+  const a = (args ?? {}) as { projectId?: unknown; number?: unknown };
+  if (typeof a.projectId !== 'string') return { ok: false, error: 'invalid request' };
+  const repo = repoForProject(a.projectId);
+  if (!repo) return { ok: false, error: 'project has no configured githubRepo' };
+  const number = Number(a.number);
+  if (!Number.isInteger(number) || number <= 0) return { ok: false, error: 'invalid issue number' };
+  const { viewIssue, setIssueState, safeTitleLine } = await import('./githubIssues');
+  const win = BrowserWindow.fromWebContents(evt.sender);
+  // Re-fetch for the confirm dialog so the human sees exactly what they act on.
+  const cur = await viewIssue(repo, number, githubIssueDeps());
+  if (!cur.ok || !cur.issue) return { ok: false, error: cur.error || 'could not fetch issue' };
+  const verb = op === 'close' ? 'Close' : 'Reopen';
+  const detail =
+    `${repo} #${cur.issue.number}\n${safeTitleLine(cur.issue.title, 120)}\ncurrently ${cur.issue.state.toLowerCase()}\n\n` +
+    `Only you can ${op} this issue. This runs with your GitHub credentials.`;
+  const choice = await dialog.showMessageBox(win ?? undefined as unknown as BrowserWindow, {
+    type: 'warning', buttons: ['Cancel', `${verb} issue`], defaultId: 0, cancelId: 0,
+    title: `Confirm ${op}`, message: `${verb} issue #${cur.issue.number}?`, detail
+  });
+  if (choice.response !== 1) return { ok: false, error: 'cancelled' };
+  return setIssueState(op, repo, number, githubIssueDeps());
+}
+ipcMain.handle('github:closeIssue', (evt, args: unknown) => handleIssueStateChange(evt, 'close', args));
+ipcMain.handle('github:reopenIssue', (evt, args: unknown) => handleIssueStateChange(evt, 'reopen', args));
 
 // ─── IPC: GitHub CI status watcher (gh CLI) ──────────────────────────────────
-ipcMain.handle('github:ciRuns', (_evt, cwd: unknown) =>
-  typeof cwd === 'string' ? listCIRuns(cwd) : { ok: false, error: 'no cwd' }
-);
+// Also projectId-based + trusted-window gated (private CI metadata; no renderer
+// cwd authority). listCIRuns still takes a cwd, so we resolve the project's
+// repoRoot in main and pass THAT (a trusted path), never a renderer string.
+ipcMain.handle('github:ciRunsForProject', async (evt, args: unknown) => {
+  if (!senderIsTrustedWindow(evt)) return { ok: false as const, error: 'must be initiated from the app window' };
+  const a = (args ?? {}) as { projectId?: unknown };
+  const proj = typeof a.projectId === 'string' ? (readConfig().projects ?? []).find((x) => x.id === a.projectId) : null;
+  const root = proj?.repoRoot;
+  if (!root) return { ok: false as const, error: 'project has no configured repoRoot' };
+  return listCIRuns(root);
+});
 
 // ─── IPC: desktop notifications toggle ──────────────────────────────────────
 ipcMain.handle('app:setNotifications', (_evt, val) => writeConfig({ notifications: val === true }));
@@ -5283,28 +5422,111 @@ function upsertLegacyWebhookTrigger(patch: { secret?: string; enabled?: boolean 
 // the Fn key to Electron (electron#16714) and a faithful native Fn helper
 // (CGEventTap) is deferred; hold-Option is the human-chosen v1 activation.
 
+/** Valid on-device whisper models for Free Flow (mirrors WhisperModel). Anything
+ *  else is rejected so a bad config value can't reach the whisper CLI. */
+const FREEFLOW_WHISPER_MODELS: readonly WhisperModel[] = ['tiny.en', 'base.en', 'small.en', 'medium.en', 'large-v3'];
+
+/** Dedicated Free Flow local transcriber — its OWN instance (never the meeting
+ *  manager's), reading the Free Flow whisper model from config. Both instances
+ *  share the process-wide whisper slot inside transcribe.ts, so a meeting and a
+ *  dictation can't run whisper at the same time even though they're separate
+ *  objects. Lazily created; cache reset when the model/config changes on save. */
+let freeflowTranscriber: Transcriber | null = null;
+function getFreeflowTranscriber(): Transcriber {
+  if (!freeflowTranscriber) {
+    freeflowTranscriber = new Transcriber(() => {
+      const m = readConfig().freeflowWhisperModel;
+      return { model: (m && FREEFLOW_WHISPER_MODELS.includes(m) ? m : 'tiny.en') as WhisperModel };
+    });
+  }
+  return freeflowTranscriber;
+}
+
 ipcMain.handle('freeflow:setConfig', (_evt, patch: unknown) => {
-  const p = (patch ?? {}) as { enabled?: unknown; apiKey?: unknown; model?: unknown };
+  const p = (patch ?? {}) as { enabled?: unknown; apiKey?: unknown; model?: unknown; provider?: unknown; whisperModel?: unknown };
   const next: Partial<HarnessConfig> = {};
   if (typeof p.enabled === 'boolean') next.freeflowEnabled = p.enabled;
   // Trim string fields; an emptied key clears back to undefined.
   if (typeof p.apiKey === 'string') next.groqApiKey = p.apiKey.trim() || undefined;
   if (typeof p.model === 'string') next.freeflowModel = p.model.trim() || DEFAULT_GROQ_MODEL;
+  if (p.provider === 'groq' || p.provider === 'local') next.freeflowProvider = p.provider;
+  if (typeof p.whisperModel === 'string' && FREEFLOW_WHISPER_MODELS.includes(p.whisperModel as WhisperModel)) {
+    next.freeflowWhisperModel = p.whisperModel as HarnessConfig['freeflowWhisperModel'];
+  }
   writeConfig(next);
+  // The model may have changed; drop the transcriber's cached bin resolution so a
+  // freshly-installed whisper/ffmpeg is re-detected without an app restart.
+  try { freeflowTranscriber?.resetCache(); } catch { /* best-effort */ }
   return { ok: true };
 });
 
-/** Transcribe one captured audio clip via Groq. Gated on the flag + a key being
- *  present, so a disabled feature can NEVER reach the network. The Groq key stays
- *  in main — only the audio bytes cross IPC inbound and the transcript outbound. */
+/** Report Free Flow readiness for the renderer's mic-button/hold-Option gates:
+ *  the active provider, and whether it can actually transcribe right now (a Groq
+ *  key is present for 'groq', or local whisper+ffmpeg are on PATH for 'local').
+ *
+ *  IMPORTANT (perf): resolving the local whisper/ffmpeg CLIs runs a login-shell
+ *  `which`/`where` (a synchronous spawn with a 3s timeout each) whose result is
+ *  cached. We therefore only probe locally when we actually need to:
+ *    - provider === 'local' (the answer depends on it), OR
+ *    - the caller explicitly asks (`probeLocal: true` — the Settings picker),
+ *      which also FORCES a re-resolution so a whisper/ffmpeg installed after
+ *      first launch is picked up without an app restart.
+ *  For a default Groq user this makes startup status a pure key-presence read —
+ *  no shell spawn, no multi-second stall. */
+ipcMain.handle('freeflow:status', (_evt, arg?: unknown) => {
+  const cfg = readConfig();
+  const provider: 'groq' | 'local' = cfg.freeflowProvider === 'local' ? 'local' : 'groq';
+  const probeLocal = provider === 'local' || (arg as { probeLocal?: boolean } | undefined)?.probeLocal === true;
+
+  let localAvailable = false;
+  let localModel = cfg.freeflowWhisperModel ?? 'tiny.en';
+  if (probeLocal) {
+    const tr = getFreeflowTranscriber();
+    // An explicit probe (Settings) re-resolves so a freshly-installed CLI is seen;
+    // the provider==='local' gate path also benefits from a fresh answer.
+    tr.resetCache();
+    const st = tr.status();
+    localAvailable = st.available;
+    localModel = st.model;
+  }
+
+  const available = provider === 'local' ? localAvailable : !!cfg.groqApiKey;
+  return {
+    enabled: !!cfg.freeflowEnabled,
+    provider,
+    available,
+    hasGroqKey: !!cfg.groqApiKey,
+    localAvailable,
+    localModel
+  };
+});
+
+/** Transcribe one captured audio clip. Gated on the flag; for the 'groq' provider
+ *  a key must be present (so a keyless/disabled feature can NEVER reach the
+ *  network), for 'local' whisper+ffmpeg must be on PATH. The Groq key stays in
+ *  main; for local, the audio never leaves the machine — only the audio bytes
+ *  cross IPC inbound and the transcript outbound either way. */
 ipcMain.handle('freeflow:transcribe', async (_evt, arg: unknown) => {
   const cfg = readConfig();
   if (!cfg.freeflowEnabled) return { ok: false, error: 'Free Flow is disabled' };
-  if (!cfg.groqApiKey) return { ok: false, error: 'no Groq API key set' };
   const a = (arg ?? {}) as { audio?: unknown; mimeType?: unknown; filename?: unknown; language?: unknown };
   if (!(a.audio instanceof ArrayBuffer) && !(a.audio instanceof Uint8Array)) {
     return { ok: false, error: 'no audio' };
   }
+  const provider: 'groq' | 'local' = cfg.freeflowProvider === 'local' ? 'local' : 'groq';
+
+  if (provider === 'local') {
+    const bytes = a.audio instanceof ArrayBuffer ? new Uint8Array(a.audio) : a.audio;
+    const out = await getFreeflowTranscriber().transcribeClip(
+      bytes,
+      typeof a.mimeType === 'string' ? a.mimeType : undefined
+    );
+    if (out.ok) analytics.trackFeature('voice_dictation');
+    return out;
+  }
+
+  // provider === 'groq'
+  if (!cfg.groqApiKey) return { ok: false, error: 'no Groq API key set' };
   const out = await transcribeWithGroq({
     apiKey: cfg.groqApiKey,
     audio: a.audio,
@@ -6058,6 +6280,12 @@ app.whenReady().then(() => {
   // live session. Force it closed at startup (a real session re-opens it via
   // setMicGate(true)); macOS TCC stays a second gate regardless.
   if (readConfig().realtimeVoiceEnabled) writeConfig({ realtimeVoiceEnabled: false });
+
+  // Free Flow local-transcription crash recovery: a dictation that died mid-run
+  // (hard crash before its `finally` swept the temp dir) can leave a md-freeflow-*
+  // dir in the OS temp. Sweep any orphans at startup. Best-effort; only touches
+  // our own prefix.
+  void Transcriber.sweepStaleClipDirs();
 
   // Anonymous product analytics (PostHog) — the full contract lives in
   // TELEMETRY.md. No-op unless a build-time key was injected (official releases

@@ -309,6 +309,10 @@ export interface HarnessConfig {
   freeflowEnabled?: boolean;
   groqApiKey?: string;
   freeflowModel?: string;
+  /** Where Free Flow transcription runs: 'groq' (cloud, default) or 'local' (on-device whisper). */
+  freeflowProvider?: 'groq' | 'local';
+  /** On-device whisper model for local Free Flow dictation (default 'tiny.en'). */
+  freeflowWhisperModel?: 'tiny.en' | 'base.en' | 'small.en' | 'medium.en' | 'large-v3';
   /** Realtime Michael voice loop — true ONLY while a session holds the mic
    *  (renderer session sets it at start()/stop()); the main mic permission gate
    *  reads it. Default off. */
@@ -538,6 +542,18 @@ export interface GHIssue {
   url: string;
   labels: string[];
   assignees: string[];
+}
+
+/** Bounded issue METADATA for the panel — no body (the body is fetched only when
+ *  the human adopts/views a specific issue, then fenced in main). */
+export interface GHIssueMeta {
+  number: number;
+  title: string;
+  state: string; // 'OPEN' | 'CLOSED'
+  url: string;
+  labels: string[];
+  assignees: string[];
+  updatedAt: string;
 }
 
 /** A CI (GitHub Actions) workflow run, normalized for the renderer. */
@@ -1136,18 +1152,50 @@ const api = {
   textSearch: (q: string): Promise<{ ok: boolean; results: Array<{ source: string; excerpt: string }> }> =>
     ipcRenderer.invoke('hive:textSearch', q),
 
-  // ─── GitHub issue ingestion (gh CLI) ───────────────────────────────────────
-  /** List up to 30 open issues in the repo at `cwd` via the `gh` CLI. Returns
-   *  `{ ok: false, error }` if `gh` is missing/unauthenticated or `cwd` isn't a repo. */
-  githubIssues: (cwd: string): Promise<{ ok: boolean; issues?: GHIssue[]; error?: string }> =>
-    ipcRenderer.invoke('github:issues', cwd),
+  // ─── GitHub issues (gh CLI) — projectId-authoritative, no renderer cwd ──────
+  /** List issue METADATA (no bodies) for a project's configured githubRepo. The
+   *  repo is resolved from the TRUSTED projectId in main (repoForProject); the
+   *  renderer never supplies a path. `state` defaults to open. Trusted-window only. */
+  githubIssuesForProject: (
+    projectId: string,
+    state?: 'open' | 'closed' | 'all'
+  ): Promise<{ ok: boolean; issues?: GHIssueMeta[]; error?: string }> =>
+    ipcRenderer.invoke('github:issuesForProject', { projectId, state }),
+  /** Fetch ONE issue in full (body + node id) for the adopt/detail view. */
+  githubViewIssue: (
+    projectId: string,
+    number: number
+  ): Promise<{ ok: boolean; issue?: (GHIssueMeta & { body: string; nodeId: string }); error?: string }> =>
+    ipcRenderer.invoke('github:viewIssue', { projectId, number }),
+  /** Adopt a GitHub issue into a HiveTask (fetch+fence+mint in main). Returns the
+   *  minted/updated task id, its title, a fenced DATA block for the dispatch
+   *  composer, and the issue's current state. */
+  githubAdoptIssue: (
+    projectId: string,
+    number: number
+  ): Promise<{ ok: boolean; taskId?: string; title?: string; fenced?: string; state?: string; error?: string }> =>
+    ipcRenderer.invoke('github:adoptIssue', { projectId, number }),
+  /** Close an issue — HUMAN-ONLY (main shows a native confirm). */
+  githubCloseIssue: (
+    projectId: string,
+    number: number
+  ): Promise<{ ok: boolean; state?: string; error?: string }> =>
+    ipcRenderer.invoke('github:closeIssue', { projectId, number }),
+  /** Reopen an issue — HUMAN-ONLY (main shows a native confirm). */
+  githubReopenIssue: (
+    projectId: string,
+    number: number
+  ): Promise<{ ok: boolean; state?: string; error?: string }> =>
+    ipcRenderer.invoke('github:reopenIssue', { projectId, number }),
 
-  // ─── GitHub CI status watcher (gh CLI) ─────────────────────────────────────
-  /** List up to 5 recent CI (GitHub Actions) runs in the repo at `cwd` via the
-   *  `gh` CLI. Returns `{ ok: false, error }` if `gh` is missing/unauthenticated,
-   *  `cwd` isn't a repo, or the repo has no Actions. */
-  githubCIRuns: (cwd: string): Promise<{ ok: boolean; runs?: CIRun[]; error?: string }> =>
-    ipcRenderer.invoke('github:ciRuns', cwd),
+  // ─── GitHub CI status watcher (gh CLI) — projectId-authoritative ───────────
+  /** List up to 5 recent CI (GitHub Actions) runs for a project's repo. The
+   *  repoRoot is resolved from the TRUSTED projectId in main; the renderer never
+   *  supplies a path. Trusted-window only. */
+  githubCIRunsForProject: (
+    projectId: string
+  ): Promise<{ ok: boolean; runs?: CIRun[]; error?: string }> =>
+    ipcRenderer.invoke('github:ciRunsForProject', { projectId }),
 
   // ─── Desktop notifications ───────────────────────────────────────────────────
   /** Toggle native desktop notifications for agent lifecycle events. */
@@ -1305,13 +1353,25 @@ const api = {
    *  in main config; entry point B (hold-Option) is renderer-side, no hotkey here. */
   freeflowSetConfig: (patch: {
     enabled?: boolean; apiKey?: string; model?: string;
+    provider?: 'groq' | 'local';
+    whisperModel?: 'tiny.en' | 'base.en' | 'small.en' | 'medium.en' | 'large-v3';
   }): Promise<{ ok: boolean }> =>
     ipcRenderer.invoke('freeflow:setConfig', patch),
-  /** Transcribe one captured audio clip via Groq (the key stays in main; only the
-   *  audio bytes go in and the transcript comes back). Gated on the flag + a key. */
+  /** Free Flow readiness for the mic-button/hold-Option gates: the active provider
+   *  and whether it can transcribe right now (Groq key present, or local whisper+
+   *  ffmpeg on PATH). No secret ever crosses — booleans only. */
+  freeflowStatus: (arg?: { probeLocal?: boolean }): Promise<{
+    enabled: boolean; provider: 'groq' | 'local'; available: boolean;
+    hasGroqKey: boolean; localAvailable: boolean; localModel: string;
+  }> =>
+    ipcRenderer.invoke('freeflow:status', arg),
+  /** Transcribe one captured audio clip. With provider 'groq' the key stays in
+   *  main and the clip is uploaded; with 'local' the clip is transcribed
+   *  on-device (nothing leaves the machine). Only the audio bytes go in and the
+   *  transcript comes back. Gated on the flag + provider readiness. */
   freeflowTranscribe: (arg: {
     audio: ArrayBuffer | Uint8Array; mimeType?: string; filename?: string; language?: string;
-  }): Promise<{ ok: boolean; text?: string; error?: string }> =>
+  }): Promise<{ ok: boolean; text?: string; error?: string; busy?: boolean }> =>
     ipcRenderer.invoke('freeflow:transcribe', arg),
 
   // ─── Integrations registry (Phase 2 — labeled REST endpoints via the secret broker) ──
