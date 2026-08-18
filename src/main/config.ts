@@ -474,11 +474,20 @@ export interface HarnessConfig {
   groqApiKey?: string;
   /** Groq Whisper model id. Default 'whisper-large-v3-turbo' (fast, multilingual). */
   freeflowModel?: string;
-  /** Where Free Flow transcription runs. 'groq' (default) uploads the clip to
-   *  Groq's cloud Whisper; 'local' transcribes ENTIRELY on-device using the same
-   *  local whisper + ffmpeg CLIs the meeting recorder uses (no key, no network
-   *  for the audio — the first local run may download the model, though). Default
-   *  'groq' so existing installs are unchanged. */
+  /** Where Free Flow transcription runs. 'local' (default) transcribes ENTIRELY
+   *  on-device using the same local whisper + ffmpeg CLIs the meeting recorder
+   *  uses (no key, no network for the audio — the first local run may download
+   *  the model, though); 'groq' uploads the clip to Groq's cloud Whisper (needs a
+   *  key; audio leaves the device). Local-first is the default so audio never
+   *  leaves the machine unless the user explicitly opts into Groq. There is NO
+   *  silent local→cloud fallback: if local whisper/ffmpeg are missing the clip
+   *  fails with a clear error rather than being uploaded without consent.
+   *
+   *  MIGRATION (migrateFreeflowProviderV1): an EXISTING install that had a Groq
+   *  key but never explicitly chose a provider is PINNED to 'groq' so its working
+   *  cloud dictation is not silently broken by the default flip. Only genuinely
+   *  new/keyless installs adopt the 'local' default. An explicit choice always
+   *  wins. */
   freeflowProvider?: 'groq' | 'local';
   /** Local (on-device) whisper model for Free Flow dictation. Defaults to the
    *  fastest 'tiny.en' because dictation is short interactive speech where latency
@@ -592,7 +601,7 @@ const DEFAULTS: HarnessConfig = {
   freeflowEnabled: true,
   groqApiKey: undefined,
   freeflowModel: 'whisper-large-v3-turbo',
-  freeflowProvider: 'groq',
+  freeflowProvider: 'local',
   freeflowWhisperModel: 'tiny.en',
   realtimeVoiceEnabled: false,
   realtimeIdleDisconnectMs: 180_000,
@@ -734,6 +743,65 @@ function migrateTriggersV1(cfg: HarnessConfig): HarnessConfig {
   }
 }
 
+/**
+ * Free Flow provider default flipped 'groq' → 'local' (local-first: audio never
+ * leaves the machine unless the user opts into Groq). This migration protects an
+ * EXISTING install whose cloud dictation was silently working: if the on-disk
+ * config never set `freeflowProvider` but DID carry a non-empty `groqApiKey`,
+ * that install had (implicitly) working Groq dictation — flipping it to the new
+ * 'local' default would silently break dictation on any machine without the
+ * whisper/ffmpeg CLIs. So we PIN such installs to 'groq' and persist that choice.
+ *
+ * Correctness hinges on inspecting the RAW parsed object BEFORE the DEFAULTS
+ * merge: after `{ ...DEFAULTS, ...parsed }`, `freeflowProvider` is ALWAYS present
+ * (defaulted to 'local'), which destroys the "absent vs defaulted" distinction.
+ * `rawHadProvider` is therefore computed from `parsed`, not the merged config.
+ *
+ * Rules (mirrors the Codex-reviewed decision):
+ *   - explicit on-disk `freeflowProvider` → always wins (rawHadProvider ⇒ no-op)
+ *   - absent provider + non-empty groqApiKey → pin 'groq' (preserve working cloud)
+ *   - absent provider + no key → adopt the new 'local' default
+ * Idempotent: once we persist `freeflowProvider`, the next raw parse contains it,
+ * so `rawHadProvider` is true and this becomes a no-op — no latch flag needed.
+ * Wrapped in try/catch: a migration must never fail app launch.
+ */
+/**
+ * PURE decision for the Free Flow provider migration — extracted so it is unit
+ * testable without stubbing Electron's `app`. Given whether the RAW on-disk
+ * config carried an explicit `freeflowProvider`, and whether a non-empty Groq key
+ * is present, return the provider to use (or null to mean "no change / respect the
+ * explicit on-disk choice").
+ *
+ *   - rawHadProvider === true            → null   (explicit choice always wins)
+ *   - no provider on disk + has key      → 'groq' (preserve working cloud dictation)
+ *   - no provider on disk + no key       → 'local' (adopt the new local-first default)
+ */
+export function resolveFreeflowProviderMigration(
+  rawHadProvider: boolean,
+  hasGroqKey: boolean
+): 'groq' | 'local' | null {
+  if (rawHadProvider) return null;
+  return hasGroqKey ? 'groq' : 'local';
+}
+
+function migrateFreeflowProviderV1(
+  merged: HarnessConfig,
+  rawHadProvider: boolean
+): HarnessConfig {
+  try {
+    const hasGroqKey = typeof merged.groqApiKey === 'string' && merged.groqApiKey.trim().length > 0;
+    const provider = resolveFreeflowProviderMigration(rawHadProvider, hasGroqKey);
+    if (provider === null) return merged; // explicit choice on disk — never override
+    // No provider on disk: persist the resolved choice so it is durable and this
+    // stops re-evaluating on every read (next raw parse then has it ⇒ no-op).
+    const next: HarnessConfig = { ...merged, freeflowProvider: provider };
+    persistConfig(next);
+    return next;
+  } catch {
+    return merged; // leave as read; retries next launch (still no provider on disk)
+  }
+}
+
 export function readConfig(): HarnessConfig {
   const p = configPath();
   // No file yet = a first run with nothing to migrate; the defaults ARE the
@@ -743,7 +811,13 @@ export function readConfig(): HarnessConfig {
   try {
     const raw = readFileSync(p, 'utf8');
     const parsed = JSON.parse(raw);
-    return migrateTriggersV1(withTriggerDefaults({ ...DEFAULTS, ...parsed }));
+    // Capture "was freeflowProvider actually on disk?" from the RAW object, before
+    // the DEFAULTS merge papers over the distinction (see migrateFreeflowProviderV1).
+    const rawHadProvider =
+      parsed && typeof parsed === 'object'
+      && (parsed as Record<string, unknown>).freeflowProvider !== undefined;
+    const merged = migrateTriggersV1(withTriggerDefaults({ ...DEFAULTS, ...parsed }));
+    return migrateFreeflowProviderV1(merged, rawHadProvider);
   } catch {
     return withTriggerDefaults({ ...DEFAULTS });
   }
