@@ -5476,15 +5476,20 @@ ipcMain.handle('freeflow:setConfig', (_evt, patch: unknown) => {
 ipcMain.handle('freeflow:status', (_evt, arg?: unknown) => {
   const cfg = readConfig();
   const provider: 'groq' | 'local' = cfg.freeflowProvider === 'local' ? 'local' : 'groq';
-  const probeLocal = provider === 'local' || (arg as { probeLocal?: boolean } | undefined)?.probeLocal === true;
+  // An EXPLICIT probe (Settings toggled/opened) forces a fresh binary resolution so
+  // a just-installed whisper CLI is seen. The IMPLICIT provider==='local' path (now
+  // the default, hit on every startup status read) must NOT force a re-resolve —
+  // otherwise startup runs two login-shell spawnSync lookups (up to 3s each) on the
+  // main thread on EVERY read. The Transcriber caches its bin lookups, so the very
+  // first local probe resolves once and every later read is a cached, cheap answer.
+  const explicitProbe = (arg as { probeLocal?: boolean } | undefined)?.probeLocal === true;
+  const probeLocal = provider === 'local' || explicitProbe;
 
   let localAvailable = false;
   let localModel = cfg.freeflowWhisperModel ?? 'tiny.en';
   if (probeLocal) {
     const tr = getFreeflowTranscriber();
-    // An explicit probe (Settings) re-resolves so a freshly-installed CLI is seen;
-    // the provider==='local' gate path also benefits from a fresh answer.
-    tr.resetCache();
+    if (explicitProbe) tr.resetCache(); // only Settings pays for a fresh re-resolve
     const st = tr.status();
     localAvailable = st.available;
     localModel = st.model;

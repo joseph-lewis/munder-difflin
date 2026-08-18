@@ -788,18 +788,22 @@ function migrateFreeflowProviderV1(
   merged: HarnessConfig,
   rawHadProvider: boolean
 ): HarnessConfig {
+  const hasGroqKey = typeof merged.groqApiKey === 'string' && merged.groqApiKey.trim().length > 0;
+  const provider = resolveFreeflowProviderMigration(rawHadProvider, hasGroqKey);
+  if (provider === null) return merged; // explicit choice on disk — never override
+  // Resolve IN MEMORY first, then best-effort persist. Returning `next` regardless
+  // of whether the write succeeds is critical: if the config file is temporarily
+  // unwritable, a key-backed install must still get its pinned 'groq' this session
+  // rather than silently falling back to the new 'local' default (which would break
+  // its working cloud dictation). A failed write just means the (idempotent) pin
+  // re-runs on the next launch — harmless.
+  const next: HarnessConfig = { ...merged, freeflowProvider: provider };
   try {
-    const hasGroqKey = typeof merged.groqApiKey === 'string' && merged.groqApiKey.trim().length > 0;
-    const provider = resolveFreeflowProviderMigration(rawHadProvider, hasGroqKey);
-    if (provider === null) return merged; // explicit choice on disk — never override
-    // No provider on disk: persist the resolved choice so it is durable and this
-    // stops re-evaluating on every read (next raw parse then has it ⇒ no-op).
-    const next: HarnessConfig = { ...merged, freeflowProvider: provider };
     persistConfig(next);
-    return next;
   } catch {
-    return merged; // leave as read; retries next launch (still no provider on disk)
+    /* unwritable config — keep the in-memory resolution; retry persist next launch */
   }
+  return next;
 }
 
 export function readConfig(): HarnessConfig {
