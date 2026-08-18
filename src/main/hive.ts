@@ -3116,6 +3116,19 @@ export class HiveManager {
     } catch { return false; }
   }
 
+  /** The human-facing name for an agent id (registry), or undefined if unknown.
+   *  Best-effort — used only for display (notifications/board), never authority. */
+  agentName(agentId: string): string | undefined {
+    try { return this.registry().agents[agentId]?.name; } catch { return undefined; }
+  }
+
+  /** The AUTHORITATIVE registry record for an agent id (post-ensureAgent), or
+   *  undefined. Used by the approval-policy seeder to read projects/floater flag,
+   *  which the spawn descriptor omits on restore/revive paths. */
+  getAgent(agentId: string): RegistryAgent | undefined {
+    try { return this.registry().agents[agentId]; } catch { return undefined; }
+  }
+
   /**
    * A compact, one-shot LIVE ROSTER line built from `fleet.json` — injected into
    * god's context as `additionalContext` on SessionStart and every
@@ -3790,8 +3803,44 @@ process.stdin.on('data', (d) => { data += d; });
 process.stdin.on('end', () => {
   let payload = {};
   try { payload = JSON.parse(data || '{}'); } catch (_) {}
+  // Claude may populate payload.agent_id with a UNIQUE SUBAGENT id (Task tool).
+  // Never let an agent-supplied id decide the approval gate: preserve whatever
+  // Claude sent as subagent_id (diagnostics only) and stamp the AUTHORITATIVE
+  // hive agent id from the env. The HookServer authorizes SOLELY by
+  // hive_agent_id, so a subagent's tool call is gated under its parent's policy
+  // instead of silently bypassing it (Feature A / Codex R2 P1-2).
+  if (payload.agent_id && payload.agent_id !== (process.env.AGENT_ID || null)) {
+    payload.subagent_id = payload.agent_id;
+  }
+  payload.hive_agent_id = process.env.AGENT_ID || null;
   if (!payload.agent_id) payload.agent_id = process.env.AGENT_ID || null;
+  // Bind every hook to the SPAWN that created it, so a delayed old shim (or a
+  // second PTY sharing the hive agent id) can't open/consume approvals against a
+  // newer runtime (Feature A / Codex P1-4). Always overwrite from the env — the
+  // runtime id is main-authoritative, never agent-supplied.
+  payload.runtime_id = process.env.HIVE_RUNTIME_ID || null;
   const sock = process.env.HIVE_SOCK;
+  // Whether THIS spawn enabled the approval gate (unattended worker with a
+  // non-empty effective policy). When set, a PreToolUse for a policy tool MUST
+  // fail CLOSED if we can't reach the harness — exiting 0 would let the tool run
+  // with no human in the loop (Codex R2 P1-3). We only hard-deny the exact
+  // gated tools so a transport blip never bricks non-gated tools or other hooks.
+  const gateTools = (() => {
+    try { return new Set(JSON.parse(process.env.HIVE_GATE_TOOLS || '[]')); } catch (_) { return new Set(); }
+  })();
+  const evName = payload.hook_event_name || payload.event || '';
+  const toolName = payload.tool_name || payload.tool || '';
+  const gateThisCall = evName === 'PreToolUse' && !!toolName && gateTools.has(toolName);
+  // The fail-closed deny response the harness itself would emit (Claude hook
+  // contract): block the tool and resteer. Kept in sync with HookServer.denyForApproval.
+  const failClosedDeny = JSON.stringify({
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'deny',
+      permissionDecisionReason:
+        'Blocked pending human approval (harness unreachable). This exact tool call needs operator sign-off before it can run.'
+    }
+  });
   if (isStatus) {
     // Status-line mode: Claude Code pipes the session status JSON (incl.
     // context_window.total_input_tokens / .context_window_size) after every
@@ -3817,15 +3866,25 @@ process.stdin.on('end', () => {
     setTimeout(() => process.exit(0), 1500).unref();
     return;
   }
-  if (!sock) { process.exit(0); }
+  // FAIL-CLOSED: if the harness is unreachable for a gated PreToolUse, emit the
+  // deny ourselves; otherwise (non-gated) preserve the original never-block
+  // behavior so a transport blip can't stall the agent.
+  const bail = (code) => {
+    if (gateThisCall) { try { process.stdout.write(failClosedDeny); } catch (_) {} }
+    process.exit(code);
+  };
+  if (!sock) { bail(0); return; }
   let resp = '';
-  const done = (code) => { if (resp) process.stdout.write(resp); process.exit(code); };
-  const c = net.createConnection(sock, () => c.write(JSON.stringify(payload) + '\\n'));
+  const done = (code) => { if (resp) { process.stdout.write(resp); process.exit(code); } else { bail(code); } };
+  let c;
+  try {
+    c = net.createConnection(sock, () => c.write(JSON.stringify(payload) + '\\n'));
+  } catch (_) { bail(0); return; }
   c.setEncoding('utf8');
   c.on('data', (d) => { resp += d; });
   c.on('end', () => done(0));
-  c.on('error', () => process.exit(0));
-  setTimeout(() => process.exit(0), 5000).unref();
+  c.on('error', () => bail(0));
+  setTimeout(() => bail(0), 5000).unref();
 });
 `;
 

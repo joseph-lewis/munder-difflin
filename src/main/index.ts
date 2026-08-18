@@ -9,6 +9,7 @@ import { randomBytes, createHash, timingSafeEqual } from 'node:crypto';
 import { join, resolve, sep, basename, dirname } from 'node:path';
 import { request as httpsRequest } from 'node:https';
 import { PtyManager, type SpawnOptions, getLastCredSuppressed } from './pty';
+import { hardKillTree } from './procKill';
 import { applyAgentCredGuard } from './agentEnvGuard';
 import { GitContextRegistry, agentBranchName } from './gitContext';
 import { GitBroker } from './gitBroker';
@@ -245,6 +246,11 @@ async function enableCodexRemoteForSpawn(
 /** Live PTY id → its hive agent id, recorded at spawn. The pty:kill handler only
  *  gets the PTY id, so this lets a closed tab archive the right registry agent. */
 const ptyToAgent = new Map<string, string>();
+/** PTY id → the approval runtime id it committed at spawn. Lets teardown clear
+ *  the gate ONLY when this exact PTY still owns the agent's current runtime, so a
+ *  stale PTY A exiting can't erase a newer PTY B's live gate for the same agent
+ *  id (Codex R2 P1-4 ABA). */
+const ptyToRuntime = new Map<string, string>();
 /** PTY id → the spawn it should auto restart-and-continue into once a first-time
  *  CLI install finishes. The missing-CLI short-circuit runs the engine's installer
  *  in this PTY; when it exits cleanly the exit handler re-runs the SAME spawn (with
@@ -978,6 +984,18 @@ function teardownPty(id: string): void {
     ptyToAgent.delete(id);
     // Drop breaker state so a dead agent can't leak/zombie a tripped level.
     try { breaker.forget(agentId); } catch { /* best-effort */ }
+    // Drop approval-gate state (pending requests, grants, denial tombstones,
+    // runtime classification) so a respawn can't inherit a stale decision — but
+    // ONLY if this exact PTY still owns the agent's current runtime. A stale PTY
+    // A exiting after PTY B re-seeded the same agent id must NOT wipe B's live
+    // gate (Codex R2 P1-4 ABA).
+    const rt = ptyToRuntime.get(id);
+    ptyToRuntime.delete(id);
+    // Clear the gate ONLY when this exact PTY still owns the agent's CURRENT
+    // runtime. If this PTY has no recorded runtime (never seeded a gate, or its
+    // seed failed), it must NOT clear anyone's gate — an unconditional forget here
+    // would let a stale PTY A wipe a newer PTY B's live gate (Codex R3 P1-4).
+    if (rt) { try { control.forgetAgentIfRuntime(agentId, rt); } catch { /* best-effort */ } }
     // W1 — kill this agent's proxy-bridge sidecar (qwen), if any, so a dead
     // PTY never leaves an orphan loopback listener. No-op for non-proxy agents.
     try { hive.stopProxyBridge(agentId); } catch (e) { console.error('[hive] stopProxyBridge failed:', e); }
@@ -2792,6 +2810,28 @@ function createWindow(opts: { floor?: boolean } = {}): BrowserWindow {
     return { action: 'deny' };
   });
 
+  // Pin the main frame to the packaged app origin. Combined with
+  // senderIsTrustedWindow's origin check, this stops the renderer from ever
+  // navigating to an attacker-controlled page that could then drive privileged
+  // IPC such as the tool-approval grant handlers (Codex R2 P1-5, defense-in-depth).
+  const allowNavigation = (u: string): boolean => {
+    let parsed: URL;
+    try { parsed = new URL(u); } catch { return false; }
+    if (parsed.protocol === 'file:' || parsed.protocol === 'app:') return true;
+    // Dev only: the vite dev server on an EXACT loopback host (hostname compared
+    // exactly, so `localhost.evil` is rejected).
+    if (!app.isPackaged && parsed.protocol === 'http:') {
+      return parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname === '::1';
+    }
+    return false;
+  };
+  win.webContents.on('will-navigate', (e, url) => {
+    if (!allowNavigation(url)) { e.preventDefault(); try { shell.openExternal(url); } catch { /* best-effort */ } }
+  });
+  win.webContents.on('will-redirect', (e, url) => {
+    if (!allowNavigation(url)) e.preventDefault();
+  });
+
   // Close interception when live PTYs exist. The red-X destroys the window;
   // intercept it the same way before-quit does so PTY users aren't surprised.
   win.on('close', (e) => {
@@ -2973,6 +3013,33 @@ ipcMain.handle('pty:spawn', async (evt, opts: AgentSpawnOptions) => {
  *  it can ALSO be invoked by the god-triggered ephemeral-worker watcher (which has
  *  no renderer `evt`). `owner` is the window that should receive this PTY's output
  *  (null → the primary window). Behavior-identical to the prior inline handler. */
+/**
+ * Does this spawn's ACTUAL invocation run Claude in bypass (unattended) mode?
+ * Parses argv as TOKENS (not flattened text) so a PROMPT that merely contains
+ * the string "--permission-mode bypassPermissions" can't misclassify an attended
+ * run, and both `--permission-mode bypassPermissions` and
+ * `--permission-mode=bypassPermissions` (and the legacy
+ * `--dangerously-skip-permissions`) are recognized. The LAST permission-mode
+ * occurrence wins (matches CLI last-flag semantics). (Codex P2-3.)
+ */
+function argvHasBypassPermissions(command: string | undefined, args: string[] | undefined): boolean {
+  // Build a token list from the resolved args when present, else tokenize the
+  // command string. Only real argv tokens are inspected — never a positional
+  // prompt's inner text (a prompt is a single token, so its content can't split
+  // into a `--permission-mode` + `bypassPermissions` pair).
+  const toks = (args && args.length > 0)
+    ? args
+    : (command ?? '').trim().split(/\s+/).filter(Boolean);
+  let bypass = false;
+  for (let i = 0; i < toks.length; i++) {
+    const t = toks[i];
+    if (t === '--dangerously-skip-permissions') { bypass = true; continue; }
+    if (t === '--permission-mode') { bypass = toks[i + 1] === 'bypassPermissions'; i++; continue; }
+    if (t.startsWith('--permission-mode=')) { bypass = t.slice('--permission-mode='.length) === 'bypassPermissions'; continue; }
+  }
+  return bypass;
+}
+
 async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebContents | null): Promise<{ ok: boolean; error?: string; cwd?: string; worktreePath?: string; resumeNotFound?: boolean; resumed?: boolean; seedPrompt?: string }> {
   // ── cwd INGESTION — expand `~` exactly once, here ───────────────────────────
   // This is the single door every agent spawn comes through (`pty:spawn` IPC and
@@ -3175,6 +3242,10 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
   // seedDelivery:'type-into-tui') rather than passed on argv. Surfaced in the spawn
   // result so the renderer types it through the per-pty write-chain. (ondev-b)
   let seedPrompt: string | undefined;
+  // Whether hook/settings provisioning (which wires the approval-gate shim via
+  // --settings) actually succeeded. A gate-required worker MUST NOT launch if this
+  // failed — it would run with no hooks and auto-allow every tool (Codex R3 P1-3).
+  let hiveProvisioned = false;
   if (opts.hive && hive.enabled()) {
     try {
       const inj = await hive.ensureAgent(
@@ -3198,6 +3269,7 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
       );
       opts.args = [...(opts.args ?? []), ...inj.args];
       seedPrompt = inj.seedPrompt;
+      hiveProvisioned = true;
       // Point the agent's mempalace CLI at the shared palace + the `kg` CLI at the
       // enterprise knowledge store (both no-ops / empty when their flags are off).
       opts.env = { ...(opts.env ?? {}), ...inj.env, ...memory.env(), ...knowledge.env() };
@@ -3353,9 +3425,84 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
       ...(resumeNotFound ? { resumeNotFound: true } : {})
     };
   }
-  // Remember which agent owns this PTY so closing the tab can archive it. A
-  // live terminal means active — ensureAgent above already cleared `archived`.
-  if (opts.hive?.id) ptyToAgent.set(opts.id, opts.hive.id);
+  // Feature A — PREPARE this spawn's approval runtime. We MINT the runtimeId here
+  // and inject it into the child env (HIVE_RUNTIME_ID) so every hook the child
+  // fires is bound to THIS spawn (the shim echoes it into the payload). But we do
+  // NOT commit ptyToAgent / control.setRuntime until AFTER ptyManager.spawn
+  // succeeds — a rejected duplicate spawn must not clear the gate on the live
+  // worker that already owns this id (Codex P1-3). Classification is from the
+  // ACTUAL argv (parsed as tokens, not flattened text) — never live config.
+  let approvalSeed: { agentId: string; runtimeId: string; unattended: boolean; tools: string[] } | null = null;
+  if (opts.hive?.id) {
+    // Two-phase so a seeding FAILURE for a gate-required worker aborts the spawn
+    // rather than launching it ungated (Codex R2 P1-3). We first classify; if the
+    // worker is unattended with a non-empty policy, the seed MUST succeed and the
+    // child MUST carry HIVE_GATE_TOOLS (so its shim fails closed when the harness
+    // is unreachable). Any throw in that case → abort. A non-gated worker never
+    // blocks spawn on seeding.
+    const agentId = opts.hive.id;
+    let seedErr: unknown = null;
+    let gateRequired = false;
+    // Worst-case guard: if seeding throws before we can classify, treat a
+    // claude bypass worker as potentially gate-required so we abort rather than
+    // launch it ungated. Computed defensively (its own try) so it can't itself
+    // throw out of the guard.
+    let couldBeGated = false;
+    try { couldBeGated = claudeProvider && argvHasBypassPermissions(opts.command, opts.args) && !(!!opts.hive.isGod || hive.isGod(agentId)); }
+    catch { couldBeGated = claudeProvider; }
+    try {
+      const isBypass = argvHasBypassPermissions(opts.command, opts.args);
+      const isGod = !!opts.hive.isGod || hive.isGod(agentId);
+      const unattended = claudeProvider && isBypass && !isGod;
+      // Read the AUTHORITATIVE projects/floater flag from the registry (ensureAgent
+      // ran above and merged them) — opts.hive omits them on restore/revive paths
+      // (Codex P1-2). Fall back to opts.hive for a brand-new agent not yet written.
+      const rec = hive.getAgent(agentId);
+      const pol = { projects: rec?.projects ?? opts.hive.projects, canWorkAnyProject: rec?.canWorkAnyProject ?? opts.hive.canWorkAnyProject };
+      const tools = unattended ? projects.effectiveApprovalTools(pol) : [];
+      gateRequired = unattended && tools.length > 0;
+      const runtimeId = `rt_${Date.now().toString(36)}_${randomBytes(6).toString('hex')}`;
+      opts.env = { ...(opts.env ?? {}), HIVE_RUNTIME_ID: runtimeId };
+      // The shim reads HIVE_GATE_TOOLS to know which PreToolUse calls to hard-deny
+      // if it can't reach the harness. Only set for a gated worker.
+      if (gateRequired) opts.env.HIVE_GATE_TOOLS = JSON.stringify(tools);
+      approvalSeed = { agentId, runtimeId, unattended, tools };
+    } catch (e) { seedErr = e; }
+    // Roll back resources provisioned BEFORE these pre-spawn refusals (worktree,
+    // broker grants) so a refused spawn can't leak a git worktree or a live broker
+    // capability keyed to this id (Codex R4 P2). No PTY exists yet, so we don't
+    // archive the agent — just release what we allocated.
+    const rollbackPreSpawn = (): void => {
+      try { integrationBroker.revoke(opts.id); } catch { /* best-effort */ }
+      try { gitBroker?.revoke(opts.id); } catch { /* best-effort */ }
+      try { taskBroker?.revoke(opts.id); } catch { /* best-effort */ }
+      const wt = worktreePaths.get(opts.id);
+      if (wt) {
+        const origCwd = worktreeOrigins.get(opts.id) ?? opts.cwd;
+        worktreePaths.delete(opts.id);
+        worktreeOrigins.delete(opts.id);
+        gitContexts.delete(opts.id);
+        try { void removeWorktree(origCwd, wt); } catch { /* best-effort */ }
+      }
+    };
+    if (seedErr && (gateRequired || couldBeGated)) {
+      // A worker that SHOULD be gated but whose seed failed must not launch — it
+      // would auto-allow the very tools we mean to hold for a human. When the
+      // failure happened before we could classify, `couldBeGated` still forces the
+      // safe refusal for any claude bypass worker.
+      rollbackPreSpawn();
+      return { ok: false, error: 'approval-gate seeding failed; refusing to spawn an ungated bypass worker' };
+    }
+    // The gate lives in the hook shim, which is wired ONLY when ensureAgent
+    // provisioned the agent's --settings. If provisioning did not happen for a
+    // gate-required (or possibly-gated) claude bypass worker, the shim never runs
+    // and every tool auto-allows — refuse the spawn (Codex R3/R4 P1-3). This holds
+    // even if the hive is disabled: a bypass worker with no gate must not launch.
+    if (!hiveProvisioned && (gateRequired || couldBeGated)) {
+      rollbackPreSpawn();
+      return { ok: false, error: 'approval-gate hooks were not provisioned; refusing to spawn an ungated bypass worker' };
+    }
+  }
   // Pre-accept Claude Code's bypass-mode warning + folder-trust dialog so the
   // agent (spawned with --permission-mode bypassPermissions) doesn't stall on an
   // interactive prompt it can't answer and exit code 1. Best-effort, never blocks.
@@ -3429,7 +3576,39 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
     await enableCodexRemoteForSpawn(opts, opts.hive.id);
   }
   const res = ptyManager.spawn(opts, owner);
-  if (res.ok) analytics.track('agent_spawned', { provider });
+  if (res.ok) {
+    analytics.track('agent_spawned', { provider });
+    // Only NOW that the PTY is genuinely live: bind it to its agent and seed the
+    // approval runtime with the SAME id we injected into the child env. A rejected
+    // spawn (e.g. duplicate id) leaves the incumbent worker's gate untouched.
+    if (opts.hive?.id) ptyToAgent.set(opts.id, opts.hive.id);
+    if (approvalSeed) {
+      const gateRequired = approvalSeed.unattended && approvalSeed.tools.length > 0;
+      try {
+        control.setRuntime(approvalSeed.agentId, approvalSeed.runtimeId, approvalSeed.unattended, approvalSeed.tools);
+        ptyToRuntime.set(opts.id, approvalSeed.runtimeId);
+      }
+      catch (e) {
+        // If we could NOT commit the gate for a gate-required worker, the live PTY
+        // would run ungated (HookServer's approvalRequired returns false without a
+        // seeded runtime). A graceful kill is only SIGHUP + a delayed SIGKILL, so
+        // the worker could run a policy tool during the grace window. HARD-KILL the
+        // whole process group IMMEDIATELY (SIGKILL) so it can execute nothing, then
+        // tear down. (Codex R3/R4 P1-3.) Non-gated workers just proceed.
+        if (gateRequired) {
+          console.error('[control] setRuntime failed for a gated worker — hard-killing the ungated PTY:', e);
+          try {
+            const pid = ptyManager.list().find((p) => p.id === opts.id)?.pid;
+            if (typeof pid === 'number') hardKillTree(pid); // synchronous SIGKILL to the group
+          } catch { /* fall through to graceful teardown */ }
+          try { ptyManager.kill(opts.id); } catch { /* best-effort */ }
+          try { teardownPty(opts.id); } catch { /* best-effort */ }
+          return { ok: false, error: 'approval-gate runtime commit failed; spawned PTY was terminated to avoid an ungated bypass worker' };
+        }
+        /* non-gated: never block spawn on approval-policy seeding */
+      }
+    }
+  }
   syncKeepAwake(); // arm the power-save blocker while ≥1 agent PTY is alive (#18)
   // Hand the resolved worktree path back to the renderer so it can persist it on
   // the agent (only set when isolation actually provisioned a worktree above).
@@ -3735,7 +3914,20 @@ ipcMain.handle('integrations:test', async (_evt, payload: unknown) => {
 // ─── IPC: config ────────────────────────────────────────────────────────────
 ipcMain.handle('config:get', (): HarnessConfig => readConfig());
 ipcMain.handle('config:update', (_evt, patch: Partial<HarnessConfig>) => {
-  const next = writeConfig(patch);
+  // Sanitize the GLOBAL approval-tool policy on the way in (same gate the
+  // per-project path uses) so junk never persists. Contract-preserving: this
+  // handler returns HarnessConfig, so a malformed list is COERCED to its valid
+  // subset (blanks/dupes/malformed dropped, capped) rather than failing the
+  // whole config write. `effectiveApprovalTools` also re-sanitizes at read time,
+  // so even a hand-edited config on disk can never mis-gate a worker.
+  let safePatch = patch;
+  if (patch && Object.prototype.hasOwnProperty.call(patch, 'approvalTools')) {
+    // Coerce (drop bad entries individually) — a single malformed tool name must
+    // not silently erase the whole valid list (Codex P1-5). The sanitized value
+    // is returned in `next`, so the UI reconciles its text field to it.
+    safePatch = { ...patch, approvalTools: projects.coerceToolList(patch.approvalTools) };
+  }
+  const next = writeConfig(safePatch);
   // Live opt-in/out from Settings → Privacy (TELEMETRY.md).
   if (typeof patch?.telemetryEnabled === 'boolean') analytics.setEnabled(patch.telemetryEnabled);
   return next;
@@ -4644,6 +4836,78 @@ ipcMain.handle('control:halt', (_evt, agentId: unknown) => {
 });
 ipcMain.handle('control:snapshot', (_evt, agentId: unknown) =>
   typeof agentId === 'string' ? control.snapshot(agentId) : null);
+
+// ─── IPC: tool-approval board (Feature A) — human approve/deny of a worker's ──
+// designated-risky tool call. All three are trusted-window-only (they act on a
+// worker's execution). Approve installs a one-shot grant for the EXACT call and
+// wakes the worker (durable inbox + steer) to re-attempt it once; deny leaves a
+// runtime tombstone and steers the worker to stop trying.
+ipcMain.handle('control:listApprovals', (evt) => {
+  if (!senderIsTrustedWindow(evt)) return { ok: false as const, error: 'must be initiated from the app window' };
+  const pending = control.listPendingApprovals().map((r) => ({
+    requestId: r.requestId,
+    agentId: r.agentId,
+    agentName: hive.agentName(r.agentId) ?? r.agentId,
+    tool: r.tool,
+    preview: r.preview,
+    createdAt: r.createdAt
+  }));
+  return { ok: true as const, pending };
+});
+ipcMain.handle('control:approveApproval', async (evt, args: unknown) => {
+  if (!senderIsTrustedWindow(evt)) return { ok: false as const, error: 'must be initiated from the app window' };
+  const a = (args ?? {}) as { agentId?: unknown; requestId?: unknown };
+  if (typeof a.agentId !== 'string' || typeof a.requestId !== 'string') return { ok: false as const, error: 'invalid request' };
+  // MAIN-OWNED NATIVE CONFIRMATION (Codex R3 P1-5 + full-input inspection). A
+  // provenance check on the IPC sender proves the call came from our window, NOT
+  // that a human actually intends to authorize THIS exact call. Granting a bypass
+  // worker a risky tool is high-consequence, so require an OS-native confirm that
+  // shows the FULL input and cannot be forged by a compromised renderer.
+  const pend = control.getPendingApproval(a.agentId, a.requestId);
+  if (!pend) return { ok: false as const, error: 'already-resolved' };
+  const who = hive.agentName(a.agentId) ?? a.agentId;
+  const win = BrowserWindow.fromWebContents(evt.sender) ?? mainWindow ?? undefined;
+  const detail = pend.fullInputTruncated
+    ? `${pend.fullInputJson}\n\n⚠️ Input too large to show in full — inspect the agent's transcript before approving.`
+    : pend.fullInputJson;
+  let choice = 1; // default to Cancel
+  try {
+    const r = await dialog.showMessageBox(win as BrowserWindow, {
+      type: 'warning',
+      buttons: ['Approve this exact call', 'Cancel'],
+      defaultId: 1,
+      cancelId: 1,
+      noLink: true,
+      message: `Approve ${who}'s ${pend.tool} call?`,
+      detail: `This grants ONE run of exactly this ${pend.tool} input:\n\n${detail}`
+    });
+    choice = r.response;
+  } catch { choice = 1; }
+  if (choice !== 0) return { ok: false as const, error: 'cancelled' };
+  // Re-fetch nothing: grantOnce is atomic on the requestId and refuses if the
+  // request was resolved or the runtime changed while the dialog was open.
+  const res = control.grantOnce(a.agentId, a.requestId);
+  if (!res.ok) return { ok: false as const, error: res.reason };
+  // Wake the worker: a durable inbox note (delivered on idle) + an in-turn steer.
+  const msg = `HUMAN APPROVED your ${res.tool} request. Re-attempt that EXACT tool call ONCE now — changing its input will require another approval.`;
+  try { hive.send({ to: res.agentId, act: 'inform', subject: `Approved: ${res.tool}`, body: msg }, 'human'); } catch { /* best-effort */ }
+  try { control.steer(res.agentId, msg); } catch { /* best-effort */ }
+  liveWebContents()?.send('control:approvalsChanged');
+  return { ok: true as const };
+});
+ipcMain.handle('control:denyApproval', (evt, args: unknown) => {
+  if (!senderIsTrustedWindow(evt)) return { ok: false as const, error: 'must be initiated from the app window' };
+  const a = (args ?? {}) as { agentId?: unknown; requestId?: unknown; reason?: unknown };
+  if (typeof a.agentId !== 'string' || typeof a.requestId !== 'string') return { ok: false as const, error: 'invalid request' };
+  const res = control.denyApproval(a.agentId, a.requestId);
+  if (!res.ok) return { ok: false as const, error: res.reason };
+  const extra = typeof a.reason === 'string' && a.reason.trim() ? ` Reason: ${a.reason.trim().slice(0, 300)}` : '';
+  const msg = `HUMAN DECLINED your ${res.tool} request.${extra} Do NOT retry that call — find another approach or report that you're blocked.`;
+  try { hive.send({ to: res.agentId, act: 'inform', subject: `Declined: ${res.tool}`, body: msg }, 'human'); } catch { /* best-effort */ }
+  try { control.steer(res.agentId, msg); } catch { /* best-effort */ }
+  liveWebContents()?.send('control:approvalsChanged');
+  return { ok: true as const };
+});
 
 // ─── IPC: scheduled missions (recurring auto-dispatch) ──────────────────────
 ipcMain.handle('missions:list', () => readConfig().missions ?? []);

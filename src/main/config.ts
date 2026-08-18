@@ -278,6 +278,15 @@ export interface Project {
    *                       PR still needs PM/human approval before it ships (default).
    *   - 'auto':          fully autonomous claim + work; still human-gated at merge. */
   dispatchPolicy?: 'assigned-only' | 'pull-when-idle' | 'auto';
+  /** Tool names (exact, case-sensitive Claude Code tool ids, e.g. 'Bash',
+   *  'WebFetch') that require HUMAN APPROVAL before an unattended worker on this
+   *  project may run them. When a worker hits one, the PreToolUse hook denies it,
+   *  parks a human decision on the Tool-approvals board, and resteers; the human
+   *  approves the EXACT call once (or denies it). The EFFECTIVE policy for an
+   *  agent is the GLOBAL list (HarnessConfig.approvalTools) UNION the lists of all
+   *  projects it's assigned to (a cross-project floater gets the union). Empty/
+   *  unset ⇒ no per-project gate (default — preserves existing autonomy). */
+  approvalTools?: string[];
 }
 
 export interface HarnessConfig {
@@ -298,6 +307,11 @@ export interface HarnessConfig {
   registeredRepos: string[];
   /** When true, new agents are spawned with --permission-mode bypassPermissions. */
   autoMode: boolean;
+  /** GLOBAL tool-approval policy: tool names (exact Claude Code ids) that require
+   *  human approval for EVERY unattended worker, regardless of project. Unioned
+   *  with each project's own `approvalTools`. Empty/unset ⇒ no global gate
+   *  (default — existing autonomy preserved). See Project.approvalTools. */
+  approvalTools?: string[];
   /** The command we run when spawning a new agent. */
   defaultCommand: string;
   /** Default model for newly spawned agents (e.g. 'claude-sonnet-4-6[1m]'); unset = CLI default. */
@@ -532,6 +546,7 @@ const DEFAULTS: HarnessConfig = {
   recentHives: [],
   registeredRepos: [],
   autoMode: true,
+  approvalTools: [],
   projects: [],
   defaultCommand: 'claude',
   godProvider: 'claude',

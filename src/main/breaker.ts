@@ -172,6 +172,24 @@ export class CircuitBreaker {
     this.get(agentId).errorCount += 1;
   }
 
+  /**
+   * A tool call was BLOCKED at the PreToolUse boundary (denied pending human
+   * approval, Feature A) — it did NOT run. Unlike recordToolUse, this must NEVER
+   * count as forward progress: a worker that varies each denied input would
+   * otherwise keep refreshing "progress" and never trip. So we treat every
+   * blocked attempt as a no-progress error tick, and count consecutive blocks on
+   * the SAME (tool+input) as a repeat too — either arm can trip the breaker so a
+   * tight retry-on-denied loop is caught (Codex P2-2). Does NOT clear errorCount
+   * or stamp lastDistinctToolAt.
+   */
+  recordBlockedAttempt(agentId: string, toolName: string | undefined, toolInput: unknown): void {
+    const s = this.get(agentId);
+    s.errorCount += 1; // no-progress: a denied call made no headway
+    const key = `blocked:${this.toolKey(toolName, toolInput)}`;
+    if (key === s.repeatKey) s.repeatCount += 1;
+    else { s.repeatKey = key; s.repeatCount = 1; }
+  }
+
   /** Compaction started (PreCompact hook). Exempt the Δoutput-based trips —
    *  compaction burns output tokens while touching no coordination file, which
    *  is exactly the false-positive shape of upstream issue #109 (the harness's

@@ -3,6 +3,18 @@ import { PixelButton } from './PixelButton';
 import { PixelBadge } from './PixelBadge';
 import { useStore } from '@/store/store';
 import { type HiveTask, openQuestion, waitsOnHuman } from './TasksKanban';
+import { BlockedBanner } from './BlockedBanner';
+
+/** A pending tool-approval request (an unattended worker hit a designated-risky
+ *  tool and is DENIED-and-parked until the human approves/denies the exact call). */
+interface PendingApproval {
+  requestId: string;
+  agentId: string;
+  agentName: string;
+  tool: string;
+  preview: string;
+  createdAt: number;
+}
 
 /**
  * ASK ME — first-class human feedback through the task system.
@@ -50,16 +62,45 @@ export function AskMeTab() {
   const openTaskDetail = useStore((s) => s.openTaskDetail);
   const [sending, setSending] = useState<string | null>(null);
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
+  // Tool-approval board (Feature A): independent data + in-flight guard.
+  const [approvals, setApprovals] = useState<PendingApproval[]>([]);
+  const [approvalBusy, setApprovalBusy] = useState<Record<string, boolean>>({});
 
   const refresh = useCallback(async () => {
     try { setTasks(parse(await window.cth.hiveTasks())); } catch { /* keep last good */ }
   }, []);
 
+  const refreshApprovals = useCallback(async () => {
+    try {
+      const res = await window.cth.listApprovals();
+      if (res.ok) setApprovals(res.pending ?? []);
+    } catch { /* keep last good */ }
+  }, []);
+
   useEffect(() => {
     refresh();
-    timer.current = setInterval(refresh, POLL_MS);
-    return () => { if (timer.current) clearInterval(timer.current); };
-  }, [refresh]);
+    void refreshApprovals();
+    timer.current = setInterval(() => { void refresh(); void refreshApprovals(); }, POLL_MS);
+    // Refresh immediately when the approvals set changes (open/approve/deny),
+    // so the board doesn't lag a poll cycle.
+    const off = window.cth.onApprovalsChanged(() => { void refreshApprovals(); });
+    return () => { if (timer.current) clearInterval(timer.current); off(); };
+  }, [refresh, refreshApprovals]);
+
+  const resolveApproval = async (a: PendingApproval, kind: 'approve' | 'deny') => {
+    setApprovalBusy((m) => ({ ...m, [a.requestId]: true }));
+    try {
+      const res = kind === 'approve'
+        ? await window.cth.approveApproval(a.agentId, a.requestId)
+        : await window.cth.denyApproval(a.agentId, a.requestId);
+      // Whether it succeeded or was already-resolved by another window, refresh.
+      if (!res.ok) { /* stale — the refresh below reconciles the board */ }
+    } catch { /* ignore — refresh reconciles */ }
+    finally {
+      setApprovalBusy((m) => { const n = { ...m }; delete n[a.requestId]; return n; });
+      void refreshApprovals();
+    }
+  };
 
   const nameFor = (id?: string): string | undefined =>
     id ? (agents.find((a) => a.id === id)?.name ?? restorable.find((a) => a.id === id)?.name ?? id) : undefined;
@@ -151,7 +192,32 @@ export function AskMeTab() {
     // memory viewer uses. Pixelify Sans (font-ui) is too chunky for prose like
     // questions and answers. Display/badge bits keep their explicit faces.
     <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', background: 'var(--cth-paper-200)', padding: 10, display: 'flex', flexDirection: 'column', gap: 10, fontFamily: 'var(--cth-font-mono)' }}>
-      {waiting.length === 0 && (
+      {/* ── TOOL APPROVALS (Feature A) — always ABOVE task questions ────────── */}
+      {approvals.length > 0 && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div style={{
+            fontFamily: 'var(--cth-font-display)', fontSize: 8, lineHeight: '12px',
+            color: 'var(--cth-ink-700)', textTransform: 'uppercase'
+          }}>Tool approvals ({approvals.length})</div>
+          {approvals.map((a) => (
+            <BlockedBanner
+              key={a.requestId}
+              disabled={!!approvalBusy[a.requestId]}
+              reason={{
+                summary: `${a.agentName} wants to run ${a.tool}`,
+                detail: 'An unattended worker hit a tool that requires your approval. Approve to let this EXACT call run once, or deny to block it.',
+                command: a.preview || undefined,
+                actions: [
+                  { label: 'Approve once', kind: 'approve' },
+                  { label: 'Deny', kind: 'deny' }
+                ]
+              }}
+              onAction={(action) => void resolveApproval(a, action.kind === 'approve' ? 'approve' : 'deny')}
+            />
+          ))}
+        </div>
+      )}
+      {waiting.length === 0 && approvals.length === 0 && (
         <div style={{ textAlign: 'center', padding: '24px 12px', color: 'var(--cth-ink-500)', fontSize: 12 }}>
           Nothing needs you right now. 🌿<br />
           <span style={{ fontSize: 11, color: 'var(--cth-ink-300)' }}>

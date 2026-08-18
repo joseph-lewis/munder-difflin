@@ -210,6 +210,21 @@ export function SettingsModal({ config, onClose, initialSection }: SettingsModal
     try { await window.cth.updateConfig({ autoMode: next } as Partial<HarnessConfig>); }
     catch { setAutoModeOn(!next); }
   };
+  // Global tool-approval policy (Feature A): tools EVERY unattended worker must
+  // get human approval for (union with each project's list). Edited as text,
+  // saved on blur (main re-validates + coerces to the clean subset).
+  const [approvalToolsText, setApprovalToolsText] = useState<string>(
+    ((cfgX as { approvalTools?: string[] }).approvalTools ?? []).join(', ')
+  );
+  const [approvalNote, setApprovalNote] = useState('');
+  const saveApprovalTools = async () => {
+    const tools = Array.from(new Set(approvalToolsText.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean)));
+    try {
+      await window.cth.updateConfig({ approvalTools: tools } as Partial<HarnessConfig>);
+      setApprovalNote('saved — applies to newly spawned unattended workers');
+      setTimeout(() => setApprovalNote(''), 2200);
+    } catch { setApprovalNote('could not save'); }
+  };
   const [defaultModelSel, setDefaultModelSel] = useState<string>(cfgX.defaultModel ?? 'claude-fable-5');
   const [defaultModelNote, setDefaultModelNote] = useState('');
   const saveDefaultModel = async (id: string) => {
@@ -1117,6 +1132,29 @@ export function SettingsModal({ config, onClose, initialSection }: SettingsModal
                           <PixelButton variant={autoModeOn ? 'primary' : 'secondary'} size="sm" onClick={toggleAutoMode}>
                             {autoModeOn ? 'autonomous' : 'ask-first'}
                           </PixelButton>
+                        </div>
+                        {/* Global approval-required tools (Feature A). Even in
+                            autonomous mode, these tools are held for human sign-off. */}
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 12 }}>
+                          <span style={{ fontSize: 13, lineHeight: '18px', color: 'var(--cth-ink-900)' }}>
+                            Tools that always need your approval
+                          </span>
+                          <input
+                            value={approvalToolsText}
+                            placeholder="e.g. Bash, WebFetch  (blank = none)"
+                            onChange={(e) => setApprovalToolsText(e.target.value)}
+                            onBlur={() => void saveApprovalTools()}
+                            style={{
+                              width: '100%', padding: '5px 8px', background: 'var(--cth-paper-100)', border: 'none',
+                              boxShadow: 'inset 0 0 0 1px var(--cth-ink-300)', fontSize: 12, fontFamily: 'var(--cth-font-mono)'
+                            }}
+                          />
+                          <span style={{ fontSize: 12, lineHeight: '16px', color: 'var(--cth-ink-500)' }}>
+                            Applies to every unattended (autonomous) worker, on top of each project's own list.
+                            When a worker hits one, it's blocked and the exact call appears on the Ask&nbsp;Me board
+                            for you to approve or deny. Case-sensitive Claude Code tool ids.
+                            {approvalNote && <span style={{ color: 'var(--cth-mint)' }}> · {approvalNote}</span>}
+                          </span>
                         </div>
                       </div>
 

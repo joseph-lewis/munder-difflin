@@ -16,6 +16,14 @@ interface Project {
   primaryManagerId?: string | null;
   reviewerIds?: string[];
   dispatchPolicy?: 'assigned-only' | 'pull-when-idle' | 'auto';
+  /** Tools that require human approval for this project's unattended workers. */
+  approvalTools?: string[];
+}
+
+/** Parse a comma/space-separated tool list into a clean array (UI-side; main
+ *  re-validates on save). */
+function parseToolList(raw: string): string[] {
+  return Array.from(new Set(raw.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean)));
 }
 
 const DISPATCH: Array<{ id: NonNullable<Project['dispatchPolicy']>; label: string }> = [
@@ -126,6 +134,18 @@ export function ProjectsSettings() {
               onChange={(e) => patch({ dispatchPolicy: e.target.value as Project['dispatchPolicy'] })}>
               {DISPATCH.map((d) => <option key={d.id} value={d.id}>{d.label}</option>)}
             </select>
+          </div>
+          <div style={field}>
+            <span style={labelStyle}>Approval-required tools</span>
+            <input style={input}
+              value={(draft.approvalTools ?? []).join(', ')}
+              placeholder="e.g. Bash, WebFetch  (blank = none)"
+              onChange={(e) => patch({ approvalTools: parseToolList(e.target.value) })} />
+            <span style={{ fontSize: 11, color: 'var(--cth-ink-500)', lineHeight: '15px' }}>
+              An unattended worker on this project is BLOCKED from these exact tool calls until you
+              approve them on the Ask&nbsp;Me board (union with the global list in Settings). Case-sensitive
+              Claude Code tool ids.
+            </span>
           </div>
           {err && <span style={{ fontSize: 12, color: 'var(--cth-danger, #c0392b)' }}>{err}</span>}
           <div style={{ display: 'flex', gap: 8 }}>

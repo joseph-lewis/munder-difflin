@@ -406,9 +406,16 @@ export function useHive(config: HarnessConfig | null): void {
       } else if (e.event === 'PostCompact') {
         if (!breakerArmed) updateAgent(e.agentId, { status: 'working', action: 'resumed', carrying: undefined });
       } else if (e.event === 'PreToolUse' && e.tool) {
-        const m = stationForTool(e.tool);
-        if (!breakerArmed) updateAgent(e.agentId, { status: 'working', currentStation: m.station, carrying: m.carry, action: `using ${e.tool}` });
-        useStore.getState().bumpToolCount(e.agentId); // usage proxy for the command center
+        // A BLOCKED PreToolUse means the tool call was denied pending human
+        // approval (Feature A) — surface it as needs-you ('waiting'), not
+        // 'working', so the avatar reflects the block. Breaker still wins.
+        if (e.blocked) {
+          if (!breakerArmed) updateAgent(e.agentId, { status: 'waiting', action: `awaiting approval: ${e.tool}`, carrying: undefined });
+        } else {
+          const m = stationForTool(e.tool);
+          if (!breakerArmed) updateAgent(e.agentId, { status: 'working', currentStation: m.station, carrying: m.carry, action: `using ${e.tool}` });
+          useStore.getState().bumpToolCount(e.agentId); // usage proxy for the command center
+        }
       } else if (e.event === 'PostToolUse' || e.event === 'UserPromptSubmit') {
         // A turn is in progress (prompt submitted / tool just finished) — keep
         // it working so it doesn't flicker idle between tool calls.

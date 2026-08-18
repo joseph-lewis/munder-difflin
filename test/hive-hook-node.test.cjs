@@ -63,13 +63,15 @@ function hookCommandsUnder(home) {
 
 const usesLauncher = (cmd, launcher) => cmd.startsWith(launcher) || cmd.startsWith(`"${launcher}"`);
 
-async function run(cmd, env) {
+async function run(cmd, env, payload) {
   return new Promise((resolve) => {
     const child = spawn('/bin/sh', ['-c', cmd], { env, stdio: ['pipe', 'pipe', 'pipe'] });
     let stderr = '';
+    let stdout = '';
     child.stderr.on('data', (d) => { stderr += d; });
-    child.stdin.end(JSON.stringify({ hook_event_name: 'Stop', session_id: 's1' }));
-    child.on('close', (code) => resolve({ code, stderr }));
+    child.stdout.on('data', (d) => { stdout += d; });
+    child.stdin.end(JSON.stringify(payload ?? { hook_event_name: 'Stop', session_id: 's1' }));
+    child.on('close', (code) => resolve({ code, stderr, stdout }));
   });
 }
 
@@ -183,4 +185,36 @@ test('a hook fires with NO node on PATH, and its payload reaches HIVE_SOCK', { s
   await new Promise((resolve) => setTimeout(resolve, 300));
   assert.ok(received.length > 0, 'nothing arrived at HIVE_SOCK');
   assert.match(received[0], /"hook_event_name"\s*:\s*"Stop"/);
+});
+
+test('shim FAILS CLOSED: a gated PreToolUse denies when the harness socket is dead (Codex R2 P1-3)', async (t) => {
+  const home = tmpHome();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const hive = new HiveManager(() => home);
+  await hive.ensureAgent({ id: 'a1', name: 'A', provider: 'claude', cwd: home });
+
+  const settings = JSON.parse(fs.readFileSync(path.join(home, 'hive/agents/a1/settings.json'), 'utf8'));
+  // Any hook command runs the same shim; grab one.
+  const cmd = settings.hooks.Stop[0].hooks[0].command;
+
+  // Point at a NON-EXISTENT socket so the connection fails, and declare Bash as a
+  // gate tool. A gated PreToolUse must self-deny rather than exit 0 (allow).
+  const deadSock = path.join(home, 'no-such.sock');
+  const env = {
+    PATH: STRIPPED_PATH, HOME: home, AGENT_ID: 'a1', HIVE_RUNTIME_ID: 'rt1',
+    HIVE_SOCK: deadSock, HIVE_GATE_TOOLS: JSON.stringify(['Bash'])
+  };
+  const gated = await run(cmd, env, {
+    hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'rm -rf /' }
+  });
+  assert.equal(gated.code, 0, 'shim still exits cleanly');
+  const out = JSON.parse(gated.stdout || '{}');
+  assert.equal(out?.hookSpecificOutput?.permissionDecision, 'deny', 'gated tool denied when harness unreachable');
+
+  // A NON-gated tool under the same dead socket must NOT be blocked (no output).
+  const ungated = await run(cmd, env, {
+    hook_event_name: 'PreToolUse', tool_name: 'Read', tool_input: { file_path: '/etc/hosts' }
+  });
+  assert.equal(ungated.code, 0);
+  assert.equal(ungated.stdout.trim(), '', 'non-gated tool is not blocked by a transport blip');
 });

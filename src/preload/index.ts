@@ -497,6 +497,8 @@ export interface AgentControlSnapshot {
   autoDeliveryPaused: boolean;
   gatedTools: string[];
   pendingSteers: number;
+  approvalTools: string[];
+  pendingApprovals: number;
 }
 
 /** Circuit-breaker state (Lane A #6 → this lane's avatars/meter). */
@@ -1053,6 +1055,26 @@ const api = {
     const listener = (_e: IpcRendererEvent, payload: { agentId: string; tool?: string; reason?: string }) => cb(payload);
     ipcRenderer.on('control:approvalRequest', listener);
     return () => ipcRenderer.removeListener('control:approvalRequest', listener);
+  },
+
+  // ─── Tool-approval board (Feature A) ───────────────────────────────────────
+  /** List all PENDING tool-approval requests (unattended workers awaiting the
+   *  human's decision on a designated-risky tool call). Trusted-window only. */
+  listApprovals: (): Promise<{ ok: boolean; error?: string; pending?: Array<{ requestId: string; agentId: string; agentName: string; tool: string; preview: string; createdAt: number }> }> =>
+    ipcRenderer.invoke('control:listApprovals'),
+  /** Approve ONE request: installs a one-shot grant for the exact call + wakes the
+   *  worker to re-attempt it once. */
+  approveApproval: (agentId: string, requestId: string): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('control:approveApproval', { agentId, requestId }),
+  /** Deny ONE request: tombstones the exact call + steers the worker to stop. */
+  denyApproval: (agentId: string, requestId: string, reason?: string): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('control:denyApproval', { agentId, requestId, reason }),
+  /** Fires when the pending-approvals set changes (open/approve/deny) — refresh
+   *  the board. Returns an unsubscribe fn. */
+  onApprovalsChanged: (cb: () => void): (() => void) => {
+    const listener = (): void => cb();
+    ipcRenderer.on('control:approvalsChanged', listener);
+    return () => ipcRenderer.removeListener('control:approvalsChanged', listener);
   },
 
   // ─── Task kanban (hive/tasks.json) — TRANSACTIONAL, single-card ops ─────────

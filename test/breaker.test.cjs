@@ -210,6 +210,26 @@ test('huge inputs differing early still count as distinct calls', () => {
   assert.equal(d.state.level, 'healthy', `reason: ${d.state.reason}`);
 });
 
+// ── Feature A: blocked (denied-pending-approval) attempts feed the breaker ────
+
+test('repeated identical BLOCKED attempts trip the loop arm', () => {
+  const b = makeBreaker();
+  for (let i = 0; i < 8; i++) b.recordBlockedAttempt('a', 'Bash', { command: 'rm -rf x' });
+  const d = beat(b, 'a', null, true, T0);
+  assert.equal(d.state.level, 'steering');
+  assert.match(d.state.reason, /looping/);
+});
+
+test('VARYING blocked inputs still trip via the error-storm arm (never counted as progress)', () => {
+  const b = makeBreaker();
+  // A worker dodging the loop arm by varying each denied input must still trip:
+  // each blocked attempt is a no-progress error tick.
+  for (let i = 0; i < 5; i++) b.recordBlockedAttempt('a', 'Bash', { command: `c${i}` });
+  const d = beat(b, 'a', null, true, T0);
+  assert.equal(d.state.level, 'steering');
+  assert.match(d.state.reason, /error storm/);
+});
+
 // ── recovery still works ─────────────────────────────────────────────────────
 
 test('a healthy beat de-escalates one level', () => {
