@@ -47,6 +47,22 @@ export interface BreakerDecision {
   changed: boolean;
 }
 
+/**
+ * Repository-progress observation for the mutation-stall arm (Homer port). Kept
+ * SEPARATE from the mtime-based `progressing` signal, and consumed by its own
+ * breaker arm, so it can catch a worker that is "active" (varied tools, fresh
+ * spans keeping the no-progress arm's `toolActive` clock warm) yet changes NOTHING
+ * in the working tree. Produced by ProgressTracker in progressFingerprint.ts.
+ *   - 'unknown'/'baseline'/'neutral'/'changed' → not stall evidence (see below)
+ *   - 'unchanged_after_mutation'               → one round of stall evidence
+ */
+export type RepoProgress =
+  | 'unknown'
+  | 'baseline'
+  | 'changed'
+  | 'neutral'
+  | 'unchanged_after_mutation';
+
 /** Per-agent input for one beat. */
 export interface BreakerInput {
   agentId: string;
@@ -54,6 +70,10 @@ export interface BreakerInput {
   sample: AgentUsageSample | null;
   /** Did the agent make coordination progress recently (file-mtime signal)? */
   progressing: boolean;
+  /** Repository-content progress observation for the mutation-stall arm. Optional
+   *  so callers that don't measure git (or the feature is off) simply omit it and
+   *  the arm never fires. Absent ⇒ treated as 'unknown'. */
+  repoProgress?: RepoProgress;
 }
 
 const LEVELS: BreakerLevel[] = ['healthy', 'steering', 'constrained', 'stopped'];
@@ -70,7 +90,8 @@ const DEFAULTS = {
   hardStop: false,
   repeatedToolLimit: 8,
   errorStormLimit: 5,
-  tokenVelocityPerMin: 60_000 // output tokens/min — coarse backstop, deliberately high
+  tokenVelocityPerMin: 60_000, // output tokens/min — coarse backstop, deliberately high
+  mutationStallLimit: 3        // 'unchanged_after_mutation' rounds before tripping
 };
 
 /** Safety cap on the PreCompact exemption: if PostCompact never arrives (crash,
@@ -106,6 +127,11 @@ interface AgentBreakerState {
   lastDistinctToolAt: number;
   /** Consecutive beats the no-progress condition held (debounce counter). */
   noProgressBeats: number;
+  /** Consecutive 'unchanged_after_mutation' observations — the mutation-stall arm's
+   *  own debounce, deliberately NOT sharing noProgressBeats (different reset
+   *  semantics: a 'neutral'/read-only beat must NOT reset accumulated evidence, but
+   *  'changed'/'baseline'/'unknown' must). */
+  mutationStallRounds: number;
 }
 
 export class CircuitBreaker {
@@ -121,6 +147,7 @@ export class CircuitBreaker {
       repeatedToolLimit: c.repeatedToolLimit ?? DEFAULTS.repeatedToolLimit,
       errorStormLimit: c.errorStormLimit ?? DEFAULTS.errorStormLimit,
       tokenVelocityPerMin: c.tokenVelocityPerMin ?? DEFAULTS.tokenVelocityPerMin,
+      mutationStallLimit: c.mutationStallLimit ?? DEFAULTS.mutationStallLimit,
       costCapUsd: c.costCapUsd,
       costCapTokens: c.costCapTokens,
       agentTokenCaps: c.agentTokenCaps
@@ -132,7 +159,8 @@ export class CircuitBreaker {
     if (!s) {
       s = {
         level: 'healthy', reason: '', lastSample: null, repeatKey: null, repeatCount: 0,
-        errorCount: 0, compactingUntil: 0, lastDistinctToolAt: 0, noProgressBeats: 0
+        errorCount: 0, compactingUntil: 0, lastDistinctToolAt: 0, noProgressBeats: 0,
+        mutationStallRounds: 0
       };
       this.agents.set(agentId, s);
     }
@@ -330,6 +358,35 @@ export class CircuitBreaker {
     if (isTopTokenSpender && typeof costCapTokens === 'number') {
       return { tripping: true, reason: `token cap: floor total over ${costCapTokens.toLocaleString()} tokens (top spender ${tokensOf(input.sample).toLocaleString()})` };
     }
+    // (c') MUTATION STALL (Homer port) — the worker keeps ATTEMPTING to change the
+    // repo but the working-tree fingerprint doesn't move. This is the "wander"
+    // spiral that the same-tool arm (varied commands) and the mtime no-progress arm
+    // (fresh tool spans keep `toolActive` warm for 5 min) both miss. It rides its
+    // OWN counter with distinct reset semantics and DELIBERATELY ignores toolActive:
+    //   - 'unchanged_after_mutation' → increment (fresh stall evidence this beat)
+    //   - 'changed'/'baseline'/'unknown' → reset (progress, or we can't measure —
+    //       fail OPEN so a non-git cwd / git error never fabricates a stall)
+    //   - 'neutral' (unchanged but no mutation attempted, e.g. read-only research or
+    //       an agent that obeyed a steer) → HOLD: neither increment nor reset, so we
+    //       don't escalate a compliant worker but also don't forget prior evidence.
+    // Compaction grace still applies (a /compact writes no tree change). Trips only
+    // on a beat carrying FRESH evidence (obs === unchanged_after_mutation), so once
+    // steered a worker that switches to read-only won't auto-escalate next beat.
+    // mutationStallLimit <= 0 turns the arm OFF entirely (mirrors the beat's git
+    // sampler skip) — never accrue, never trip.
+    const obs: RepoProgress = input.repoProgress ?? 'unknown';
+    if (cfg.mutationStallLimit > 0 && nowMs >= s.compactingUntil) {
+      if (obs === 'unchanged_after_mutation') {
+        s.mutationStallRounds += 1;
+        if (s.mutationStallRounds >= cfg.mutationStallLimit) {
+          return { tripping: true, reason: `mutation stall: ${s.mutationStallRounds} mutation round(s) with an unchanged worktree` };
+        }
+      } else if (obs === 'changed' || obs === 'baseline' || obs === 'unknown') {
+        s.mutationStallRounds = 0;
+      }
+      // 'neutral' → hold the counter (no change).
+    }
+
     // (a) token-velocity spike — diff cumulative output across consecutive beats.
     // Skipped entirely while a compaction is in flight (+ trailing grace): a
     // /compact burns output tokens with no coordination writes, which is the

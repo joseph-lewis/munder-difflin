@@ -151,6 +151,12 @@ export interface CircuitBreakerConfig {
   errorStormLimit?: number;
   /** Output-token velocity (tokens/min, diffed across beats) before tripping. */
   tokenVelocityPerMin?: number;
+  /** Consecutive 'unchanged_after_mutation' rounds (the mutation-stall arm) before
+   *  tripping. A worker that keeps ATTEMPTING repo changes while the working-tree
+   *  fingerprint never moves is a real spiral even when every command differs.
+   *  Default 3 (deliberately higher than the 2-beat no-progress debounce because
+   *  content fingerprinting + shell classification add uncertainty). */
+  mutationStallLimit?: number;
 }
 
 /** Enterprise Knowledge Graph (multimodal context store + agent access tool).

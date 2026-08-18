@@ -29,7 +29,8 @@ import {
 } from './git';
 import { HiveManager, isAcceptedDone, type AgentMeta, type HiveMessage, type HiveTask } from './hive';
 import { HookServer } from './hooks';
-import { CircuitBreaker, type BreakerInput } from './breaker';
+import { CircuitBreaker, type BreakerInput, type RepoProgress } from './breaker';
+import { ProgressTracker, toolAttemptsRepoMutation } from './progressFingerprint';
 import type { UsageProvider } from './usage';
 import { MemoryManager } from './memory';
 import { KnowledgeManager } from './knowledge';
@@ -297,9 +298,38 @@ let breakerBeatTimer: ReturnType<typeof setInterval> | null = null;
 // Feed the breaker's api_error-storm trip from Oscar's OTel api_error spans —
 // Jim's one breaker input with no on-branch source (telemetry.onApiError seam).
 telemetry.onApiError((agentId) => breaker.recordError(agentId));
+// Mutation-stall tracker (Homer port): observes worktree fingerprints across
+// breaker beats so a worker that keeps ATTEMPTING repo changes while the tree never
+// moves is caught even when the same-tool / mtime arms miss it. Feeds the breaker's
+// mutation-stall arm via runBreakerBeat.
+const progressTracker = new ProgressTracker();
 // HookServer needs BOTH: Oscar's control registry (HITL pause/gate/steer/halt via
-// hook returns) AND Jim's breaker (feed recordToolUse on each PostToolUse).
-const hookServer = new HookServer(hive, () => liveWebContents(), () => readConfig(), control, breaker);
+// hook returns) AND Jim's breaker (feed recordToolUse on each PostToolUse). It also
+// forwards mutation ATTEMPTS to the tracker (repo-scoped classification below).
+const hookServer = new HookServer(
+  hive, () => liveWebContents(), () => readConfig(), control, breaker,
+  (agentId, toolName, toolInput, cwd, runtimeId) => {
+    // Reject a hook from a STALE runtime (Codex R2 round-2 P2): a delayed PostToolUse
+    // from a torn-down agent must not bump the counter of a NEW agent that reused the
+    // id — that would let a predecessor's activity fabricate a stall (or reset a real
+    // one) on its successor. If the hook is labelled with a runtime, it must match the
+    // agent's LIVE PTY runtime. Unlabelled hooks (no runtime) are accepted (legacy).
+    if (runtimeId !== undefined) {
+      const ptyId = ptyForAgent(agentId);
+      const liveRt = ptyId ? ptyToRuntime.get(ptyId) : undefined;
+      if (liveRt !== undefined && liveRt !== runtimeId) return; // stale runtime → ignore
+    }
+    // Only count as a mutation attempt if it targets THIS agent's worktree. Non-git
+    // cwds are handled at sample time (fingerprint 'not-git' → 'unknown'); here we
+    // just gate on the tool actually being a repo-scoped write. cwd is the agent's
+    // working dir from the hook payload; fall back to the registry cwd if absent.
+    const root = cwd || hive.getAgent(agentId)?.cwd;
+    if (!root) return;
+    if (toolAttemptsRepoMutation(toolName, toolInput, root)) {
+      progressTracker.recordMutationAttempt(agentId, runtimeId);
+    }
+  }
+);
 const memory = new MemoryManager(
   () => readConfig().harnessHome,
   () => { const c = readConfig(); return { enabled: c.semanticMemory !== false, model: c.embeddingModel ?? 'minilm' }; }
@@ -997,6 +1027,10 @@ function teardownPty(id: string): void {
     // seed failed), it must NOT clear anyone's gate — an unconditional forget here
     // would let a stale PTY A wipe a newer PTY B's live gate (Codex R3 P1-4).
     if (rt) { try { control.forgetAgentIfRuntime(agentId, rt); } catch { /* best-effort */ } }
+    // Drop mutation-stall tracker state (runtime-guarded like the gate above: a
+    // stale PTY must not wipe a newer session's tracker) and its last observation.
+    try { progressTracker.forget(agentId, rt); } catch { /* best-effort */ }
+    if (!rt || ptyForAgent(agentId) === undefined) lastRepoProgress.delete(agentId);
     // W1 — kill this agent's proxy-bridge sidecar (qwen), if any, so a dead
     // PTY never leaves an orphan loopback listener. No-op for non-proxy agents.
     try { hive.stopProxyBridge(agentId); } catch (e) { console.error('[hive] stopProxyBridge failed:', e); }
@@ -1627,6 +1661,68 @@ function breakerToast(title: string, body: string): void {
   catch { /* unsupported platform */ }
 }
 
+/** Latest repo-progress observation per agent from the async worktree sampler.
+ *  Read by the NEXT breaker beat (the beat never awaits git). */
+const lastRepoProgress = new Map<string, { obs: RepoProgress; runtimeId: string | undefined }>();
+/** Read-and-delete an agent's latest repo-progress observation (consume-once). A
+ *  fresh async sample re-populates it before the next beat; a skipped/failed sample
+ *  leaves it absent so the beat correctly sees 'unknown' instead of replaying stale
+ *  stall evidence (Codex R2 P2). The runtime is RE-VERIFIED at consume time (Codex R2
+ *  round-2 P2): if the agent was replaced between the sample writeback and this beat,
+ *  the predecessor's observation is dropped so it can't steer the successor. */
+function consumeRepoProgress(id: string): RepoProgress {
+  const v = lastRepoProgress.get(id);
+  if (v === undefined) return 'unknown';
+  lastRepoProgress.delete(id);
+  if (v.runtimeId !== undefined) {
+    const ptyId = ptyForAgent(id);
+    const liveRt = ptyId ? ptyToRuntime.get(ptyId) : undefined;
+    if (liveRt !== undefined && liveRt !== v.runtimeId) return 'unknown'; // replaced → drop
+  }
+  return v.obs;
+}
+/** True while a repo-progress sample is in flight — single-flight across beats so a
+ *  slow/locked repo can't stack overlapping git fleets. */
+let repoSampleInFlight = false;
+
+/** Fire an async worktree-fingerprint sample for the given agents and stash the
+ *  results for the next beat. Never throws; never blocks the beat. Skips entirely
+ *  when the mutation-stall arm is effectively disabled (mutationStallLimit <= 0),
+ *  so a user who turns it off pays zero git cost. */
+async function sampleRepoProgress(agentIds: string[]): Promise<void> {
+  if (repoSampleInFlight) return;                     // single-flight across beats
+  const cb = readConfig().circuitBreaker ?? {};
+  if (cb.enabled === false) return;                   // breaker off → no git
+  if (typeof cb.mutationStallLimit === 'number' && cb.mutationStallLimit <= 0) return; // arm off
+  const reqs: { agentId: string; root: string; runtimeId?: string }[] = [];
+  for (const id of agentIds) {
+    const root = hive.getAgent(id)?.cwd;
+    if (!root) continue;                              // no cwd → cannot fingerprint
+    const ptyId = ptyForAgent(id);
+    reqs.push({ agentId: id, root, runtimeId: ptyId ? ptyToRuntime.get(ptyId) : undefined });
+  }
+  if (reqs.length === 0) return;
+  repoSampleInFlight = true;
+  try {
+    const results = await progressTracker.sample(reqs);
+    for (const r of results) {
+      // Reject a result whose runtime no longer owns the agent: if the agent exited
+      // or was replaced while its git sample was in flight, writing the old runtime's
+      // observation back under the reused id would let a predecessor's stall steer
+      // its successor (Codex R2 P2). undefined runtime (unlabelled) is accepted.
+      if (r.runtimeId !== undefined) {
+        const ptyId = ptyForAgent(r.agentId);
+        const liveRt = ptyId ? ptyToRuntime.get(ptyId) : undefined;
+        if (liveRt !== undefined && liveRt !== r.runtimeId) continue; // stale → drop
+      }
+      // Store the runtime WITH the observation so consumeRepoProgress can re-verify
+      // ownership at beat time (the agent may be replaced in the interim).
+      lastRepoProgress.set(r.agentId, { obs: r.repoProgress, runtimeId: r.runtimeId });
+    }
+  } catch { /* measurement is best-effort; the arm just stays 'unknown' */ }
+  finally { repoSampleInFlight = false; }
+}
+
 /** One circuit-breaker beat: pull a fresh usage sample per active agent, append
  *  it to the durable cost ledger (the SOLE durable cost store), tick the breaker,
  *  emit each BreakerState on control:breakerState (Seam 2), and enforce any
@@ -1671,9 +1767,22 @@ function runBreakerBeat(progressWindowMs: number): void {
     inputs.push({
       agentId: id,
       sample,
-      progressing: now - lastCoordinationAt(id) < progressWindowMs || now - lastSpanAt < progressWindowMs
+      progressing: now - lastCoordinationAt(id) < progressWindowMs || now - lastSpanAt < progressWindowMs,
+      // Fold in the PRIOR beat's repo-progress observation (see below). Using the
+      // previous sample keeps the beat NON-BLOCKING — git never runs on the beat's
+      // critical path. CONSUME-ONCE (Codex R2 P2): read-and-delete so each async
+      // sample feeds the arm exactly once. If the next sample is skipped (still in
+      // flight / single-flighted) or throws, this beat sees 'unknown' — the arm does
+      // NOT re-consume a stale `unchanged_after_mutation` and inflate the stall count
+      // with no new mutation attempt. Absent (first beat) ⇒ 'unknown' ⇒ no arm.
+      repoProgress: consumeRepoProgress(id)
     });
   }
+  // Kick off THIS beat's async worktree sampling for the same eligible agents,
+  // WITHOUT awaiting it — results land in `lastRepoProgress` for the NEXT beat. This
+  // decouples git latency (and any slow/locked repo) from the breaker cadence and the
+  // Electron main thread. Dedup by root happens inside the tracker (single-flight).
+  void sampleRepoProgress(inputs.map((i) => i.agentId));
   for (const d of breaker.tick(inputs, now)) {
     try { liveWebContents()?.send('control:breakerState', d.state); } catch { /* window gone */ }
     if (d.action === 'none') continue;
@@ -1717,6 +1826,10 @@ function writeFleetSnapshot(): void {
           cwd: a.cwd,
           isGod: !!a.isGod,
           breaker: breaker.levelFor(id),
+          // Mutation-stall diagnostics (status-only, never file lists/content) so a
+          // false positive or a chronic git timeout is diagnosable from fleet.json.
+          repoProgress: progressTracker.diagnostics(id).repoProgress,
+          fingerprintStatus: progressTracker.diagnostics(id).fingerprintStatus,
           tokens,
           usd: u ? Number(u.usd.toFixed(4)) : 0,
           lastTool: spans.length ? spans[spans.length - 1].tool : null,

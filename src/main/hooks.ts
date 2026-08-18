@@ -150,7 +150,12 @@ export class HookServer {
     private control?: ControlRegistry,
     /** Circuit breaker (Lane A #6.6b) — fed the hook-derived signals (session id,
      *  repeated identical tool calls). Optional so the server still runs without it. */
-    private breaker?: CircuitBreaker
+    private breaker?: CircuitBreaker,
+    /** Mutation-stall tracker seam (Homer port): a PostToolUse that ran a
+     *  file-mutating tool or a mutating shell command in the agent's cwd. The tracker
+     *  diffs the worktree fingerprint across beats; a mutation attempt that leaves the
+     *  tree unchanged is stall evidence. Optional so the server runs without it. */
+    private onMutationAttempt?: (agentId: string, toolName: string | undefined, toolInput: unknown, cwd: string | undefined, runtimeId: string | undefined) => void
   ) {}
 
   start(): void {
@@ -292,6 +297,9 @@ export class HookServer {
     // A repeated identical (name+input) PostToolUse is the runaway-loop tell.
     if (event === 'PostToolUse' && agentId) {
       this.breaker?.recordToolUse(agentId, p.tool_name, p.tool_input);
+      // Feed the mutation-stall tracker: repo-scoped classification happens in the
+      // tracker (it knows each agent's worktree root); we just forward the raw event.
+      try { this.onMutationAttempt?.(agentId, p.tool_name, p.tool_input, p.cwd ?? undefined, p.runtime_id ?? undefined); } catch { /* best-effort */ }
     }
 
     // Compaction exemption (issue #109): PreCompact opens it so the compaction

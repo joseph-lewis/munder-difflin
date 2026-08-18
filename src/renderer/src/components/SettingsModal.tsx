@@ -254,7 +254,7 @@ export function SettingsModal({ config, onClose, initialSection }: SettingsModal
   // replaced the old dollar cap as the user-facing budget.
   type BreakerCfgView = HarnessConfig & {
     costCapTokens?: number;
-    circuitBreaker?: { tokenVelocityPerMin?: number; enabled?: boolean; hardStop?: boolean; repeatedToolLimit?: number; errorStormLimit?: number };
+    circuitBreaker?: { tokenVelocityPerMin?: number; enabled?: boolean; hardStop?: boolean; repeatedToolLimit?: number; errorStormLimit?: number; mutationStallLimit?: number };
   };
   const breakerCfg = config as BreakerCfgView;
   const [agentBudget, setAgentBudget] = useState(breakerCfg.costCapTokens != null ? String(breakerCfg.costCapTokens) : '');
@@ -265,11 +265,13 @@ export function SettingsModal({ config, onClose, initialSection }: SettingsModal
   const [brkHardStop, setBrkHardStop] = useState<boolean>(breakerCfg.circuitBreaker?.hardStop === true);
   const [brkRepeated, setBrkRepeated] = useState(breakerCfg.circuitBreaker?.repeatedToolLimit != null ? String(breakerCfg.circuitBreaker.repeatedToolLimit) : '');
   const [brkErrStorm, setBrkErrStorm] = useState(breakerCfg.circuitBreaker?.errorStormLimit != null ? String(breakerCfg.circuitBreaker.errorStormLimit) : '');
+  const [brkMutStall, setBrkMutStall] = useState(breakerCfg.circuitBreaker?.mutationStallLimit != null ? String(breakerCfg.circuitBreaker.mutationStallLimit) : '');
   const saveBudget = async () => {
     const tokens = agentBudget.trim() === '' ? undefined : Number(agentBudget);
     const vel = velocityCeiling.trim() === '' ? undefined : Number(velocityCeiling);
     const rep = brkRepeated.trim() === '' ? undefined : Number(brkRepeated);
     const storm = brkErrStorm.trim() === '' ? undefined : Number(brkErrStorm);
+    const mutStall = brkMutStall.trim() === '' ? undefined : Number(brkMutStall);
     await window.cth.updateConfig({
       costCapTokens: Number.isFinite(tokens as number) ? (tokens as number) : undefined,
       circuitBreaker: {
@@ -278,7 +280,8 @@ export function SettingsModal({ config, onClose, initialSection }: SettingsModal
         hardStop: brkHardStop,
         tokenVelocityPerMin: Number.isFinite(vel as number) ? (vel as number) : undefined,
         repeatedToolLimit: Number.isFinite(rep as number) ? Math.round(rep as number) : undefined,
-        errorStormLimit: Number.isFinite(storm as number) ? Math.round(storm as number) : undefined
+        errorStormLimit: Number.isFinite(storm as number) ? Math.round(storm as number) : undefined,
+        mutationStallLimit: Number.isFinite(mutStall as number) ? Math.round(mutStall as number) : undefined
       }
     } as Partial<HarnessConfig>);
     setBudgetNote('saved');
@@ -1237,6 +1240,16 @@ export function SettingsModal({ config, onClose, initialSection }: SettingsModal
                                 type="number" min="0" step="5" value={brkErrStorm}
                                 onChange={(e) => setBrkErrStorm(e.target.value)}
                                 placeholder="default"
+                                style={{ ...slackInputStyle, width: 140 }}
+                              />
+                            </label>
+                            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, ...slackLabelStyle }}
+                              title="Trips when a worker keeps ATTEMPTING repo changes but the working tree never moves for this many beats (mutation-stall / spiral detection). 0 = off.">
+                              mutation-stall limit
+                              <input
+                                type="number" min="0" step="1" value={brkMutStall}
+                                onChange={(e) => setBrkMutStall(e.target.value)}
+                                placeholder="default (3)"
                                 style={{ ...slackInputStyle, width: 140 }}
                               />
                             </label>

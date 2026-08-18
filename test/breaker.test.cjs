@@ -53,9 +53,10 @@ function sample(agentId, ts, output, input = 1000) {
 const T0 = 1_000_000_000_000; // fixed epoch base so tests are deterministic
 const BEAT = 30_000;
 
-/** Run one beat for a single agent; returns its decision. */
-function beat(b, id, s, progressing, now) {
-  return b.tick([{ agentId: id, sample: s, progressing }], now)[0];
+/** Run one beat for a single agent; returns its decision. Optional repoProgress
+ *  drives the Homer mutation-stall arm. */
+function beat(b, id, s, progressing, now, repoProgress) {
+  return b.tick([{ agentId: id, sample: s, progressing, repoProgress }], now)[0];
 }
 
 // ── regression: pre-existing trips still fire ────────────────────────────────
@@ -239,6 +240,89 @@ test('a healthy beat de-escalates one level', () => {
   b.recordToolUse('a', 'Read', { file: 'new' });       // distinct call clears the loop
   const d = beat(b, 'a', null, true, T0 + BEAT);
   assert.equal(d.state.level, 'healthy');
+});
+
+// ── Homer port: mutation-stall arm (unchanged_after_mutation) ────────────────
+// The key property: this arm catches a worker that is ACTIVE (fresh distinct tool
+// spans keeping toolActive warm, so the mtime no-progress arm is exempt) yet the
+// working tree never changes. So these tests keep the tool clock warm AND pass
+// progressing:true — proving the arm is independent of both existing progress
+// signals. Default mutationStallLimit is 3.
+
+test('mutation stall trips after 3 unchanged_after_mutation rounds — even while tool-active', () => {
+  const b = makeBreaker();
+  // Keep the agent "active" every beat so the no-progress arm can NEVER fire.
+  const warm = (t) => b.recordToolUse('a', 'Edit', { file: `f${t}` }, t - 500);
+  warm(T0 + BEAT);      beat(b, 'a', sample('a', T0 + BEAT, 100), true, T0 + BEAT, 'unchanged_after_mutation');       // 1
+  warm(T0 + 2 * BEAT);  beat(b, 'a', sample('a', T0 + 2 * BEAT, 200), true, T0 + 2 * BEAT, 'unchanged_after_mutation'); // 2
+  warm(T0 + 3 * BEAT);
+  const d = beat(b, 'a', sample('a', T0 + 3 * BEAT, 300), true, T0 + 3 * BEAT, 'unchanged_after_mutation');            // 3 → trip
+  assert.equal(d.state.level, 'steering', `reason: ${d.state.reason}`);
+  assert.match(d.state.reason, /mutation stall/);
+});
+
+test('mutation stall does NOT trip below the limit', () => {
+  const b = makeBreaker();
+  beat(b, 'a', null, true, T0 + BEAT, 'unchanged_after_mutation');            // 1
+  const d = beat(b, 'a', null, true, T0 + 2 * BEAT, 'unchanged_after_mutation'); // 2 (< 3)
+  assert.equal(d.state.level, 'healthy', `reason: ${d.state.reason}`);
+});
+
+test("a 'changed' observation resets the mutation-stall counter", () => {
+  const b = makeBreaker();
+  beat(b, 'a', null, true, T0 + BEAT, 'unchanged_after_mutation');            // 1
+  beat(b, 'a', null, true, T0 + 2 * BEAT, 'changed');                         // reset → 0
+  beat(b, 'a', null, true, T0 + 3 * BEAT, 'unchanged_after_mutation');        // 1
+  const d = beat(b, 'a', null, true, T0 + 4 * BEAT, 'unchanged_after_mutation'); // 2 (< 3)
+  assert.equal(d.state.level, 'healthy', `reason: ${d.state.reason}`);
+});
+
+test("'neutral' HOLDS the counter (read-only/steer-compliant beats neither trip nor forget)", () => {
+  const b = makeBreaker();
+  beat(b, 'a', null, true, T0 + BEAT, 'unchanged_after_mutation');            // 1
+  beat(b, 'a', null, true, T0 + 2 * BEAT, 'unchanged_after_mutation');        // 2
+  // Agent obeys a steer → goes read-only → 'neutral'. Must NOT trip this beat
+  // (no fresh evidence) but must NOT forget the accumulated 2 rounds either.
+  const dNeutral = beat(b, 'a', null, true, T0 + 3 * BEAT, 'neutral');
+  assert.equal(dNeutral.state.level, 'healthy', 'neutral beat does not escalate');
+  // If it resumes mutating fruitlessly, the 3rd real round trips.
+  const d = beat(b, 'a', null, true, T0 + 4 * BEAT, 'unchanged_after_mutation'); // 3 → trip
+  assert.equal(d.state.level, 'steering', `reason: ${d.state.reason}`);
+  assert.match(d.state.reason, /mutation stall/);
+});
+
+test("'unknown' repoProgress resets the arm (non-git cwd / git error never fabricates a stall)", () => {
+  const b = makeBreaker();
+  beat(b, 'a', null, true, T0 + BEAT, 'unchanged_after_mutation');            // 1
+  beat(b, 'a', null, true, T0 + 2 * BEAT, 'unknown');                         // reset (fail open)
+  beat(b, 'a', null, true, T0 + 3 * BEAT, 'unchanged_after_mutation');        // 1
+  const d = beat(b, 'a', null, true, T0 + 4 * BEAT, 'unchanged_after_mutation'); // 2 (< 3)
+  assert.equal(d.state.level, 'healthy', `reason: ${d.state.reason}`);
+});
+
+test('absent repoProgress (feature off / first beats) never trips the arm', () => {
+  const b = makeBreaker();
+  for (let i = 1; i <= 6; i++) beat(b, 'a', null, true, T0 + i * BEAT); // no repoProgress at all
+  const d = beat(b, 'a', null, true, T0 + 7 * BEAT);
+  assert.equal(d.state.level, 'healthy', `reason: ${d.state.reason}`);
+});
+
+test('compaction exempts the mutation-stall arm', () => {
+  const b = makeBreaker();
+  b.recordCompactStart('a', T0);
+  beat(b, 'a', null, true, T0 + BEAT, 'unchanged_after_mutation');
+  beat(b, 'a', null, true, T0 + 2 * BEAT, 'unchanged_after_mutation');
+  const d = beat(b, 'a', null, true, T0 + 3 * BEAT, 'unchanged_after_mutation');
+  assert.equal(d.state.level, 'healthy', `reason: ${d.state.reason}`); // exempt during compaction grace
+});
+
+test('mutationStallLimit:0 disables the arm entirely', () => {
+  const b = makeBreaker({ mutationStallLimit: 0 });
+  for (let i = 1; i <= 6; i++) beat(b, 'a', null, true, T0 + i * BEAT, 'unchanged_after_mutation');
+  const d = beat(b, 'a', null, true, T0 + 7 * BEAT, 'unchanged_after_mutation');
+  // With limit 0, `mutationStallRounds >= 0` would be trivially true — verify the
+  // guard treats <=0 as OFF (the beat's sampler also skips, but the arm must too).
+  assert.equal(d.state.level, 'healthy', `reason: ${d.state.reason}`);
 });
 
 process.exit(failures ? 1 : 0);
