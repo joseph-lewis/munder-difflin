@@ -175,71 +175,88 @@ function norm(s: string): string {
 }
 
 const BOUNDARY_RE = /[\s\-/.:_]/;
+/** Upper bounds so a pathological input (e.g. a 10k-char agent name) can never
+ *  blow the DP up or overflow the stack. Beyond these we truncate — a command
+ *  label or a sane query never approaches them. */
+const MAX_QUERY = 64;
+const MAX_TEXT = 128;
+const RUN_CAP = 4;                 // contiguity bonus saturates here
 
 /**
  * Subsequence fuzzy score of `query` against `text`.
  *
  * Returns a number in [0, 1] where higher is better, or -1 if `query` is not a
- * subsequence of `text` at all. Rewards: contiguous runs and matches at word
- * boundaries (start of text or right after a space/`-`/`/`/`.`/`:`/`_`), plus an
- * exact/prefix short-circuit. Deterministic and allocation-light.
+ * subsequence of `text` at all. Rewards contiguous runs and matches at word
+ * boundaries (start of text or right after a space/`-`/`/`/`.`/`:`/`_`), with an
+ * exact/prefix short-circuit. Deterministic, bounded, and stack-safe.
  *
- * Unlike a naive greedy scan, this finds the BEST alignment (not the earliest):
- * e.g. `ab` against `a xyz ab` scores on the tight trailing "ab", not the
- * scattered leading a…b. Implemented as a small memoized DP over (qi, ti); the
- * strings involved (command titles / short queries) are tiny.
+ * Finds the BEST alignment (not the earliest greedy one): e.g. `ab` against
+ * `a xyz ab` scores on the tight trailing "ab", not the scattered leading a…b.
+ * Implemented as an ITERATIVE bottom-up DP over (qi, ti, cappedRun) — no
+ * recursion (so no stack overflow) and O(q·t·RUN_CAP) with both dims capped.
  */
 export function fuzzyScore(query: string, text: string): number {
-  const q = norm(query);
-  const t = norm(text);
+  let q = norm(query);
+  let t = norm(text);
   if (!q) return 0;              // empty query matches everything (neutral)
   if (!t) return -1;
   if (t === q) return 1;         // exact
   if (t.startsWith(q)) return 0.95; // prefix
+  // Cap lengths so unbounded user-supplied text (agent names) can't hang us.
+  if (q.length > MAX_QUERY) q = q.slice(0, MAX_QUERY);
+  if (t.length > MAX_TEXT) t = t.slice(0, MAX_TEXT);
 
   const isBoundary = (i: number): boolean => i === 0 || BOUNDARY_RE.test(t[i - 1]);
-
-  // best[qi][ti] = max raw points to match q[qi..] within t[ti..], or -Infinity
-  // if impossible. We also track chars matched implicitly (q fully consumed).
-  const NEG = -Infinity;
-  const memo = new Map<number, number>(); // key = qi * (t.length+1) + ti
-  const key = (qi: number, ti: number): number => qi * (t.length + 1) + ti;
-
-  // Points for matching q[qi] at t[ti] given the current contiguous run length.
-  // Contiguity is weighted decisively (a solid adjacent run should beat the same
-  // characters scattered across word boundaries), with a boundary bonus on top.
-  const matchPts = (ti: number, run: number): number => {
+  const matchPts = (ti: number, cappedRun: number): number => {
     let pts = 1;
-    pts += Math.min(run, 4) * 1.0;   // contiguity bonus (each adjacent continuation)
+    pts += cappedRun * 1.0;          // contiguity bonus (each adjacent continuation)
     if (isBoundary(ti)) pts += 1;    // word-boundary bonus
     return pts;
   };
 
-  // DP with an explicit run parameter is exponential; instead compute the best
-  // ignoring cross-segment run coupling by treating each match's contiguity via
-  // a lookahead. To keep it simple AND correct for our tiny inputs, we recurse
-  // over (qi, ti, run) but bound run's effect (capped at 4) so the state space
-  // stays small.
-  const solve = (qi: number, ti: number, run: number): number => {
-    if (qi >= q.length) return 0;             // all matched
-    if (ti >= t.length) return NEG;           // ran out of text
-    const cappedRun = Math.min(run, 4);
-    const k = key(qi, ti) * 5 + cappedRun;
-    const cached = memo.get(k);
-    if (cached !== undefined) return cached;
+  const NEG = -Infinity;
+  const Q = q.length;
+  const T = t.length;
+  const STATES = RUN_CAP + 1;        // run ∈ [0, RUN_CAP]
 
-    // Option 1: skip t[ti].
-    let best = solve(qi, ti + 1, 0);
-    // Option 2: match here if chars align.
-    if (q[qi] === t[ti]) {
-      const rest = solve(qi + 1, ti + 1, run + 1);
-      if (rest !== NEG) best = Math.max(best, matchPts(ti, cappedRun) + rest);
+  // dp[qi][ti][run] = max raw points to match q[qi..] starting from t[ti..]
+  // with `run` contiguous matches immediately preceding position ti. We fill
+  // ti from T down to 0 so each cell only depends on already-computed (ti+1).
+  // Rolling two ti-planes keeps memory at O(Q·STATES).
+  const planeSize = (Q + 1) * STATES;
+  let next = new Float64Array(planeSize).fill(0); // ti = T: qi<Q ⇒ NEG, qi==Q ⇒ 0
+  // Initialize the ti=T plane: only qi==Q (all matched) is 0; the rest are NEG.
+  for (let qi = 0; qi < Q; qi++) {
+    for (let r = 0; r < STATES; r++) next[qi * STATES + r] = NEG;
+  }
+  // qi==Q row is 0 for every run (nothing left to match) — already 0 from fill.
+
+  let cur = new Float64Array(planeSize);
+  for (let ti = T - 1; ti >= 0; ti--) {
+    for (let qi = Q; qi >= 0; qi--) {
+      for (let r = 0; r < STATES; r++) {
+        const idx = qi * STATES + r;
+        if (qi === Q) { cur[idx] = 0; continue; }   // all query chars matched
+        // Option 1: skip t[ti] → run resets to 0 in the next plane.
+        let best = next[qi * STATES + 0];
+        // Option 2: match q[qi] at t[ti] if they align.
+        if (q[qi] === t[ti]) {
+          const nextRun = Math.min(r + 1, RUN_CAP);
+          const rest = next[(qi + 1) * STATES + nextRun];
+          if (rest !== NEG) {
+            const cand = matchPts(ti, r) + rest;
+            if (cand > best) best = cand;
+          }
+        }
+        cur[idx] = best;
+      }
     }
-    memo.set(k, best);
-    return best;
-  };
+    // Roll planes.
+    const tmp = next; next = cur; cur = tmp;
+  }
 
-  const raw = solve(0, 0, 0);
+  // After the loop, `next` holds the ti=0 plane; the answer is (qi=0, run=0).
+  const raw = next[0 * STATES + 0];
   if (raw === NEG) return -1;                 // not a subsequence at all
 
   // Normalize by an upper bound on per-char points. A fully-contiguous run at a

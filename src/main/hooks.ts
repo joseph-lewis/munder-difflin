@@ -220,6 +220,24 @@ export class HookServer {
       return {};
     }
 
+    // 7C.0 — LEDGER GUARD: deny any file-mutating tool (Edit/Write/…) that targets
+    // hive/tasks.json. The task ledger is broker-owned — agents (including god)
+    // mutate it ONLY through `md-task`, which routes to main's transactional,
+    // rev-checked primitives. A direct file edit would bypass CAS and trip the
+    // foreign-write tripwire; deny it up front with a pointer to md-task. Best-effort
+    // (a same-UID shell can still `echo > tasks.json`), matching the repo's posture.
+    if (event === 'PreToolUse' && agentId && this.hive.isProtectedLedgerEdit(p.tool_name, p.tool_input, p.cwd)) {
+      this.emitControl(agentId, p.tool_name, 'ledger is broker-owned');
+      this.emit(agentId, event, p);
+      return {
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: 'tasks.json is the broker-owned task ledger — do NOT edit it directly. Use the `md-task` CLI (create / move / patch / delete / ask / get / list) so the change goes through the app\'s transactional, revision-checked ledger. Run `md-task` with no args for usage.'
+        }
+      };
+    }
+
     // 7C.1 — HITL gate: deny a tool call at the PreToolUse boundary when the
     // agent is paused or this tool is gated. Race-free (immediate return, no
     // renderer round-trip → can't hit the shim timeout). Slow human APPROVAL is

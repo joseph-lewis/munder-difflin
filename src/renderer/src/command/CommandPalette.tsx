@@ -57,9 +57,14 @@ export function CommandPalette(): JSX.Element | null {
   const listRef = useRef<HTMLDivElement>(null);
   // Element focused before the palette opened, to restore on DISMISS only.
   const restoreFocusRef = useRef<HTMLElement | null>(null);
-  // Set true when a command is executed, so the close-effect does NOT restore
-  // focus (the destination surface establishes its own).
+  // Set true when a command is executed, so the close-effect can decide whether
+  // the destination surface established its own focus (if not, we still restore
+  // so focus never gets stranded on <body>).
   const executedRef = useRef(false);
+  // A command queued to run just after the palette closes/unmounts. Tracked (not
+  // a bare setTimeout) so it can be cancelled on unmount.
+  const pendingRunRef = useRef<(() => void) | null>(null);
+  const pendingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const godId = useMemo(() => agents.find((a) => a.isGod)?.id ?? null, [agents]);
 
@@ -108,29 +113,55 @@ export function CommandPalette(): JSX.Element | null {
     return () => cancelAnimationFrame(id);
   }, [open]);
 
-  // Land the initial active index on the first ENABLED result once results exist.
+  // Keep the active index on a valid ENABLED row as results change. Guards the
+  // stale-index cases: shrunk list (index now out of range) and all-disabled
+  // (no enabled row → -1, so aria-activedescendant is dropped).
   useEffect(() => {
     if (!open) return;
     setActiveIdx((i) => {
-      if (results.length === 0) return 0;
-      if (results[i]?.enabled !== false) return Math.min(i, results.length - 1);
-      const e = nextEnabled(0, 1);
-      return e === -1 ? 0 : e;
+      const inRange = i >= 0 && i < results.length;
+      if (inRange && results[i].enabled !== false) return i;
+      return nextEnabled(inRange ? i : 0, 1);   // -1 when nothing is enabled
     });
   }, [open, results, nextEnabled]);
 
-  // Restore focus to the previously-focused element when closing WITHOUT having
-  // executed a command (a plain dismiss). On execute, the destination surface
-  // owns focus, so we leave it alone.
+  // When the palette closes: run any queued command, then restore focus. On a
+  // plain dismiss we always restore. On execute we restore ONLY if the command
+  // did NOT move focus somewhere real (i.e. focus fell back to <body>), so a
+  // theme-toggle / IDE-close never strands the keyboard on the document.
   useEffect(() => {
     if (open) return;
     const el = restoreFocusRef.current;
     restoreFocusRef.current = null;
-    if (executedRef.current) { executedRef.current = false; return; }
-    if (el && document.contains(el)) {
-      try { el.focus(); } catch { /* no longer focusable — ignore */ }
+    const executed = executedRef.current;
+    executedRef.current = false;
+
+    const pending = pendingRunRef.current;
+    pendingRunRef.current = null;
+
+    const finish = (): void => {
+      const stranded = document.activeElement === document.body || document.activeElement === null;
+      if ((!executed || stranded) && el && document.contains(el)) {
+        try { el.focus(); } catch { /* no longer focusable — ignore */ }
+      }
+    };
+
+    if (pending) {
+      // Defer the effect a tick so the palette has fully unmounted before a
+      // command opens another modal / moves focus, then reconcile focus.
+      pendingTimerRef.current = setTimeout(() => {
+        pendingTimerRef.current = null;
+        try { pending(); } finally { finish(); }
+      }, 0);
+    } else {
+      finish();
     }
   }, [open]);
+
+  // Cancel a queued command if we unmount before it fires.
+  useEffect(() => () => {
+    if (pendingTimerRef.current) clearTimeout(pendingTimerRef.current);
+  }, []);
 
   // Scroll the active row into view.
   useEffect(() => {
@@ -142,20 +173,24 @@ export function CommandPalette(): JSX.Element | null {
   if (!open) return null;
 
   const runAt = (idx: number): void => {
+    if (idx < 0) return;
     const cmd = results[idx] as Command | undefined;
     if (!cmd || cmd.enabled === false) return;
-    // Mark executed so the close-effect skips focus restoration, then close.
+    // Queue the command and mark executed; the close-effect runs it after
+    // unmount and reconciles focus. Tracked so unmount can cancel it.
     executedRef.current = true;
+    pendingRunRef.current = () => cmd.run();
     close();
-    // Defer the effect a tick so the palette has fully unmounted before a
-    // command opens another modal / moves focus.
-    setTimeout(() => cmd.run(), 0);
   };
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLInputElement>): void => {
-    // Never treat keys as navigation while an IME candidate is composing —
-    // Enter/Escape there belong to the IME, not the palette.
-    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    // While an IME candidate is composing, Enter/Escape belong to the IME. Stop
+    // Escape from bubbling (so it doesn't close a surface behind us) but let the
+    // IME keep its default; everything else passes through to the composer.
+    if (e.nativeEvent.isComposing || e.keyCode === 229) {
+      if (e.key === 'Escape') e.stopPropagation();
+      return;
+    }
     switch (e.key) {
       case 'ArrowDown':
         e.preventDefault();
@@ -167,18 +202,21 @@ export function CommandPalette(): JSX.Element | null {
         break;
       case 'Home':
         e.preventDefault();
-        setActiveIdx(() => { const n = nextEnabled(0, 1); return n === -1 ? 0 : n; });
+        setActiveIdx(() => nextEnabled(0, 1));
         break;
       case 'End':
         e.preventDefault();
-        setActiveIdx(() => { const n = nextEnabled(results.length - 1, -1); return n === -1 ? 0 : n; });
+        setActiveIdx(() => nextEnabled(results.length - 1, -1));
         break;
       case 'Enter':
         e.preventDefault();
         runAt(activeIdx);
         break;
       case 'Escape':
+        // Consume it fully so an underlying fullscreen/IDE Escape handler (which
+        // doesn't check defaultPrevented) doesn't ALSO close when we do.
         e.preventDefault();
+        e.stopPropagation();
         close();
         break;
       case 'Tab':
@@ -233,7 +271,7 @@ export function CommandPalette(): JSX.Element | null {
             role="combobox"
             aria-expanded="true"
             aria-controls="cth-cmd-list"
-            aria-activedescendant={hasResults ? `cth-cmd-${activeIdx}` : undefined}
+            aria-activedescendant={activeIdx >= 0 ? `cth-cmd-${activeIdx}` : undefined}
             aria-autocomplete="list"
             aria-label="Type a command"
             placeholder="Type a command…"

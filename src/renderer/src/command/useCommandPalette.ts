@@ -107,5 +107,21 @@ export function useCommandPalette(blocked?: () => boolean): CommandPaletteToggle
     return () => window.removeEventListener('keydown', onKey);
   }, [blocked]);
 
+  // If a blocking overlay appears AFTER the palette is already open (a quit
+  // request, a hire-import modal), close the palette so it can't sit on top of
+  // a modal whose own Escape/focus handling would conflict. Polls on a rАF loop
+  // only while open — cheap, and avoids wiring a subscription into every
+  // possible blocker source (store + registry + App-local state).
+  useEffect(() => {
+    if (!open || !blocked) return;
+    let raf = 0;
+    const tick = (): void => {
+      if (blocked()) { setOpen(false); return; }
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [open, blocked]);
+
   return { open, setOpen, close };
 }

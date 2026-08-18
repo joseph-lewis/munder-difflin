@@ -79,29 +79,52 @@ Legend: ✅ done + committed · 🟡 partial/needs follow-up · 🔜 designed, n
 | 19 | Reviewer gate (independent agent PASS/FAIL on diffs) | ✅ | `src/main/reviewGate.ts`, `docs/REVIEWER_GATE.md` |
 | 20 | **Task-ledger hardening** (transactional, fail-closed) | ✅ | `src/main/hive.ts` (this session) |
 | 21 | Command palette (⌘K) | ✅ | `src/renderer/src/command/*` |
-| 22 | **`md-task` god sole-writer broker** | 🔜 | required before #23 |
-| 23 | **Auto-dispatch** (idle workers pull project work) | 🔜 | OFF by default when built |
+| 22 | **`md-task` god sole-writer broker** | ✅ | `src/main/taskBroker.ts`, `src/main/hive.ts` (this session) |
+| 23 | **Auto-dispatch** (idle workers pull project work) | 🔜 | OFF by default when built; gate now satisfied (#22 done) |
 | 24 | **Manager review controller** (org-model reviewers) | 🔜 | reviewer gate exists; per-project manager wiring pending |
 
 ## What's LEFT (open TODOs) — and *why* each is deferred, not forgotten
 
 These are tracked deliberately. None is a silent gap.
 
-- [ ] **`md-task` god sole-writer broker + CLI** (#22). The GOD orchestrator still
-      hand-edits `hive/tasks.json` with its Edit tool (its prompt tells it to).
-      That's the last write path that bypasses the transactional ledger. Codex
-      (gpt-5.6) reviewed this explicitly: a *valid but stale* whole-file write
-      from the god can silently resurrect deleted cards or erase a lease-reap /
-      review transition — and fail-closed reads do **not** catch that. So before
-      auto-dispatch runs a lease-reaper on a timer (which *will* race the god),
-      we must route the god's ledger edits through a loopback broker CLI
-      (`md-task assign|move|ask|set-result`) that calls the same rev-checked,
-      atomic primitives. Mirrors the existing `md-git` broker pattern.
-      **Gate:** auto-dispatch + the timer reaper stay OFF until this lands.
+- [x] **`md-task` god sole-writer broker + CLI** (#22) — **DONE this session.** The
+      GOD orchestrator no longer hand-edits `hive/tasks.json`; its prompt + the
+      agent-facing `PROTOCOL.md` now route every ledger change through the `md-task`
+      CLI, which POSTs to a loopback **`TaskBroker`** (`src/main/taskBroker.ts`,
+      mirroring the `md-git` broker: 127.0.0.1-only, per-session capability token,
+      concurrency slots, token re-resolve before side effects). Ops: `create / move /
+      patch / delete / ask / get / list`, each calling the same rev-checked atomic
+      HiveManager primitives. Hardening decided with Codex (gpt-5.6):
+      - **GOD-only, dynamically** — every op re-checks `isAuthorizedGodSession` (the
+        registry must *still* name the session's agent a live, non-archived god), so a
+        stolen token from a demoted/archived session fails. Workers never get a token.
+      - **`expectRev` REQUIRED** on move/patch/delete/ask; a stale rev → **409 +
+        currentRev** so the god re-reads and retries (never auto-adopts a snapshot).
+      - **whitelisted patch** — only `title/description/priority/assignee/due/projectId`;
+        `status/rev/lease/humanQA/review/source/…` are broker-owned and rejected.
+      - **NO `resolve` op** — the god can `ask` (append a question + block the card in
+        one atomic write) but **cannot answer or dismiss** a human question. Only the
+        human does, on the ASK ME board (your explicit decision).
+      - **atomic `askHumanQuestion`** primitive replaces the god's old two-step
+        (push humanQA + flip status) that could leave a torn state.
+      - **foreign-write tripwire** — `writeTasks` fingerprints the ledger; a strict
+        read detects any out-of-band write (an agent Edit/Write tool, a manual edit)
+        and latches, so `reapExpiredLeases` stands down until acknowledged. The hook
+        boundary also **denies** Edit/Write aimed at `tasks.json` up front.
+      - **lease renewal** — `renewLease` lets a live worker keep its card past the
+        default 15-min lease (fixes the reaper reclaiming a *healthy* long-running
+        worker), gating the reaper being enabled later.
+      Tests: `test/task-broker.test.cjs` (adversarial broker: non-god denied, stale-rev
+      409, patch whitelist, no-resolve, token/loopback; + primitives + tripwire).
 - [ ] **Auto-dispatch controller** (#23). Idle workers should pull eligible,
       project-scoped `todo` cards (rev-checked claim → `hive.send` → rollback on
       fail). Ships **OFF by default** with an observe-only mode first, per the
-      approved plan. Depends on #22.
+      approved plan. Depends on #22 (now done). **Readiness gate** (must all hold
+      before dispatch/reaper are armed — none is armed this pass): the task broker is
+      running; the live god session has been granted a fresh md-task capability +
+      the updated prompt; lease-renewal is wired (done). The lease-reaper
+      (`reapExpiredLeases`) has **no timer caller** today — it stays dormant until
+      this controller lands.
 - [ ] **Manager review controller** (#24). The reviewer *gate* is already live
       (an independent agent judges a pinned diff, fail-closed PASS/FAIL — see
       `docs/REVIEWER_GATE.md`). What's pending is wiring **project managers** as
@@ -185,6 +208,15 @@ it locks the ledger, review gate, broker, and cross-ref invariants.
 
 ## Change log (fork commits, newest first)
 
+- **`md-task` god sole-writer broker** *(this session)* — loopback `TaskBroker`
+  (`src/main/taskBroker.ts`) + GOD-only `md-task` CLI shim; every ledger change is
+  dynamically-authorized (live-god re-check), `expectRev`-required (stale → 409 +
+  currentRev), whitelisted-patch, and has **no** human-question `resolve` (human-only).
+  New HiveManager primitives: `askHumanQuestion` (atomic ask+block+clear-lease),
+  `renewLease` (live-worker keepalive), `createGodTask`, strict list/get. Foreign-write
+  tripwire on `tasks.json` + hook-boundary deny of direct ledger Edit/Write. God prompt
+  + `PROTOCOL.md` rewritten (workers report; only the god writes the board, via md-task).
+  `test/task-broker.test.cjs`. Auto-dispatch/reaper remain OFF (readiness gate now met).
 - **task-ledger hardening** *(this session)* — transactional
   insert/delete/move/resolveHumanQuestion, fail-closed strict reads, removed the
   wholesale `hive:writeTasks` IPC (`writeTasks` is now private), rewired all

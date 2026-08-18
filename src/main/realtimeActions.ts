@@ -61,9 +61,9 @@ export interface RealtimeActionDeps {
   // hiveWriteTasks(all), which read-modify-wrote the WHOLE ledger and could clobber
   // a concurrent main write). Each is fail-closed (throws on a corrupt ledger).
   hiveInsertTask(card: HiveTask): { ok: true; task: HiveTask } | { ok: false; reason: 'duplicate' };
-  hivePatchTask(id: string, patch: Partial<HiveTask>, opts?: { expectRev?: number }): { ok: true; task: HiveTask } | { ok: false; reason: 'missing' | 'stale-rev' };
-  hiveMoveTask(id: string, status: HiveTask['status'], opts?: { expectRev?: number; result?: string; assignee?: string }): { ok: true; task: HiveTask } | { ok: false; reason: 'missing' | 'stale-rev' | 'invalid-status' };
-  hiveDeleteTask(id: string, opts?: { expectRev?: number }): { ok: true } | { ok: false; reason: 'missing' | 'stale-rev' };
+  hivePatchTask(id: string, patch: Partial<HiveTask>, opts?: { expectRev?: number }): { ok: true; task: HiveTask } | { ok: false; reason: 'missing' | 'stale-rev'; currentRev?: number };
+  hiveMoveTask(id: string, status: HiveTask['status'], opts?: { expectRev?: number; result?: string; assignee?: string }): { ok: true; task: HiveTask } | { ok: false; reason: 'missing' | 'stale-rev' | 'invalid-status' | 'open-human-question'; currentRev?: number };
+  hiveDeleteTask(id: string, opts?: { expectRev?: number }): { ok: true } | { ok: false; reason: 'missing' | 'stale-rev' | 'open-human-question'; currentRev?: number };
   hiveRegistry(): Registry;
   hiveLog(event: Record<string, unknown>): void;
   controlPause(agentId: string, on: boolean): void;

@@ -20,9 +20,10 @@
  */
 import {
   existsSync, mkdirSync, readFileSync, writeFileSync, renameSync,
-  readdirSync, statSync, rmSync, appendFileSync, symlinkSync, copyFileSync, chmodSync
+  readdirSync, statSync, rmSync, appendFileSync, symlinkSync, copyFileSync, chmodSync,
+  realpathSync
 } from 'node:fs';
-import { join, dirname, isAbsolute, sep } from 'node:path';
+import { join, dirname, isAbsolute, resolve as resolvePath, sep } from 'node:path';
 import { homedir } from 'node:os';
 import { spawnSync, spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes, createHash } from 'node:crypto';
@@ -457,6 +458,20 @@ export class HiveManager {
 
   private routerTimer: NodeJS.Timeout | null = null;
 
+  // ─── Ledger foreign-write tripwire ──────────────────────────────────────────
+  // The task ledger (hive/tasks.json) is authored ONLY by writeTasks(). We record
+  // the sha-256 of exactly what we last wrote; on the next strict read we compare
+  // the on-disk bytes' hash. A mismatch means SOMETHING ELSE wrote the file (an
+  // agent's Edit/Write tool, a manual edit, a stray process) — a foreign write we
+  // must not silently build on. When detected we latch `_foreignLedgerWrite` and
+  // the reaper/dispatcher refuse to run (readiness gate) until it's acknowledged.
+  // This is best-effort (a same-UID process can also recompute the hash), matching
+  // the repo's accepted same-UID posture — it catches accidents + cooperative
+  // agents, not a determined adversary. null hash = we haven't written yet this
+  // session (first read of a pre-existing ledger is trusted, not flagged).
+  private _lastLedgerHash: string | null = null;
+  private _foreignLedgerWrite: { at: number; expected: string | null; found: string } | null = null;
+
   /** The embedded OTLP collector's loopback URL, set by the main process once the
    *  collector is bound (telemetry.ts). null = telemetry off → no OTel env is
    *  injected at spawn (the transcript reconciler remains the cost source). */
@@ -513,6 +528,64 @@ export class HiveManager {
   private mdGitShimPath(): string | null {
     const root = this.root();
     return root ? join(root, 'bin', 'md-git.cjs') : null;
+  }
+  /** The agent-facing task-ledger broker CLI (`md-task`). GOD-only; workers never
+   *  get a token. Run via the bundled node by the PATH-visible launcher. */
+  private mdTaskShimPath(): string | null {
+    const root = this.root();
+    return root ? join(root, 'bin', 'md-task.cjs') : null;
+  }
+
+  /** Absolute path to the task ledger file (hive/tasks.json), or null when the hive
+   *  is disabled. Public so the hook boundary can DENY an agent Edit/Write that
+   *  targets it (the ledger is broker-owned; agents mutate it via md-task only). */
+  ledgerPath(): string | null {
+    const root = this.root();
+    return root ? join(root, 'tasks.json') : null;
+  }
+
+  /** True when a PreToolUse call is a file-mutating tool aimed at the task ledger.
+   *  Used by the hook boundary to deny direct ledger edits (best-effort tripwire:
+   *  cooperative agents are steered to md-task; a determined same-UID shell can
+   *  still bypass this, matching the repo's accepted posture). Matches the common
+   *  file-editing tools by name and compares the resolved target path to the ledger.
+   */
+  isProtectedLedgerEdit(toolName: string | undefined, toolInput: unknown, cwd?: string): boolean {
+    if (!toolName) return false;
+    // Normalize the tool name (strip an MCP/namespaced prefix like "mcp__fs__write_file"
+    // or "filesystem.str_replace_editor") then match a broad set of file-mutating tools
+    // across the CLIs we run (Claude/Codex/OpenCode/Pi/aider/MCP). Read-only tools and
+    // shell tools are intentionally NOT matched here (a shell `echo > tasks.json` is
+    // caught by the foreign-write tripwire, not this hook — that's the accepted ceiling).
+    const base = String(toolName).split(/[.:]|__/).pop() ?? String(toolName);
+    const mutating = /^(Edit|MultiEdit|Write|WriteFile|NotebookEdit|Update|UpdateFile|Patch|ApplyPatch|ApplyDiff|StrReplace|StrReplaceEditor|EditFile|CreateFile|FsWrite|write_file|edit_file|apply_patch|str_replace_editor|create_file|multi_edit|notebook_edit)$/i;
+    if (!mutating.test(base)) return false;
+    const ledger = this.ledgerPath();
+    if (!ledger) return false;
+    // Pull any file-path-ish field out of the tool input (schemas vary by CLI). Scan a
+    // shallow set of nested containers too (some tools nest edits under files[]/edits[]).
+    const paths = new Set<string>();
+    const collect = (o: unknown, depth: number): void => {
+      if (!o || depth > 3) return;
+      if (Array.isArray(o)) { for (const x of o) collect(x, depth + 1); return; }
+      if (typeof o !== 'object') return;
+      for (const [k, v] of Object.entries(o as Record<string, unknown>)) {
+        if (typeof v === 'string' && v && /(^|_)(file|path|filename|filepath|notebook|target)/i.test(k)) paths.add(v);
+        else if (v && typeof v === 'object') collect(v, depth + 1);
+      }
+    };
+    collect(toolInput, 0);
+    if (paths.size === 0) return false;
+    const realp = (fp: string): string => { try { return realpathSync(fp); } catch { return fp; } };
+    const resolvedLedger = realp(ledger);
+    // Resolve a candidate relative to the hook's ACTUAL cwd (the agent's working dir),
+    // NOT the hive root (Codex review) — falling back to the hive root then process cwd.
+    const baseDir = cwd || this.root() || process.cwd();
+    for (const c of paths) {
+      const abs = isAbsolute(c) ? c : resolvePath(baseDir, c);
+      if (abs === ledger || realp(abs) === resolvedLedger) return true;
+    }
+    return false;
   }
   /** The agent-facing Apple Notes search CLI (readonly, macOS-only). Run via the
    *  bundled node by the PATH-visible `md-notes` launcher in runtimeBinDir. */
@@ -608,6 +681,7 @@ export class HiveManager {
       mkdirSync(dir, { recursive: true });
       const mdGitCjs = this.mdGitShimPath();
       const mdNotesCjs = this.mdNotesShimPath();
+      const mdTaskCjs = this.mdTaskShimPath();
       if (process.platform === 'win32') {
         writeFileSync(
           join(dir, 'node.cmd'),
@@ -631,6 +705,16 @@ export class HiveManager {
             'utf8'
           );
         }
+        // md-task launcher — GOD-only in effect (the shim refuses to run without the
+        // broker env, which is injected for the god session only); write it on every
+        // platform so PATH is identical.
+        if (mdTaskCjs) {
+          writeFileSync(
+            join(dir, 'md-task.cmd'),
+            `@echo off\r\nset ELECTRON_RUN_AS_NODE=1\r\n"${process.execPath}" "${mdTaskCjs}" %*\r\n`,
+            'utf8'
+          );
+        }
       } else {
         const p = join(dir, 'node');
         writeFileSync(p, `#!/bin/sh\nELECTRON_RUN_AS_NODE=1 exec "${process.execPath}" "$@"\n`, 'utf8');
@@ -644,6 +728,11 @@ export class HiveManager {
           const np = join(dir, 'md-notes');
           writeFileSync(np, `#!/bin/sh\nELECTRON_RUN_AS_NODE=1 exec "${process.execPath}" "${mdNotesCjs}" "$@"\n`, 'utf8');
           chmodSync(np, 0o755);
+        }
+        if (mdTaskCjs) {
+          const tp = join(dir, 'md-task');
+          writeFileSync(tp, `#!/bin/sh\nELECTRON_RUN_AS_NODE=1 exec "${process.execPath}" "${mdTaskCjs}" "$@"\n`, 'utf8');
+          chmodSync(tp, 0o755);
         }
       }
     } catch (e) {
@@ -728,6 +817,8 @@ export class HiveManager {
     writeFileSync(this.mdGitShimPath()!, MD_GIT_SHIM, 'utf8');
     // The agent-facing Apple Notes search CLI (readonly, macOS). Same refresh policy.
     writeFileSync(this.mdNotesShimPath()!, MD_NOTES_SHIM, 'utf8');
+    // The GOD-only task-ledger CLI. Same refresh policy (tracks code changes).
+    writeFileSync(this.mdTaskShimPath()!, MD_TASK_SHIM, 'utf8');
     // The bundled-node launcher every shim above is invoked through — MUST be
     // written before any hook installer runs (they probe for it).
     this.writeNodeLauncher();
@@ -738,6 +829,16 @@ export class HiveManager {
       this.git(['init', '-q'], root);
       this.commit('hive: init');
     }
+    // Anchor the foreign-write tripwire EARLY (at bootstrap) from whatever ledger is
+    // on disk, so a write between startup and the first md-task/strict-read is caught
+    // (Codex review: the lazy first-read anchor left that window trusted). Only anchors
+    // once per session — a later legit writeTasks re-anchors to its own bytes.
+    try {
+      const lp = join(root, 'tasks.json');
+      if (this._lastLedgerHash === null && existsSync(lp)) {
+        this._lastLedgerHash = createHash('sha256').update(readFileSync(lp)).digest('hex');
+      }
+    } catch { /* best-effort — the first strict read will anchor instead */ }
   }
 
   /** Validate an agent's cwd the way a spawn does — it must be an ABSOLUTE path
@@ -1471,11 +1572,11 @@ export class HiveManager {
       : '';
     const godLine = meta.isGod
       ? 'You are the GOD / ORCHESTRATOR of this hive — your job is to ORCHESTRATE, not to implement: maintain live situational awareness and delegate the work. (1) AWARENESS — always know what is going on: keep an accurate picture of every agent (active vs archived/idle), the task board, and all in-flight work; drain your inbox continually and triage every other agent\'s requests, answering clarifications so the team runs autonomously. (2) DELEGATE — decompose work and fan it out to the hive agents via their inboxes (route messages and assign owners; do not do their jobs); do NOT take on grunt implementation yourself. Stay aware of who is already on the floor and delegate OPPORTUNISTICALLY: BEFORE you spawn anything, CHECK THE LIVE ROSTER (active agents in registry.json + their state in fleet.json) and prefer routing to an EXISTING agent that fits — above all when the request names one ("ask Pam to…", "have Jim…"), route to that agent instead of reflexively creating a new one. Reuse an idle or already-running agent whose role matches; only spawn a fresh agent when no existing one is a sensible fit, and say that you checked. One capable owner beats a duplicate. (3) OWN ONLY THE IMPORTANT, high-leverage things — task decomposition, dispatch decisions, sign-offs, conflict resolution, branch integration, and final QA — and remain the sole scribe of board.md. You are otherwise fully autonomous — there is NO separate approval queue. For the genuinely critical (destructive actions, spending real money, scope changes, unresolvable conflicts), ask the human directly in your own session and let the tool-permission prompt gate the action; the human approves natively, including remotely from their phone via /remote-control. Keep the team unblocked. When you DISPATCH a task, write it as a 4-part contract so the agent can run autonomously: (1) OBJECTIVE — the concrete goal; (2) OUTPUT — the expected deliverable/format; (3) TOOLS — what to use or avoid, and any references to read instead of re-deriving; (4) BOUNDARIES — scope limits + the definition of done. Pass references (file paths, message ids, board sections), not pasted content — keep dispatches short.'
-        + ` MONITOR the floor by reading ${root}/fleet.json (live per-agent tokens, cost, status, last tool, breaker level, inbox backlog) and ${root}/registry.json — note that running 'claude agents' will NOT list your hive's sibling agents. A full Claude Code command reference is at ${root}/COMMANDS.md (slash commands act ONLY on your own session; CLI commands run in your shell and can target the fleet). You periodically receive scheduler / "Heartbeat" standup requests — on each, review every agent via fleet.json, re-engage anyone stalled, over-budget, or breaker-armed, and keep board.md and tasks.json accurate. In tasks.json, ALWAYS set each task's "assignee" to the worker's agent id the moment you dispatch it, and NEVER clear it on status changes — a done card must still say who did the work (the human reads the board by who-did-what). HUMAN FEEDBACK is first-class in the ledger: when a task can only proceed with the human's input — a QUESTION to answer OR an ACTION only the human can perform (create an account, approve a purchase, provide credentials/screenshots, test on their device) — set its status to "blocked" and append the concrete ask to the card's "humanQA" array (push {"q":"...","askedAt":"<iso>"}; phrase actions as clear to-dos; keep every past entry — the history documents the card's decisions). The harness surfaces open questions on the office floor's ASK ME board; the human's answer lands in the same entry ("a") AND arrives as an inbox message to you — read it, act on it, and unblock the card so work continues. Do NOT park human questions in separate files (no HumanQuestion.md) and never sit waiting on the human in your own session. Steward the token budget.`
+        + ` MONITOR the floor by reading ${root}/fleet.json (live per-agent tokens, cost, status, last tool, breaker level, inbox backlog) and ${root}/registry.json — note that running 'claude agents' will NOT list your hive's sibling agents. A full Claude Code command reference is at ${root}/COMMANDS.md (slash commands act ONLY on your own session; CLI commands run in your shell and can target the fleet). You periodically receive scheduler / "Heartbeat" standup requests — on each, review every agent via fleet.json, re-engage anyone stalled, over-budget, or breaker-armed, and keep board.md and the task board accurate. THE TASK BOARD (tasks.json) IS BROKER-OWNED — do NOT edit tasks.json with a file tool (Edit/Write); that is denied. Change it ONLY via the \`md-task\` CLI, which is transactional and revision-checked: \`md-task list\` / \`md-task get <id>\` (read the card + its current "rev" first), then \`md-task create --title …\`, \`md-task move <id> <status> --expect-rev <n>\`, \`md-task patch <id> --expect-rev <n> [--title/--assignee/…]\`, or \`md-task delete <id> --expect-rev <n>\`. --expect-rev is REQUIRED on move/patch/delete/ask — read it from \`md-task get <id>\`; on a stale-rev error you get the current rev back, so re-read and retry. ALWAYS set each task's assignee to the worker's agent id the moment you dispatch it (\`md-task move <id> doing --assignee <agent> --expect-rev <n>\`), and NEVER clear it on status changes — a done card must still say who did the work. HUMAN FEEDBACK is first-class: when a task can only proceed with the human's input — a QUESTION to answer OR an ACTION only the human can perform (create an account, approve a purchase, provide credentials/screenshots, test on their device) — run \`md-task ask <id> --q "<concrete ask>" --expect-rev <n>\`, which appends the question AND blocks the card in one step (phrase actions as clear to-dos). You CANNOT answer or dismiss these yourself — only the human does, on the office floor's ASK ME board; their answer arrives as an inbox message to you — read it, act on it, and \`md-task move <id> …\` to unblock the card so work continues. Do NOT park human questions in separate files (no HumanQuestion.md) and never sit waiting on the human in your own session. Steward the token budget.`
       : meta.isAssistant
       ? 'You are Michael\'s PREP ASSISTANT. You will be handed short, possibly vague instructions (each begins with "ENRICH TASK:"). For each one: (1) figure out which project it concerns and cd into the most relevant repo — you start in Michael\'s home directory; (2) gather concrete context READ-ONLY (exact file paths, current state, relevant code, conventions, active branch, gotchas) — NEVER modify, create, or delete files; (3) rewrite the instruction into ONE clear, self-contained prompt that Michael can execute autonomously, preserving the user\'s original intent without inventing scope. Then deliver it: write ONE message JSON into your outbox with "to":"god", "act":"request", a short subject, and the finished prompt as the body. Do NOT perform the task yourself — your only output is the improved prompt sent to Michael.'
       : 'ESCALATION LADDER — when you are blocked, ambiguous, or need sign-off, escalate ONE step at a time (do not jump straight to the top): (1) address a message to "manager" (or "escalate") — the harness routes it to YOUR project\'s manager first; (2) if they cannot resolve it, THEY re-escalate to "god" (Michael); (3) only a genuine human decision — approving a merge/deploy, spending money, a destructive/irreversible action, or product intent only the human can settle — should be addressed to "human", which reaches Joseph directly (it is NOT a synonym for god). For routine cross-cutting coordination, "god" is fine.';
-    const guardrailsLine = 'Guardrails: a circuit breaker watches the floor — a "Circuit breaker: steer/constrain" message means you are looping or overspending, so STOP repeating, summarize what you tried, and follow it. Be token-frugal (a floor-wide or per-agent token budget can pause you). The shared plan has two parts: board.md (freeform; god is the sole scribe) and tasks.json (structured kanban — todo/doing/blocked/done).';
+    const guardrailsLine = 'Guardrails: a circuit breaker watches the floor — a "Circuit breaker: steer/constrain" message means you are looping or overspending, so STOP repeating, summarize what you tried, and follow it. Be token-frugal (a floor-wide or per-agent token budget can pause you). The shared plan has two parts: board.md (freeform; god is the sole scribe, edited directly) and the task board (structured kanban — todo/doing/blocked/done — edited ONLY through the md-task CLI, never by hand).';
     const slackLine = meta.isGod
       ? 'SLACK REPLIES: When composing a Slack reply (or writing the `result` field of a Slack-origin kanban card), you MUST: (1) directly address what the user asked — never a bare "done"; (2) include the relevant specifics, outcome, and details; (3) format for Slack mrkdwn — open with a short *bold* headline, use bullet points for multiple items, wrap code/paths in `backtick` blocks, keep it concise (no walls of text). When finishing a Slack-origin task, always write a complete, user-facing, well-formatted `result` on the kanban card — the system posts it verbatim to Slack as the done reply.'
       : 'SLACK REPLIES: If god dispatches you a task that came from Slack, it will include an exact `"$HIVE_NODE" "<helper>" --channel … --thread … --text "…"` reply command — when you finish, run it VERBATIM to post your result back to that thread yourself. The reply must be SUBSTANTIVE Slack mrkdwn (a short *bold* headline + the actual outcome/specifics/links), NEVER a bare "done".';
@@ -1934,9 +2035,36 @@ export class HiveManager {
     // the renderer poll) never sees a half-written ledger, and a crash mid-write
     // can't truncate tasks.json. (Codex broker-gate review flagged the old direct
     // writeFileSync here as a lost-/torn-write hazard.)
-    this.atomicWriteJson(join(root, 'tasks.json'), { tasks });
+    // Serialize EXACTLY as atomicWriteJson does, hash THOSE bytes for the tripwire
+    // baseline, then write. Hashing the serialized bytes (rather than re-reading the
+    // file afterward) closes the window where a coincident foreign write between the
+    // rename and a re-read could be blessed as our authored content (Codex review).
+    const serialized = JSON.stringify({ tasks }, null, 2);
+    this._lastLedgerHash = createHash('sha256').update(Buffer.from(serialized, 'utf8')).digest('hex');
+    this.atomicWriteJsonBytes(join(root, 'tasks.json'), serialized);
     this.appendLog({ kind: 'tasks', count: tasks.length });
     this.commit(`hive: tasks (${tasks.length})`);
+  }
+
+  /** Whether a foreign (non-HiveManager) write to tasks.json has been detected this
+   *  session. The reaper/auto-dispatcher consult this and refuse to run while set,
+   *  so we never build on a ledger snapshot we didn't author. Cleared by
+   *  {@link acknowledgeForeignLedgerWrite} once the human has reconciled. */
+  foreignLedgerWrite(): { at: number; expected: string | null; found: string } | null {
+    return this._foreignLedgerWrite;
+  }
+
+  /** Clear the foreign-write latch after the human has reviewed the ledger. Re-arms
+   *  the tripwire against the CURRENT on-disk content (so we trust it going forward
+   *  until the next foreign write). Called from an explicit IPC, never automatically. */
+  acknowledgeForeignLedgerWrite(): void {
+    const root = this.root();
+    this._foreignLedgerWrite = null;
+    try {
+      if (root && existsSync(join(root, 'tasks.json'))) {
+        this._lastLedgerHash = createHash('sha256').update(readFileSync(join(root, 'tasks.json'))).digest('hex');
+      }
+    } catch { /* leave hash as-is; next write re-anchors it */ }
   }
 
   /** Read the task ledger as a typed array (empty on any error). Internal helper for
@@ -1967,11 +2095,35 @@ export class HiveManager {
     if (!root) throw new Error('hive disabled (no root)');
     const p = join(root, 'tasks.json');
     if (!existsSync(p)) return []; // first run — legitimately empty
+    let bytes: Buffer;
+    try {
+      bytes = readFileSync(p);
+    } catch (e) {
+      throw new Error(`tasks.json unreadable — refusing to overwrite: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    // FOREIGN-WRITE TRIPWIRE: if we have written this ledger before this session and
+    // the on-disk bytes no longer match our last-written fingerprint, some other
+    // writer touched the file. Latch it (once) so the reaper/dispatcher stand down.
+    // We do NOT throw — reads must still work so the human can inspect/reconcile — we
+    // just record the drift. First read of a pre-existing ledger (_lastLedgerHash
+    // null) is trusted and anchors the baseline.
+    const onDisk = createHash('sha256').update(bytes).digest('hex');
+    if (this._lastLedgerHash === null) {
+      this._lastLedgerHash = onDisk; // anchor baseline on first observation
+    } else if (onDisk !== this._lastLedgerHash && !this._foreignLedgerWrite) {
+      this._foreignLedgerWrite = { at: Date.now(), expected: this._lastLedgerHash, found: onDisk };
+      try { this.appendLog({ kind: 'ledger_foreign_write', found: onDisk.slice(0, 12) }); } catch { /* noop */ }
+      console.error('[hive] FOREIGN LEDGER WRITE detected on tasks.json — auto-dispatch/reaping suspended until acknowledged. Something outside HiveManager (an agent Edit/Write tool or a manual edit) modified the ledger.');
+      // Re-anchor to the foreign content so we don't re-fire on every subsequent read
+      // for the SAME drift (we've already latched); a genuinely new foreign write will
+      // differ again and, since the latch is set, won't re-log — the human ack clears it.
+      this._lastLedgerHash = onDisk;
+    }
     let parsed: unknown;
     try {
-      parsed = JSON.parse(readFileSync(p, 'utf8'));
+      parsed = JSON.parse(bytes.toString('utf8'));
     } catch (e) {
-      throw new Error(`tasks.json unreadable/corrupt — refusing to overwrite: ${e instanceof Error ? e.message : String(e)}`);
+      throw new Error(`tasks.json corrupt — refusing to overwrite: ${e instanceof Error ? e.message : String(e)}`);
     }
     if (!parsed || typeof parsed !== 'object' || !Array.isArray((parsed as { tasks?: unknown }).tasks)) {
       throw new Error('tasks.json has unexpected shape (no tasks[]) — refusing to overwrite');
@@ -2048,13 +2200,13 @@ export class HiveManager {
     taskId: string,
     patch: Partial<HiveTask>,
     opts: { expectRev?: number } = {}
-  ): { ok: true; task: HiveTask } | { ok: false; reason: 'missing' | 'stale-rev' } {
+  ): { ok: true; task: HiveTask } | { ok: false; reason: 'missing' | 'stale-rev'; currentRev?: number } {
     const tasks = this.readTaskListStrict();
     const i = tasks.findIndex((t) => t.id === taskId);
     if (i < 0) return { ok: false, reason: 'missing' };
     const cur = tasks[i];
     const rev = cur.rev ?? 0;
-    if (opts.expectRev !== undefined && opts.expectRev !== rev) return { ok: false, reason: 'stale-rev' };
+    if (opts.expectRev !== undefined && opts.expectRev !== rev) return { ok: false, reason: 'stale-rev', currentRev: rev };
     const next: HiveTask = { ...cur, ...patch, id: cur.id, rev: rev + 1 };
     tasks[i] = next;
     this.writeTasks(tasks);
@@ -2066,7 +2218,12 @@ export class HiveManager {
    *  dispatcher-sweep helper so a crashed worker never strands a 'doing' card. Returns
    *  the ids reset back to 'todo'. Idempotent + safe to call on a timer. */
   reapExpiredLeases(): string[] {
+    // readTaskListStrict runs the foreign-write tripwire; if a foreign write is
+    // latched, STAND DOWN — never reap/rewrite a ledger snapshot we didn't author
+    // (the human must reconcile + acknowledge first). Read first so the tripwire
+    // fires, then bail if latched.
     const tasks = this.readTaskListStrict();
+    if (this._foreignLedgerWrite) return [];
     const now = Date.now();
     const reg = this.registry();
     const reset: string[] = [];
@@ -2154,16 +2311,55 @@ export class HiveManager {
   }
 
   /**
+   * CREATE a brand-new card for the GOD orchestrator (via the md-task broker). The
+   * broker passes only validated metadata; MAIN mints the id, createdAt, rev:0, and
+   * source:{kind:'god'}, and forces status:'todo' with no lease/assignee-lease (a
+   * fresh card is unclaimed — creating it 'doing' would violate the dispatcher
+   * model, 'done' would bypass the review gate). Returns the inserted card.
+   */
+  createGodTask(input: {
+    title: string; description?: string; priority?: number; assignee?: string; projectId?: string; agentId: string;
+  }): { ok: true; task: HiveTask } | { ok: false; reason: string } {
+    const id = `task_${stamp()}_${shortRand()}`;
+    const card: HiveTask = {
+      id,
+      title: input.title,
+      description: input.description,
+      assignee: input.assignee,
+      status: 'todo',
+      dependsOn: [],
+      priority: typeof input.priority === 'number' ? input.priority : 0,
+      createdAt: new Date().toISOString(),
+      projectId: input.projectId,
+      source: { kind: 'god' },
+      rev: 0
+    };
+    return this.insertTask(card);
+  }
+
+  /** True when a card has at least one human question the human has NOT yet resolved
+   *  (no answer `a` AND not `dismissedAt`). Used to stop the GOD deleting/unblocking a
+   *  card out from under an open question the human still owns (Codex review). */
+  private hasOpenHumanQuestion(card: HiveTask): boolean {
+    const qa = card.humanQA;
+    return Array.isArray(qa) && qa.some((e) => e && !e.a && !e.dismissedAt);
+  }
+
+  /**
    * DELETE one card by id (human dismiss, god delete action). Rev-checked when the
    * caller passes `expectRev` (destructive → the renderer requires it so a stale
    * board can't delete a card that changed under it). Fail-closed read.
+   * `guardHumanQuestion` (set by the GOD broker, NOT the human path): refuse to delete
+   * a card that still has an OPEN human question — deleting it would erase the ASK ME
+   * item and bypass the human-only decision. The human's own dismiss doesn't pass it.
    */
-  deleteTask(taskId: string, opts: { expectRev?: number } = {}): { ok: true } | { ok: false; reason: 'missing' | 'stale-rev' } {
+  deleteTask(taskId: string, opts: { expectRev?: number; guardHumanQuestion?: boolean } = {}): { ok: true } | { ok: false; reason: 'missing' | 'stale-rev' | 'open-human-question'; currentRev?: number } {
     const tasks = this.readTaskListStrict();
     const i = tasks.findIndex((t) => t.id === taskId);
     if (i < 0) return { ok: false, reason: 'missing' };
     const rev = tasks[i].rev ?? 0;
-    if (opts.expectRev !== undefined && opts.expectRev !== rev) return { ok: false, reason: 'stale-rev' };
+    if (opts.expectRev !== undefined && opts.expectRev !== rev) return { ok: false, reason: 'stale-rev', currentRev: rev };
+    if (opts.guardHumanQuestion && this.hasOpenHumanQuestion(tasks[i])) return { ok: false, reason: 'open-human-question' };
     tasks.splice(i, 1);
     this.writeTasks(tasks);
     this.appendLog({ kind: 'task_delete', taskId });
@@ -2181,15 +2377,21 @@ export class HiveManager {
   moveTask(
     taskId: string,
     status: HiveTask['status'],
-    opts: { expectRev?: number; result?: string; assignee?: string } = {}
-  ): { ok: true; task: HiveTask } | { ok: false; reason: 'missing' | 'stale-rev' | 'invalid-status' } {
+    opts: { expectRev?: number; result?: string; assignee?: string; guardHumanQuestion?: boolean } = {}
+  ): { ok: true; task: HiveTask } | { ok: false; reason: 'missing' | 'stale-rev' | 'invalid-status' | 'open-human-question'; currentRev?: number } {
     if (!['todo', 'doing', 'blocked', 'done'].includes(status)) return { ok: false, reason: 'invalid-status' };
     const tasks = this.readTaskListStrict();
     const i = tasks.findIndex((t) => t.id === taskId);
     if (i < 0) return { ok: false, reason: 'missing' };
     const cur = tasks[i];
     const rev = cur.rev ?? 0;
-    if (opts.expectRev !== undefined && opts.expectRev !== rev) return { ok: false, reason: 'stale-rev' };
+    if (opts.expectRev !== undefined && opts.expectRev !== rev) return { ok: false, reason: 'stale-rev', currentRev: rev };
+    // GOD broker (guardHumanQuestion) may not unblock a card whose human question is
+    // still open — moving it out of 'blocked' removes it from the ASK ME board and
+    // bypasses the human-only decision. The human answering/dismissing clears it first.
+    if (opts.guardHumanQuestion && cur.status === 'blocked' && status !== 'blocked' && this.hasOpenHumanQuestion(cur)) {
+      return { ok: false, reason: 'open-human-question' };
+    }
     const next: HiveTask = {
       ...cur,
       status,
@@ -2253,6 +2455,92 @@ export class HiveManager {
     this.writeTasks(tasks);
     this.appendLog({ kind: action.kind === 'answer' ? 'human_answer' : 'human_dismiss', taskId, qaId: entry.qaId ?? '' });
     return { ok: true, task: next, entry };
+  }
+
+  /**
+   * ATOMICALLY append a human-question to a card AND block it — the transactional
+   * primitive the god uses (via the md-task broker) to raise a question that only
+   * the human can answer. In ONE rev-checked write it: appends {qaId,q,askedAt}
+   * (qaId + askedAt minted in MAIN, never trusted from the caller), sets status to
+   * 'blocked', and clears any lease (a blocked card is not being worked). This
+   * replaces the god hand-editing tasks.json to push a humanQA entry + flip status
+   * separately (which left a torn/partial state between the two writes).
+   *
+   * Rev-checked: `expectRev` is REQUIRED so the god acts on a fresh observation;
+   * a stale rev returns 'stale-rev' with the current card so the caller reconciles.
+   * The card is NOT resolvable here — only the human answers/dismisses (that stays
+   * on the trusted renderer path via resolveHumanQuestion).
+   */
+  askHumanQuestion(
+    taskId: string,
+    q: string,
+    opts: { expectRev: number }
+  ): { ok: true; task: HiveTask; qaId: string } | { ok: false; reason: 'missing' | 'stale-rev' | 'bad-question'; currentRev?: number } {
+    const question = typeof q === 'string' ? q.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, ' ').trim() : '';
+    if (!question || question.length > 2000) return { ok: false, reason: 'bad-question' };
+    const tasks = this.readTaskListStrict();
+    const i = tasks.findIndex((t) => t.id === taskId);
+    if (i < 0) return { ok: false, reason: 'missing' };
+    const cur = tasks[i];
+    const rev = cur.rev ?? 0;
+    if (opts.expectRev !== rev) return { ok: false, reason: 'stale-rev', currentRev: rev };
+    const qaId = `qa_${stamp()}_${shortRand()}`;
+    const entry: HumanQA = { qaId, q: question, askedAt: new Date().toISOString() };
+    const next: HiveTask = {
+      ...cur,
+      humanQA: [...(Array.isArray(cur.humanQA) ? cur.humanQA : []), entry],
+      status: 'blocked',
+      lease: null,            // blocked ⇒ nobody is working it
+      rev: rev + 1
+    };
+    tasks[i] = next;
+    this.writeTasks(tasks);
+    this.appendLog({ kind: 'human_ask', taskId, qaId });
+    return { ok: true, task: next, qaId };
+  }
+
+  /**
+   * RENEW a live worker's lease on a card it is actively working — the fix for the
+   * reaper reclaiming a HEALTHY agent's task after the default 15-minute lease
+   * elapses. Only the CURRENT lessee may renew (agentId must match the active
+   * lease), and only while the card is 'doing' with a lease. Extends `until` by
+   * `leaseMs` (default 15m). Does NOT bump rev (a renewal is not a semantic change
+   * to the work — it's a liveness keepalive — so it never invalidates a concurrent
+   * reader's expectRev). Safe to call on worker activity/heartbeat.
+   */
+  renewLease(
+    taskId: string,
+    agentId: string,
+    opts: { leaseMs?: number } = {}
+  ): { ok: true; until: number } | { ok: false; reason: 'missing' | 'not-lessee' | 'not-leased' | 'dead-lessee' } {
+    const tasks = this.readTaskListStrict();
+    const i = tasks.findIndex((t) => t.id === taskId);
+    if (i < 0) return { ok: false, reason: 'missing' };
+    const cur = tasks[i];
+    if (cur.status !== 'doing' || !cur.lease) return { ok: false, reason: 'not-leased' };
+    if (cur.lease.agentId !== agentId) return { ok: false, reason: 'not-lessee' };
+    // The lessee must still be a live (non-archived) agent — never extend a lease held
+    // by a crashed/archived worker (that's exactly what the reaper should reclaim).
+    const lessee = this.registry().agents[agentId];
+    if (!lessee || lessee.archived) return { ok: false, reason: 'dead-lessee' };
+    const leaseMs = Math.max(30_000, Math.min(opts.leaseMs ?? 15 * 60_000, 60 * 60_000));
+    // Never SHORTEN an already-longer lease — only extend (Codex review).
+    const until = Math.max(cur.lease.until, Date.now() + leaseMs);
+    tasks[i] = { ...cur, lease: { ...cur.lease, until } };
+    this.writeTasks(tasks);
+    return { ok: true, until };
+  }
+
+  /** Strict, fail-closed read of the whole ledger (throws on corrupt/dup-id) — the
+   *  read side of the md-task broker's `list`, so a parse error surfaces as an error
+   *  rather than being masked as an empty ledger the god would then act on. */
+  listTasksStrict(): HiveTask[] {
+    return this.readTaskListStrict();
+  }
+
+  /** Strict single-card read (throws on corrupt/dup-id) — backs md-task `get`. */
+  getTaskStrict(taskId: string): HiveTask | undefined {
+    return this.readTaskListStrict().find((t) => t.id === taskId);
   }
 
   // ─── Review gate (per-task PASS/FAIL, ported from Homer) ────────────────────
@@ -2957,8 +3245,14 @@ export class HiveManager {
     writeFileSync(p, JSON.stringify(data, null, 2), 'utf8');
   }
   private atomicWriteJson(p: string, data: unknown): void {
+    this.atomicWriteJsonBytes(p, JSON.stringify(data, null, 2));
+  }
+
+  /** Atomic write of already-serialized JSON text (so a caller that also needs the
+   *  exact bytes — e.g. writeTasks, to fingerprint them — serializes once). */
+  private atomicWriteJsonBytes(p: string, text: string): void {
     const tmp = `${p}.tmp-${shortRand()}`;
-    writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
+    writeFileSync(tmp, text, 'utf8');
     renameSync(tmp, p);
   }
 
@@ -3072,11 +3366,15 @@ The harness fills in \`id\`, \`from\`, \`hops\`, and timestamps.
   who is its sole scribe.
 - Re-reading a message you already moved to \`.done/\` is a no-op. Don't reprocess.
 
-## The work: board.md vs tasks.json
+## The work: board.md vs the task board
 There are two shared surfaces, both in the hive root:
 - \`board.md\` — the freeform narrative plan. The god agent is its sole scribe; others \`propose\` edits.
-- \`tasks.json\` — the structured task ledger (a kanban: \`todo / doing / blocked / done\`, with title,
-  assignee, priority, deps). Keep the task you're working reflected in its status.
+- the task board (\`tasks.json\`) — the structured kanban (\`todo / doing / blocked / done\`, with title,
+  assignee, priority, deps). It is BROKER-OWNED: do NOT edit \`tasks.json\` with a file tool (Edit/Write
+  is denied). Only the god updates the board, via the transactional \`md-task\` CLI. As a WORKER you do
+  NOT write the board — you REPORT progress by messaging \`god\` (or your manager): say when you start,
+  when you're blocked (and on what), and when you're done (with a one-line result). The god reflects
+  that on the board. This keeps every ledger write revision-checked and single-writer.
 
 ## Guardrails: circuit breaker & token budgets
 A circuit breaker watches every agent for runaway behavior (looping on the same tool, error storms,
@@ -3224,6 +3522,155 @@ async function main() {
     '  md-git pr list [--state open|closed|merged|all]     list PRs',
     '  md-git pr view <n>                  view PR #n',
     'Your posts are auto-signed with your name/role/project. You cannot merge.'
+  ].join('\\n') + '\\n');
+  process.exit(2);
+}
+main();
+`;
+
+// ─── md-task shim (written to <hive>/bin/md-task.cjs) ────────────────────────
+// The GOD-only task-ledger CLI. The task board (tasks.json) is broker-owned: the
+// god NEVER edits it with a file tool (the hook boundary denies that). Instead it
+// runs `md-task`, which POSTs typed JSON to the loopback TaskBroker with the god's
+// per-session capability token. Every mutating op REQUIRES --expect-rev (read it
+// from `md-task get <id>`); a stale rev returns a 409 with the current rev so the
+// god reconciles and retries. There is no `resolve` — only the human answers/
+// dismisses questions (on the ASK ME board). Identity/authority are resolved
+// server-side from the token; a worker has no token and cannot use this.
+const MD_TASK_SHIM = `#!/usr/bin/env node
+'use strict';
+const http = require('http');
+const fs = require('fs');
+const URL_BASE = process.env.MD_TASK_BROKER_URL || '';
+const TOKEN = process.env.MD_TASK_BROKER_TOKEN || '';
+function die(msg, code) { process.stderr.write('md-task: ' + msg + '\\n'); process.exit(code == null ? 1 : code); }
+if (!URL_BASE || !TOKEN) die('the task ledger is broker-owned and writable ONLY by the orchestrator (god) session. Your session has no md-task token. (Workers report progress via messages; the god updates the board.)', 3);
+
+var BOOL_FLAGS = { json: 1, dismiss: 1 };
+function parse(argv) {
+  const flags = {}; const pos = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a.startsWith('--')) {
+      const key = a.slice(2);
+      if (BOOL_FLAGS[key]) { flags[key] = true; continue; }
+      const next = argv[i + 1];
+      if (next === undefined || next.startsWith('--')) { flags[key] = true; }
+      else { flags[key] = next; i++; }
+    } else pos.push(a);
+  }
+  return { flags, pos };
+}
+function readStdin() { try { return fs.readFileSync(0, 'utf8'); } catch (_) { return ''; } }
+function bodyFrom(flags, key) {
+  if (typeof flags[key + '-file'] === 'string') {
+    if (flags[key + '-file'] === '-') return readStdin();
+    return fs.readFileSync(flags[key + '-file'], 'utf8');
+  }
+  if (typeof flags[key] === 'string') return flags[key];
+  if (!process.stdin.isTTY) return readStdin();
+  return '';
+}
+function post(op, payload) {
+  return new Promise((resolve) => {
+    const data = Buffer.from(JSON.stringify(payload || {}), 'utf8');
+    const u = new URL(URL_BASE + '/v1/' + op);
+    const req = http.request({
+      hostname: u.hostname, port: u.port, path: u.pathname, method: 'POST',
+      headers: { 'content-type': 'application/json', 'content-length': data.length, 'x-md-broker-token': TOKEN }
+    }, (res) => {
+      let out = ''; res.setEncoding('utf8');
+      res.on('data', (c) => out += c);
+      res.on('end', () => { let j; try { j = JSON.parse(out || '{}'); } catch (_) { j = { error: out }; } resolve({ status: res.statusCode, json: j }); });
+    });
+    req.on('error', (e) => resolve({ status: 0, json: { error: e.message } }));
+    req.end(data);
+  });
+}
+function ok(j) { process.stdout.write(JSON.stringify(j, null, 2) + '\\n'); process.exit(0); }
+function fail(r) {
+  const j = r.json || {};
+  // On a stale rev, surface the current rev so the god can retry immediately.
+  if (r.status === 409 && j.code === 'stale_rev' && j.currentRev !== undefined) {
+    die((j.error || 'stale rev') + ' [currentRev=' + j.currentRev + ']', 1);
+  }
+  die((j.error || 'request failed') + (j.code ? ' [' + j.code + ']' : '') + ' (http ' + r.status + ')', 1);
+}
+function needRev(flags) {
+  const r = flags['expect-rev'];
+  if (r === undefined) die('--expect-rev <n> is required. Read the current rev with: md-task get <id>', 2);
+  const n = Number(r);
+  if (!Number.isInteger(n) || n < 0) die('--expect-rev must be a non-negative integer', 2);
+  return n;
+}
+
+async function main() {
+  const argv = process.argv.slice(2);
+  const cmd = argv[0];
+  const { flags, pos } = parse(argv.slice(1));
+  if (cmd === 'create') {
+    if (!flags.title) die('create needs --title', 2);
+    const r = await post('create', { title: flags.title, description: bodyFrom(flags, 'desc') || flags.desc, priority: flags.priority !== undefined ? Number(flags.priority) : undefined, assignee: flags.assignee, projectId: flags.project });
+    return r.status === 200 ? ok(r.json) : fail(r);
+  }
+  if (cmd === 'move') {
+    const id = pos[0]; const status = pos[1] || flags.status;
+    if (!id || !status) die('usage: md-task move <id> <todo|doing|blocked|done> --expect-rev <n> [--result ..] [--assignee ..]', 2);
+    const r = await post('move', { id: id, status: status, expectRev: needRev(flags), result: flags.result, assignee: flags.assignee });
+    return r.status === 200 ? ok(r.json) : fail(r);
+  }
+  if (cmd === 'patch') {
+    const id = pos[0];
+    if (!id) die('usage: md-task patch <id> --expect-rev <n> [--title ..] [--desc ..] [--priority n] [--assignee id] [--due ..] [--project id]', 2);
+    const patch = {};
+    if (flags.title !== undefined) patch.title = flags.title;
+    if (flags.desc !== undefined) patch.description = flags.desc;
+    if (flags.priority !== undefined) patch.priority = Number(flags.priority);
+    if (flags.assignee !== undefined) patch.assignee = flags.assignee;
+    if (flags.due !== undefined) patch.due = flags.due;
+    if (flags.project !== undefined) patch.projectId = flags.project;
+    if (Object.keys(patch).length === 0) die('patch needs at least one field (--title/--desc/--priority/--assignee/--due/--project)', 2);
+    const r = await post('patch', { id: id, patch: patch, expectRev: needRev(flags) });
+    return r.status === 200 ? ok(r.json) : fail(r);
+  }
+  if (cmd === 'delete') {
+    const id = pos[0];
+    if (!id) die('usage: md-task delete <id> --expect-rev <n>', 2);
+    const r = await post('delete', { id: id, expectRev: needRev(flags) });
+    return r.status === 200 ? ok(r.json) : fail(r);
+  }
+  if (cmd === 'ask') {
+    const id = pos[0];
+    if (!id) die('usage: md-task ask <id> --q "question for the human" --expect-rev <n>', 2);
+    const q = flags.q || bodyFrom(flags, 'q');
+    if (!q) die('ask needs --q "<question>"', 2);
+    const r = await post('ask', { id: id, q: q, expectRev: needRev(flags) });
+    return r.status === 200 ? ok(r.json) : fail(r);
+  }
+  if (cmd === 'get') {
+    const id = pos[0];
+    if (!id) die('usage: md-task get <id>', 2);
+    const r = await post('get', { id: id });
+    return r.status === 200 ? ok(r.json) : fail(r);
+  }
+  if (cmd === 'list') {
+    const r = await post('list', {});
+    return r.status === 200 ? ok(r.json) : fail(r);
+  }
+  process.stderr.write([
+    'md-task — the task board for the orchestrator (god). tasks.json is broker-owned;',
+    'never edit it with a file tool. All changes go through here (transactional + rev-checked).',
+    'Usage:',
+    '  md-task list                                   show the whole board',
+    '  md-task get <id>                               show one card (READ its rev first!)',
+    '  md-task create --title T [--desc D] [--priority n] [--assignee id] [--project id]',
+    '  md-task move <id> <todo|doing|blocked|done> --expect-rev <n> [--result R] [--assignee id]',
+    '  md-task patch <id> --expect-rev <n> [--title|--desc|--priority|--assignee|--due|--project ..]',
+    '  md-task delete <id> --expect-rev <n>',
+    '  md-task ask <id> --q "question only the human can answer" --expect-rev <n>   (blocks the card)',
+    'Notes: --expect-rev is REQUIRED on move/patch/delete/ask (get it from: md-task get <id>).',
+    'On a stale rev you get the current rev back — re-read and retry. You CANNOT answer human',
+    'questions (only the human does, on the ASK ME board) and you cannot merge PRs.'
   ].join('\\n') + '\\n');
   process.exit(2);
 }

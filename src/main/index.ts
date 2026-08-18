@@ -12,6 +12,7 @@ import { PtyManager, type SpawnOptions, getLastCredSuppressed } from './pty';
 import { applyAgentCredGuard } from './agentEnvGuard';
 import { GitContextRegistry, agentBranchName } from './gitContext';
 import { GitBroker } from './gitBroker';
+import { TaskBroker } from './taskBroker';
 import { resolveCommand as resolveCliCommand } from './shellEnv';
 import { initAutoUpdater } from './updater';
 import { RealtimeFloorWatcher } from './realtimeFloorWatcher';
@@ -816,6 +817,46 @@ function appendGitBrokerAudit(e: import('./gitBroker').GitBrokerAuditEvent): voi
   }
 }
 
+let taskBroker: import('./taskBroker').TaskBroker | null = null;
+/** Durable audit log of every task-ledger broker op (content-free). */
+function appendTaskBrokerAudit(e: import('./taskBroker').TaskBrokerAuditEvent): void {
+  try {
+    const home = readConfig().harnessHome;
+    if (!home) return;
+    const dir = join(home, 'task-broker');
+    mkdirSync(dir, { recursive: true });
+    appendFileSync(join(dir, 'audit.jsonl'), JSON.stringify(e) + '\n', 'utf8');
+  } catch (err) {
+    console.error('[taskBroker] audit append failed:', err);
+  }
+}
+
+/** Dynamic GOD-session authorization for the task broker — checked on EVERY op, so a
+ *  token that outlives the session's god status (demoted, archived, or a stale/stolen
+ *  handle) is refused. Authorizes against AUTHORITATIVE main-process lifecycle state,
+ *  NOT the provider session id:
+ *    1. `sessionId` here is the app's PTY id (the value the token was granted against,
+ *       === opts.id at spawn). It must map to `agentId` in ptyToAgent (set at spawn,
+ *       cleared in teardownPty) AND still be a LIVE pty (ptyManager.list()).
+ *    2. the registry must name `agentId` as the CURRENT god (reg.godId) and it must not
+ *       be archived.
+ *  (Codex review: comparing the PTY id to hive.lastSession() — the PROVIDER session id
+ *  recorded from hook payloads — is a namespace mismatch that both wrongly 403s live
+ *  gods after the first hook AND accepts before any session is recorded.) */
+function isAuthorizedGodSession(sessionId: string, agentId: string): boolean {
+  try {
+    // 1) the token's PTY must currently belong to this agent and be live.
+    if (ptyToAgent.get(sessionId) !== agentId) return false;
+    if (!ptyManager.list().some((p) => p.id === sessionId)) return false;
+    // 2) the registry must STILL name this agent the (non-archived) god.
+    const reg = hive.registry();
+    if (reg.godId !== agentId) return false;
+    const meta = reg.agents[agentId];
+    if (!meta || meta.archived) return false;
+    return true;
+  } catch { return false; }
+}
+
 /** Env vars the git broker must NEVER inherit into its git/gh child (they are the
  *  AGENT deny env, or would misroute config). We build the broker env from the
  *  main process's REAL environment (which carries the user's gh/git auth) minus
@@ -930,6 +971,7 @@ function teardownPty(id: string): void {
   //    non-worker PTY; ensures a dead worker's token can never reach an integration.
   try { integrationBroker.revoke(id); } catch { /* best-effort */ }
   try { gitBroker?.revoke(id); } catch { /* best-effort */ }
+  try { taskBroker?.revoke(id); } catch { /* best-effort */ }
   // 1) Archive the agent — retained + flagged; only live-PTY agents are active.
   const agentId = ptyToAgent.get(id);
   if (agentId) {
@@ -3159,6 +3201,37 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
       // Point the agent's mempalace CLI at the shared palace + the `kg` CLI at the
       // enterprise knowledge store (both no-ops / empty when their flags are off).
       opts.env = { ...(opts.env ?? {}), ...inj.env, ...memory.env(), ...knowledge.env() };
+
+      // GOD-ONLY: grant a task-broker capability + inject its URL/token so the
+      // orchestrator's `md-task` CLI can reach the loopback TaskBroker. The god is
+      // typically NOT worktree-isolated, so this MUST live here (in the all-provider
+      // hive block) rather than inside the git-isolation branch above. Workers never
+      // get a token — the broker also re-checks (per op) that the session is still a
+      // live god, so a stolen token from a demoted session fails. If the broker isn't
+      // up yet, wait briefly (a spawn racing startup) so god isn't stranded without
+      // its only ledger-write path.
+      const agentIdForTask = opts.hive.id;
+      if (opts.hive.isGod) {
+        // Guard against a DUPLICATE spawn on a session id that's already a LIVE pty:
+        // grant() rotates (revokes-then-mints), which would strand the existing god's
+        // token before ptyManager rejects the dupe. Only (re)grant when this id has no
+        // live pty (a genuine respawn reuses the id only AFTER teardownPty cleared it).
+        const dupLive = ptyManager.list().some((p) => p.id === opts.id);
+        if (dupLive) {
+          console.warn('[taskBroker] spawn id', opts.id, 'already live — not rotating md-task token');
+        } else {
+          if (taskBroker && !taskBroker.running()) {
+            const deadline = Date.now() + 5000;
+            while (!taskBroker.running() && Date.now() < deadline) { await new Promise((r) => setTimeout(r, 100)); }
+          }
+          if (taskBroker?.running()) {
+            const ttToken = taskBroker.grant(opts.id, agentIdForTask);
+            opts.env = { ...(opts.env ?? {}), MD_TASK_BROKER_URL: taskBroker.url(), MD_TASK_BROKER_TOKEN: ttToken };
+          } else {
+            console.error('[taskBroker] not ready at spawn — god', agentIdForTask, 'has NO md-task access this session');
+          }
+        }
+      }
     } catch (e) {
       // Hive provisioning is best-effort; never block a spawn on it.
       console.error('[hive] ensureAgent failed:', e);
@@ -3706,6 +3779,7 @@ ipcMain.handle('config:changeHome', async (_evt, payload: unknown) => {
   try { stopEphemeralWorkerWatcher(); } catch (e) { console.error('[changeHome] stopWorkerWatcher:', e); }
   try { integrationBroker.stop(); } catch (e) { console.error('[changeHome] broker.stop:', e); }
   try { gitBroker?.stop(); gitBroker = null; } catch (e) { console.error('[changeHome] gitBroker.stop:', e); }
+  try { taskBroker?.stop(); taskBroker = null; } catch (e) { console.error('[changeHome] taskBroker.stop:', e); }
   try { hive.stopRouter(); } catch (e) { console.error('[changeHome] stopRouter:', e); }
   try { hookServer.stop(); } catch (e) { console.error('[changeHome] hookServer.stop:', e); }
   try { stopSlackServer(); } catch (e) { console.error('[changeHome] slack.stop:', e); }
@@ -4235,6 +4309,7 @@ function teardownAndQuit(): void {
   try { stopEphemeralWorkerWatcher(); } catch (e) { console.error('[quit] stopWorkerWatcher:', e); }
   try { integrationBroker.stop(); } catch (e) { console.error('[quit] broker.stop:', e); }
   try { gitBroker?.stop(); } catch (e) { console.error('[quit] gitBroker.stop:', e); }
+  try { taskBroker?.stop(); } catch (e) { console.error('[quit] taskBroker.stop:', e); }
   try { hive.stopRouter(); } catch (e) { console.error('[quit] stopRouter:', e); }
   try { hookServer.stop(); } catch (e) { console.error('[quit] hookServer.stop:', e); }
   try { telemetry.stop(); } catch (e) { console.error('[quit] telemetry.stop:', e); }
@@ -4414,6 +4489,7 @@ ipcMain.handle('app:resetAll', () => {
   try { stopEphemeralWorkerWatcher(); } catch (e) { console.error('[reset] stopWorkerWatcher:', e); }
   try { integrationBroker.stop(); } catch (e) { console.error('[reset] broker.stop:', e); }
   try { gitBroker?.stop(); gitBroker = null; } catch (e) { console.error('[reset] gitBroker.stop:', e); }
+  try { taskBroker?.stop(); taskBroker = null; } catch (e) { console.error('[reset] taskBroker.stop:', e); }
   try { hive.stopRouter(); } catch (e) { console.error('[reset] stopRouter:', e); }
   try { hookServer.stop(); } catch (e) { console.error('[reset] hookServer.stop:', e); }
   try { telemetry.stop(); } catch (e) { console.error('[reset] telemetry.stop:', e); }
@@ -5571,6 +5647,27 @@ function bootstrapHiveServices(): void {
     } else {
       console.error('[gitBroker] failed to start:', r.error);
     }
+  });
+  // The TASK broker — the ONLY path the GOD agent uses to mutate the task ledger
+  // (tasks.json is broker-owned; a direct file edit is denied at the hook boundary).
+  // Every op routes to main's transactional, rev-checked HiveManager primitives.
+  // Bound before the god spawns so its session can be granted a token + MD_TASK_* env.
+  if (!taskBroker) {
+    taskBroker = new TaskBroker({
+      isAuthorizedGodSession,
+      createTask: (input) => hive.createGodTask(input),
+      moveTask: (id, status, opts) => hive.moveTask(id, status, opts),
+      patchTask: (id, patch, opts) => hive.patchTask(id, patch, opts),
+      deleteTask: (id, opts) => hive.deleteTask(id, opts),
+      askHumanQuestion: (id, q, opts) => hive.askHumanQuestion(id, q, opts),
+      getTask: (id) => hive.getTaskStrict(id),
+      listTasks: () => hive.listTasksStrict(),
+      audit: appendTaskBrokerAudit
+    });
+  }
+  void taskBroker.start().then((r) => {
+    if (r.ok) console.log('[taskBroker] listening on', taskBroker?.url());
+    else console.error('[taskBroker] failed to start:', r.error);
   });
   ensureDefaultMissions(); // one-time: seed the built-in hourly ops standup
   syncMissions(); // arm recurring auto-dispatch missions now the router is live

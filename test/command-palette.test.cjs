@@ -72,6 +72,14 @@ test('fuzzyScore: best-alignment, not greedy-earliest (regression)', () => {
   assert.ok(tight > loose, `tight ${tight} should beat loose ${loose}`);
 });
 
+test('fuzzyScore: pathologically long text is bounded, never throws (regression)', () => {
+  // A 10k-char agent name must not overflow the stack or hang the renderer.
+  const t0 = Date.now();
+  assert.equal(fuzzyScore('z', 'a'.repeat(10000)), -1);      // no "z" ⇒ no match
+  assert.ok(fuzzyScore('a', 'a'.repeat(10000)) > 0);          // matches, bounded
+  assert.ok(Date.now() - t0 < 200, 'must complete quickly on huge input');
+});
+
 // ─── classifyPaletteKey (pure shortcut policy) ────────────────────────────────
 
 function keyEv(over = {}) {
