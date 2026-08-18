@@ -126,8 +126,11 @@ test('deleteTask/moveTask guardHumanQuestion: GOD cannot erase/unblock an OPEN q
   assert.equal(mv.ok, false);
   assert.equal(mv.reason, 'open-human-question');
   // The HUMAN path (no guard) can still act — resolve the question, then GOD may move.
-  const list0 = hive.tasks().tasks[0];
-  hive.resolveHumanQuestion('T1', { kind: 'answer', qaId: 'q1', a: 'yes', expectRev: list0.rev ?? 0 });
+  // resolveHumanQuestion(taskId, target, action): target locates the entry (qaId or
+  // {q,askedAt}); action is {kind:'answer',answer} | {kind:'dismiss'}. The human path
+  // is a SEMANTIC CAS (only resolves OPEN entries), so it takes no expectRev.
+  const res = hive.resolveHumanQuestion('T1', { qaId: 'q1' }, { kind: 'answer', answer: 'yes' });
+  assert.equal(res.ok, true, 'human answers the open question');
   const list1 = hive.tasks().tasks[0];
   const mv2 = hive.moveTask('T1', 'doing', { expectRev: list1.rev ?? 0, guardHumanQuestion: true });
   assert.equal(mv2.ok, true, 'once the human answered, GOD may proceed');

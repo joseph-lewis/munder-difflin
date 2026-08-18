@@ -2421,7 +2421,16 @@ export class HiveManager {
     taskId: string,
     target: { qaId?: string; q?: string; askedAt?: string },
     action: { kind: 'answer'; answer: string } | { kind: 'dismiss' }
-  ): { ok: true; task: HiveTask; entry: HumanQA } | { ok: false; reason: 'missing' | 'no-question' | 'ambiguous' | 'already-resolved' } {
+  ): { ok: true; task: HiveTask; entry: HumanQA } | { ok: false; reason: 'missing' | 'no-question' | 'ambiguous' | 'already-resolved' | 'invalid-action' } {
+    // Fail closed on a malformed action rather than throwing a raw TypeError deep
+    // in the write path (the IPC handler already validates, but a direct internal
+    // caller must not be able to crash the ledger).
+    if (!action || (action.kind !== 'answer' && action.kind !== 'dismiss')) {
+      return { ok: false, reason: 'invalid-action' };
+    }
+    if (action.kind === 'answer' && (typeof action.answer !== 'string' || !action.answer.trim())) {
+      return { ok: false, reason: 'invalid-action' };
+    }
     const tasks = this.readTaskListStrict();
     const i = tasks.findIndex((t) => t.id === taskId);
     if (i < 0) return { ok: false, reason: 'missing' };
