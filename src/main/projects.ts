@@ -19,6 +19,55 @@ const REVIEW_POLICIES = ['off', 'smart', 'every', 'risky-only'] as const;
 const TOOL_NAME_RE = /^[A-Za-z0-9_-]{1,40}$/;
 const MAX_APPROVAL_TOOLS = 40;
 
+/** Verification-command bounds. The command is a single string handed to an
+ *  explicit shell (never interpolated with task data); we still reject control
+ *  chars (so a config file can't smuggle a NUL/newline-driven surprise) and cap
+ *  length. Multi-line commands are disallowed — use a script file the command
+ *  invokes if you need one. */
+export const MAX_VERIFY_COMMAND_LEN = 2000;
+export const VERIFY_TIMEOUT_MIN_MS = 1_000;      // 1s floor
+export const VERIFY_TIMEOUT_MAX_MS = 1_800_000;  // 30min ceiling
+export const VERIFY_DEFAULT_TIMEOUT_MS = 120_000; // 2min default
+
+/**
+ * Validate + normalize a project verification command. Trims; rejects C0 control
+ * characters (incl. newlines, tab, NUL) and DEL; caps length. Empty/whitespace ⇒
+ * `undefined` (treated as "no verification", never an empty-string command).
+ * Exported for direct unit testing.
+ */
+export function sanitizeVerifyCommand(
+  input: unknown
+): { ok: true; value: string | undefined } | { ok: false; error: string } {
+  if (input === undefined || input === null) return { ok: true, value: undefined };
+  if (typeof input !== 'string') return { ok: false, error: 'verifyCommand must be a string' };
+  const t = input.trim();
+  if (!t) return { ok: true, value: undefined };
+  // Reject C0 controls (0x00–0x1F, incl. \n\r\t), and DEL (0x7F). No multi-line.
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001F\u007F]/.test(t)) return { ok: false, error: 'verifyCommand must not contain control characters or newlines' };
+  if (t.length > MAX_VERIFY_COMMAND_LEN) return { ok: false, error: `verifyCommand must be <= ${MAX_VERIFY_COMMAND_LEN} chars` };
+  return { ok: true, value: t };
+}
+
+/** Clamp a verify timeout to the allowed range; undefined/invalid ⇒ default. */
+export function sanitizeVerifyTimeout(
+  input: unknown
+): { ok: true; value: number | undefined } | { ok: false; error: string } {
+  if (input === undefined || input === null) return { ok: true, value: undefined };
+  if (typeof input !== 'number' || !Number.isFinite(input)) return { ok: false, error: 'verifyTimeoutMs must be a number' };
+  const n = Math.round(input);
+  if (n < VERIFY_TIMEOUT_MIN_MS || n > VERIFY_TIMEOUT_MAX_MS) {
+    return { ok: false, error: `verifyTimeoutMs must be between ${VERIFY_TIMEOUT_MIN_MS} and ${VERIFY_TIMEOUT_MAX_MS}` };
+  }
+  return { ok: true, value: n };
+}
+
+/** The effective verify timeout for a project (default when unset). */
+export function effectiveVerifyTimeout(ms: number | undefined): number {
+  if (typeof ms !== 'number' || !Number.isFinite(ms)) return VERIFY_DEFAULT_TIMEOUT_MS;
+  return Math.min(VERIFY_TIMEOUT_MAX_MS, Math.max(VERIFY_TIMEOUT_MIN_MS, Math.round(ms)));
+}
+
 /**
  * Validate + normalize a tool-approval list (used for Project.approvalTools AND
  * the global HarnessConfig.approvalTools). Trims, drops blanks, dedups, rejects
@@ -64,6 +113,29 @@ export function coerceToolList(input: unknown): string[] {
     seen.add(t);
     out.push(t);
     if (out.length >= MAX_APPROVAL_TOOLS) break;
+  }
+  return out;
+}
+
+/**
+ * Fields on HarnessConfig that carry INTENTIONAL code-execution / privilege and must
+ * therefore NEVER be written through the generic bulk `config:update` IPC — only via
+ * their own trusted-window, natively-confirmed handlers.
+ *   - `projects`: each project's `verifyCommand` runs a shell command on task
+ *     completion. It's edited only through `projects:upsert` (trusted-window + a
+ *     native confirm to arm a command). A projects[] blob arriving on the bulk path
+ *     would also skip validateProject's sanitizers.
+ * Returns a SHALLOW copy of `patch` with those keys removed (input untouched). */
+export const PRIVILEGED_CONFIG_KEYS = ['projects'] as const;
+export function stripPrivilegedConfigFields<T extends Record<string, unknown>>(patch: T): T {
+  if (!patch || typeof patch !== 'object') return patch;
+  let out = patch;
+  for (const k of PRIVILEGED_CONFIG_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(out, k)) {
+      const clone: Record<string, unknown> = { ...out };
+      delete clone[k];
+      out = clone as T;
+    }
   }
   return out;
 }
@@ -142,6 +214,17 @@ export function validateProject(input: unknown): { ok: true; value: Project } | 
     const t = sanitizeToolList(r.approvalTools, 'approvalTools');
     if (!t.ok) return { ok: false, error: t.error };
     value.approvalTools = t.value;
+  }
+  // Verification bookend command + timeout (must survive an edit — upsert REPLACES).
+  if (r.verifyCommand !== undefined) {
+    const v = sanitizeVerifyCommand(r.verifyCommand);
+    if (!v.ok) return { ok: false, error: v.error };
+    if (v.value !== undefined) value.verifyCommand = v.value; // omit when empty (no gate)
+  }
+  if (r.verifyTimeoutMs !== undefined) {
+    const v = sanitizeVerifyTimeout(r.verifyTimeoutMs);
+    if (!v.ok) return { ok: false, error: v.error };
+    if (v.value !== undefined) value.verifyTimeoutMs = v.value;
   }
   return { ok: true, value };
 }

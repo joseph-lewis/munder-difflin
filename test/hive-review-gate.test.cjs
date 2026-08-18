@@ -215,3 +215,156 @@ test('a NEW head after a pass mints a fresh attempt (re-review)', async (t) => {
   assert.equal(hive.tasks().tasks[0].review.state, 'awaiting');
   assert.equal(isAcceptedDone(hive.tasks().tasks[0]), false, 'a changed head needs a fresh pass');
 });
+
+// ─── recordVerificationResult (the deterministic bookend) ──────────────────────
+
+/** Drive a card to state:'awaiting' with a pinned head so verification can record. */
+function toAwaiting(hive, id = 'T1', head = 'h1') {
+  hive.writeTasks([doneCard(id)]);
+  const { attemptId } = hive.openReview(id, { headSha: head });
+  return attemptId;
+}
+
+test('recordVerificationResult: pass keeps awaiting + caches the green result', async (t) => {
+  const { hive } = await floor(t);
+  const attemptId = toAwaiting(hive);
+  const res = hive.recordVerificationResult('T1', attemptId, {
+    outcome: 'tests-green+clean', reason: 'verified', disposition: 'pass', headSha: 'h1', commandHash: 'cmd'
+  }, { maxRounds: 1 });
+  assert.equal(res.disposition, 'verified');
+  const card = hive.tasks().tasks[0];
+  assert.equal(card.review.state, 'awaiting', 'reviewer stage still proceeds');
+  assert.equal(card.review.verification.outcome, 'tests-green+clean');
+  assert.equal(card.review.verification.commandHash, 'cmd');
+});
+
+test('recordVerificationResult: work-defect reopens within budget (fix round burned)', async (t) => {
+  const { hive } = await floor(t);
+  const attemptId = toAwaiting(hive);
+  const res = hive.recordVerificationResult('T1', attemptId, {
+    outcome: 'tests-fail', reason: 'verify_exit_1', disposition: 'work-defect', headSha: 'h1'
+  }, { maxRounds: 1 });
+  assert.equal(res.disposition, 'reopened');
+  const card = hive.tasks().tasks[0];
+  assert.equal(card.status, 'doing');
+  assert.equal(card.review.fixRounds, 1);
+});
+
+test('recordVerificationResult: infra parks blocked, no fix round burned', async (t) => {
+  const { hive } = await floor(t);
+  const attemptId = toAwaiting(hive);
+  const res = hive.recordVerificationResult('T1', attemptId, {
+    outcome: 'infra-error', reason: 'verify_timeout', disposition: 'infra', headSha: 'h1'
+  }, { maxRounds: 1 });
+  assert.equal(res.disposition, 'blocked-infra');
+  const card = hive.tasks().tasks[0];
+  assert.equal(card.status, 'blocked');
+  assert.equal(card.review.fixRounds ?? 0, 0, 'infra never burns a fix round');
+  assert.equal(card.review.infraAttempts, 1);
+});
+
+test('recordVerificationResult: a stale attempt is dropped', async (t) => {
+  const { hive } = await floor(t);
+  toAwaiting(hive);
+  const res = hive.recordVerificationResult('T1', 'WRONG-ATTEMPT', {
+    outcome: 'tests-green+clean', reason: 'verified', disposition: 'pass', headSha: 'h1'
+  }, { maxRounds: 1 });
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, 'stale');
+});
+
+// ─── finalizeVerifiedPass (reviewer-PASS acceptance re-check, review P1) ────────
+
+/** Drive to a PENDING reviewer with a cached green verification for head h1/cmdX. */
+function toPendingWithGreen(hive, { head = 'h1', cmd = 'cmdX' } = {}) {
+  hive.writeTasks([doneCard('T1')]);
+  const { attemptId } = hive.openReview('T1', { headSha: head });
+  hive.recordVerificationResult('T1', attemptId, {
+    outcome: 'tests-green+clean', reason: 'verified', disposition: 'pass', headSha: head, commandHash: cmd
+  }, { maxRounds: 1 });
+  hive.markReviewPending('T1', attemptId, 'oscar-1', 'req-1');
+  return attemptId;
+}
+
+test('finalizeVerifiedPass: clean re-check accepts the reviewer PASS', async (t) => {
+  const { hive } = await floor(t);
+  const attemptId = toPendingWithGreen(hive);
+  const res = hive.finalizeVerifiedPass('T1',
+    { attemptId, requestMessageId: 'req-1', reviewerId: 'oscar-1', expectedHead: 'h1', expectedCommandHash: 'cmdX' },
+    { kind: 'clean', headSha: 'h1' }, { maxRounds: 1 });
+  assert.equal(res.disposition, 'pass');
+  assert.equal(isAcceptedDone(hive.tasks().tasks[0]), true);
+});
+
+test('finalizeVerifiedPass: a DIRTY re-check reopens (does not accept) + keeps green cache', async (t) => {
+  const { hive } = await floor(t);
+  const attemptId = toPendingWithGreen(hive);
+  const res = hive.finalizeVerifiedPass('T1',
+    { attemptId, requestMessageId: 'req-1', reviewerId: 'oscar-1', expectedHead: 'h1', expectedCommandHash: 'cmdX' },
+    { kind: 'dirty', headSha: 'h1', reason: 'dirty_after_verify' }, { maxRounds: 1 });
+  assert.equal(res.disposition, 'reopened');
+  const card = hive.tasks().tasks[0];
+  assert.equal(card.status, 'doing');
+  assert.equal(card.review.classification, 'dirty-worktree');
+  assert.equal(card.review.verification.outcome, 'tests-green+clean', 'original green suite result preserved');
+  assert.equal(card.review.verification.acceptanceCheck.outcome, 'dirty', 'the later dirt is recorded separately');
+});
+
+test('finalizeVerifiedPass: an INFRA re-check parks blocked-infra, no fix round', async (t) => {
+  const { hive } = await floor(t);
+  const attemptId = toPendingWithGreen(hive);
+  const res = hive.finalizeVerifiedPass('T1',
+    { attemptId, requestMessageId: 'req-1', reviewerId: 'oscar-1', expectedHead: 'h1', expectedCommandHash: 'cmdX' },
+    { kind: 'infra', reason: 'status_unreadable' }, { maxRounds: 1 });
+  assert.equal(res.disposition, 'blocked-infra');
+  const card = hive.tasks().tasks[0];
+  assert.equal(card.status, 'blocked');
+  assert.equal(card.review.classification, 'verify_recheck_infra');
+  assert.equal(card.review.fixRounds ?? 0, 0);
+});
+
+test('finalizeVerifiedPass: refuses when the green verification is for a different command', async (t) => {
+  const { hive } = await floor(t);
+  const attemptId = toPendingWithGreen(hive, { cmd: 'OLD-CMD' });
+  const res = hive.finalizeVerifiedPass('T1',
+    { attemptId, requestMessageId: 'req-1', reviewerId: 'oscar-1', expectedHead: 'h1', expectedCommandHash: 'NEW-CMD' },
+    { kind: 'clean', headSha: 'h1' }, { maxRounds: 1 });
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, 'no-green-verification', 'a changed command invalidates the cached green');
+});
+
+test('finalizeVerifiedPass: refuses a stale request (wrong requestMessageId)', async (t) => {
+  const { hive } = await floor(t);
+  const attemptId = toPendingWithGreen(hive);
+  const res = hive.finalizeVerifiedPass('T1',
+    { attemptId, requestMessageId: 'OLD', reviewerId: 'oscar-1', expectedHead: 'h1', expectedCommandHash: 'cmdX' },
+    { kind: 'clean', headSha: 'h1' }, { maxRounds: 1 });
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, 'stale');
+});
+
+test('finalizeVerifiedPass: refuses when a HEAD drift is observed during the probe', async (t) => {
+  const { hive } = await floor(t);
+  const attemptId = toPendingWithGreen(hive);
+  const res = hive.finalizeVerifiedPass('T1',
+    { attemptId, requestMessageId: 'req-1', reviewerId: 'oscar-1', expectedHead: 'h1', expectedCommandHash: 'cmdX' },
+    { kind: 'clean', headSha: 'DRIFTED' }, { maxRounds: 1 });
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, 'stale');
+});
+
+test('finalizeVerifiedPass: refuses when there is no review record (missing)', async (t) => {
+  const { hive } = await floor(t);
+  hive.writeTasks([doneCard('T1')]);
+  const res = hive.finalizeVerifiedPass('T1', { attemptId: 'x' }, { kind: 'clean' }, { maxRounds: 1 });
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, 'missing');
+});
+
+test('finalizeVerifiedPass: refuses when the review exists but is not pending (awaiting)', async (t) => {
+  const { hive } = await floor(t);
+  const attemptId = toAwaiting(hive); // opens review in 'awaiting', never marked pending
+  const res = hive.finalizeVerifiedPass('T1', { attemptId }, { kind: 'clean', headSha: 'h1' }, { maxRounds: 1 });
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, 'not-pending');
+});

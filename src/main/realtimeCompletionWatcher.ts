@@ -47,6 +47,12 @@ export interface TaskCard {
   assignee?: string | null;
   owner?: string | null;
   title?: string;
+  /** Project the card belongs to. Used with an injected `isProjectGated` predicate to
+   *  close the PRE-STAMP window: a card whose project gates completion (review OR a
+   *  verifyCommand) is NOT accepted the instant it flips `done` — only once the gate
+   *  controller stamps a review record. Without this, a bare `done` on a gated project
+   *  would announce "finished" in the ~seconds before verification/review runs. */
+  projectId?: string;
   /** Review-gate passthrough (main-owned). When a card is done but its review is
    *  still required and not passed/skipped, it is NOT an accepted completion — the
    *  voice notifier must not announce "finished" until the reviewer clears it. */
@@ -69,6 +75,11 @@ export interface InboxMessage {
 export interface CompletionContext {
   tasks: TaskCard[];
   inbox: InboxMessage[];
+  /** Whether a project GATES completion (active review OR a configured verifyCommand).
+   *  Optional (defaults to "not gated" → legacy behaviour). When it returns true for a
+   *  card's project, a bare `done` with NO stamped review record is treated as PENDING,
+   *  not accepted, closing the pre-stamp race for verify-only and review projects alike. */
+  isProjectGated?: (projectId: string | undefined) => boolean;
 }
 
 /** Outcome of the pure detection predicate. */
@@ -114,6 +125,9 @@ export interface CompletionWatcherDeps {
   readTasks: () => TaskCard[];
   /** Current dispatcher-inbox messages (where assignee replies land). Called each poll. */
   readInbox: () => InboxMessage[];
+  /** Whether a project gates completion (active review OR a configured verifyCommand).
+   *  Injected from index.ts (mirrors isGatedTask). Optional → legacy "never gated". */
+  isProjectGated?: (projectId: string | undefined) => boolean;
   /** Clock — injectable for tests. Defaults to Date.now. */
   now?: () => number;
   /** Poll cadence in ms. Default 4000. */
@@ -155,12 +169,22 @@ function isDoneStatus(status: string | undefined): boolean {
 
 /** Accepted-completion for the VOICE notifier: a card is "finished" only when it
  *  is done AND (ungated OR its review passed/was skipped). Mirrors main's
- *  isAcceptedDone but over the minimal TaskCard shape (kept fs-/import-free). */
-function isAcceptedDoneCard(card: TaskCard): boolean {
+ *  isAcceptedDone but over the minimal TaskCard shape (kept fs-/import-free).
+ *
+ *  Pre-stamp race: on a gated project a card can be `done` with NO review record yet
+ *  (the gate controller stamps it a moment later). `isProjectGated` lets us treat that
+ *  window as PENDING — so we don't announce "finished" before verification/review runs.
+ *  A stamped record (required) still decides via its state; an explicitly not-required
+ *  record means the gate ran and waived, which is accepted. */
+function isAcceptedDoneCard(card: TaskCard, isProjectGated?: CompletionContext['isProjectGated']): boolean {
   if (!isDoneStatus(card.status)) return false;
   const r = card.review;
-  if (!r || !r.required) return true;
-  return r.state === 'pass' || r.state === 'skipped';
+  if (r && r.required) return r.state === 'pass' || r.state === 'skipped';
+  if (r) return true; // an explicit non-required record = gate ran and waived → accepted
+  // No review record. If the project gates completion, a bare `done` is not yet
+  // accepted (pre-stamp window). Otherwise (ungated / no projectId) it's accepted.
+  if (isProjectGated?.(card.projectId)) return false;
+  return true;
 }
 
 /** Parse an ISO timestamp to epoch-ms; returns null if absent/unparseable. */
@@ -203,21 +227,27 @@ export function detectCompletion(pending: PendingDispatch, ctx: CompletionContex
   //     card pending review is not yet finished from the human's perspective).
   if (pending.taskId) {
     const card = ctx.tasks.find((t) => t.id === pending.taskId);
-    if (card && isAcceptedDoneCard(card)) {
+    if (card && isAcceptedDoneCard(card, ctx.isProjectGated)) {
       return { done: true, via: 'card-done', at: pending.dispatchedAt, summary: summarize(pending, 'card-done') };
     }
   }
 
-  // GATE GUARD: if this dispatch is tied to a card whose review gate is still open
-  // (required + not pass/skipped), an assignee "I'm done" reply is PREMATURE — the
-  // work isn't accepted until the reviewer clears it. Suppress the inbox-reply signal
-  // so the voice layer doesn't announce "finished" before acceptance. (A dispatch with
-  // NO card — pure voice task — has no gate and still completes on the reply.)
+  // GATE GUARD: if this dispatch is tied to a card whose completion gate is still open,
+  // an assignee "I'm done" reply is PREMATURE — the work isn't accepted until the gate
+  // clears. Suppress the inbox-reply signal so the voice layer doesn't announce
+  // "finished" before acceptance. Two open-gate cases:
+  //   (i)  a stamped review record that's required + not pass/skipped, OR
+  //   (ii) NO review record yet on a card whose project gates completion (pre-stamp
+  //        window — verifyCommand or reviewers configured).
+  // (A dispatch with NO card — pure voice task — has no gate and still completes.)
   if (pending.taskId) {
     const card = ctx.tasks.find((t) => t.id === pending.taskId);
-    const gatedPending = !!card && !!card.review?.required
-      && card.review.state !== 'pass' && card.review.state !== 'skipped';
-    if (gatedPending) return { done: false };
+    if (card) {
+      const r = card.review;
+      const stampedOpen = !!r?.required && r.state !== 'pass' && r.state !== 'skipped';
+      const preStampGated = !r && !!ctx.isProjectGated?.(card.projectId);
+      if (stampedOpen || preStampGated) return { done: false };
+    }
   }
 
   // (b) The assignee sent a done-msg back. Prefer an explicit in_reply_to; otherwise accept
@@ -389,7 +419,16 @@ export class RealtimeCompletionWatcher {
   // --- internals ---
 
   private snapshot(): CompletionContext {
-    return { tasks: safeRead(this.deps.readTasks), inbox: safeRead(this.deps.readInbox) };
+    return {
+      tasks: safeRead(this.deps.readTasks),
+      inbox: safeRead(this.deps.readInbox),
+      // Pass the gate predicate through, wrapped so a throwing config read can never
+      // crash the poll — a failure defaults to "not gated" (fail toward announcing,
+      // matching legacy behaviour; the stamped-record path still guards afterwards).
+      isProjectGated: this.deps.isProjectGated
+        ? (pid) => { try { return !!this.deps.isProjectGated!(pid); } catch { return false; } }
+        : undefined
+    };
   }
 
   private checkOne(record: PendingDispatch): RealtimeCompletion | null {

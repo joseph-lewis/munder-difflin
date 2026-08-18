@@ -168,13 +168,46 @@ export interface TaskReview {
   /** Why a card is blocked/skipped, for the UI + audit: 'budget_exhausted' |
    *  'reviewer_unavailable' | 'diff_error' | 'trivial' | 'stale_head' | … */
   classification?: string;
-  /** Worker fix rounds consumed (a substantive FAIL within budget = one round). */
+  /** Worker fix rounds consumed (a substantive FAIL within budget = one round).
+   *  SHARED across the verification bookend AND the LLM reviewer — a test failure
+   *  and a reviewer FAIL both draw from the same repair budget so total churn is
+   *  capped (Codex plan review). */
   fixRounds: number;
-  /** Infra/protocol retries (blank verdict, reviewer offline, diff error) — these
-   *  do NOT count against fixRounds (never charge the worker for infra). */
+  /** Infra/protocol retries (blank verdict, reviewer offline, diff error, a verify
+   *  runner that couldn't execute) — these do NOT count against fixRounds (never
+   *  charge the worker for infra). */
   infraAttempts: number;
   requestedAt?: number;
   completedAt?: number;
+  /** VERIFICATION BOOKEND result (deterministic tests + clean-worktree gate that
+   *  runs BEFORE the LLM reviewer). Absent ⇒ verification not configured/not yet
+   *  run. Cached by (headSha, commandHash): a reviewer timeout / app restart must
+   *  not rerun an expensive suite while HEAD + command are unchanged; a repair
+   *  commit (new headSha) invalidates it. */
+  verification?: {
+    outcome: 'tests-green+clean' | 'tests-fail' | 'dirty-worktree' | 'no-test-command' | 'infra-error';
+    reason: string;
+    /** The head this verification result was measured at (drift ⇒ stale ⇒ re-run). */
+    headSha?: string;
+    /** SHA-256 (hex, truncated) of the exact verify command (change ⇒ re-run). */
+    commandHash?: string;
+    exitCode?: number;
+    durationMs?: number;
+    /** Bounded, secret-redacted output tail for the UI/relay (never full logs). */
+    outputTail?: string;
+    outputTruncated?: boolean;
+    at?: number;
+    /** A LATER, execution-free worktree probe done at reviewer-PASS acceptance time
+     *  (finalizeVerifiedPass). Records if the tree became dirty (or unreadable) while
+     *  the reviewer was deliberating, WITHOUT overwriting the original green suite
+     *  result (so the suite stays cacheable). */
+    acceptanceCheck?: {
+      outcome: 'clean' | 'dirty' | 'infra';
+      reason: string;
+      headSha?: string;
+      at: number;
+    };
+  };
 }
 
 export interface HiveTask {
@@ -2612,7 +2645,11 @@ export class HiveManager {
       infraAttempts: carryInfra + (reDispatch ? 1 : 0),
       requestedAt: prev?.requestedAt,
       // carry forward reviewer/findings history only within the same head
-      reviewerId: sameHead ? prev?.reviewerId : undefined
+      reviewerId: sameHead ? prev?.reviewerId : undefined,
+      // Preserve a verification result ONLY within the SAME head (cache: a reviewer
+      // redispatch / observer restart must not rerun tests). A head change (repair
+      // commit) drops it so verification re-runs against the new tree.
+      verification: sameHead ? prev?.verification : undefined
     };
     tasks[i] = { ...cur, review, rev: (cur.rev ?? 0) + 1 };
     this.writeTasks(tasks);
@@ -2723,6 +2760,103 @@ export class HiveManager {
     return { ok: true, disposition: 'blocked' };
   }
 
+  /**
+   * FINALIZE a reviewer PASS on a BOTH-GATES project, binding acceptance to a fresh
+   * worktree-clean re-check (Codex review P1). A worker can dirty the tree AFTER
+   * verification passed but BEFORE the reviewer's PASS lands — that dirt does not move
+   * HEAD, so the controller's head guard can't see it. This runs inside ONE Hive
+   * transaction and, before applying the reviewer PASS, requires ALL of:
+   *   - status 'done', review.state 'pending' (the reviewer is mid-verdict);
+   *   - exact attemptId + requestMessageId + reviewerId (replay/stale defence);
+   *   - exact pinned headSha (no drift since the reviewer judged);
+   *   - a cached verification that is 'tests-green+clean' for THIS head + command hash.
+   * Then it applies the caller's async clean-probe result:
+   *   - clean (+ headSha still equal) → accept the reviewer PASS ('pass').
+   *   - dirty                         → reopen as a dirty-worktree work-defect within
+   *                                     the shared budget ('reopened'|'blocked').
+   *   - infra                         → park blocked, NO fix round ('blocked-infra').
+   * The original green verification record is PRESERVED (a later dirty probe is stored
+   * separately as acceptanceCheck) so the suite result stays cacheable.
+   */
+  finalizeVerifiedPass(
+    taskId: string,
+    binding: {
+      attemptId?: string; requestMessageId?: string; reviewerId?: string;
+      expectedHead?: string; expectedCommandHash?: string; verdict?: string;
+    },
+    check:
+      | { kind: 'clean'; headSha?: string | null }
+      | { kind: 'dirty'; headSha?: string | null; reason: string }
+      | { kind: 'infra'; reason: string },
+    opts: { maxRounds: number }
+  ): { ok: true; disposition: 'pass' | 'reopened' | 'blocked' | 'blocked-infra' }
+   | { ok: false; reason: 'missing' | 'not-pending' | 'stale' | 'no-green-verification' } {
+    const tasks = this.readTaskListStrict();
+    const i = tasks.findIndex((t) => t.id === taskId);
+    if (i < 0) return { ok: false, reason: 'missing' };
+    const cur = tasks[i];
+    const r = cur.review;
+    if (!r) return { ok: false, reason: 'missing' };
+    if (cur.status !== 'done' || r.state !== 'pending') return { ok: false, reason: 'not-pending' };
+    // Replay/stale defence — the reviewer PASS this finalizes must be the CURRENT one.
+    if (binding.attemptId && r.attemptId && binding.attemptId !== r.attemptId) return { ok: false, reason: 'stale' };
+    if (binding.requestMessageId && r.requestMessageId && binding.requestMessageId !== r.requestMessageId) return { ok: false, reason: 'stale' };
+    if (binding.reviewerId && r.reviewerId && binding.reviewerId !== r.reviewerId) return { ok: false, reason: 'stale' };
+    if (binding.expectedHead && r.headSha && binding.expectedHead !== r.headSha) return { ok: false, reason: 'stale' };
+    // The green verification must still be the one we probed against (head + command).
+    const v = r.verification;
+    const greenForThisHeadAndCommand = !!v && v.outcome === 'tests-green+clean'
+      && (!binding.expectedHead || v.headSha === binding.expectedHead)
+      && (!binding.expectedCommandHash || v.commandHash === binding.expectedCommandHash);
+    if (!greenForThisHeadAndCommand) return { ok: false, reason: 'no-green-verification' };
+    // A HEAD drift observed DURING the probe ⇒ not the tree we verified — discard.
+    if ((check.kind === 'clean' || check.kind === 'dirty') && check.headSha && r.headSha && check.headSha !== r.headSha) {
+      return { ok: false, reason: 'stale' };
+    }
+
+    const now = Date.now();
+    if (check.kind === 'clean') {
+      const review: TaskReview = { ...r, state: 'pass', verdict: binding.verdict, completedAt: now };
+      tasks[i] = { ...cur, review, rev: (cur.rev ?? 0) + 1 };
+      this.writeTasks(tasks);
+      this.appendLog({ kind: 'review_pass', taskId, reviewerId: r.reviewerId ?? '', afterRecheck: true });
+      return { ok: true, disposition: 'pass' };
+    }
+    if (check.kind === 'infra') {
+      const review: TaskReview = {
+        ...r, state: 'blocked', classification: 'verify_recheck_infra',
+        infraAttempts: (r.infraAttempts ?? 0) + 1,
+        verification: v ? { ...v, acceptanceCheck: { outcome: 'infra', reason: check.reason, at: now } } : v,
+        completedAt: now
+      };
+      tasks[i] = { ...cur, status: 'blocked', review, rev: (cur.rev ?? 0) + 1 };
+      this.writeTasks(tasks);
+      this.appendLog({ kind: 'review_recheck_infra', taskId, reason: check.reason });
+      return { ok: true, disposition: 'blocked-infra' };
+    }
+    // dirty — reopen within the shared repair budget, else park blocked.
+    const acceptanceCheck = { outcome: 'dirty' as const, reason: check.reason, headSha: check.headSha ?? undefined, at: now };
+    const roundsUsed = (r.fixRounds ?? 0) + 1;
+    if (roundsUsed <= Math.max(0, opts.maxRounds)) {
+      const review: TaskReview = {
+        ...r, state: 'fail', classification: 'dirty-worktree', fixRounds: roundsUsed,
+        verification: v ? { ...v, acceptanceCheck } : v, completedAt: now
+      };
+      tasks[i] = { ...cur, status: 'doing', review, rev: (cur.rev ?? 0) + 1 };
+      this.writeTasks(tasks);
+      this.appendLog({ kind: 'review_recheck_dirty_reopen', taskId, round: roundsUsed });
+      return { ok: true, disposition: 'reopened' };
+    }
+    const review: TaskReview = {
+      ...r, state: 'blocked', classification: 'budget_exhausted', fixRounds: roundsUsed,
+      verification: v ? { ...v, acceptanceCheck } : v, completedAt: now
+    };
+    tasks[i] = { ...cur, status: 'blocked', review, rev: (cur.rev ?? 0) + 1 };
+    this.writeTasks(tasks);
+    this.appendLog({ kind: 'review_recheck_dirty_blocked', taskId, round: roundsUsed });
+    return { ok: true, disposition: 'blocked' };
+  }
+
   /** Park a card as blocked for a review INFRA reason (no eligible reviewer, diff
    *  error) — distinct from a substantive FAIL: it does NOT consume a fix round.
    *  Caller escalates one hop. Bumps infraAttempts for observability. */
@@ -2737,6 +2871,97 @@ export class HiveManager {
     this.writeTasks(tasks);
     this.appendLog({ kind: 'review_infra_block', taskId, classification });
     return { ok: true };
+  }
+
+  /**
+   * Record a VERIFICATION-BOOKEND result on a done card. Runs BEFORE the LLM
+   * reviewer. Transactional + attempt-guarded (a result for a superseded attempt
+   * is dropped). Dispositions:
+   *   - 'pass' (tests-green+clean) or 'no-command' → persist verification, keep
+   *     review.state 'awaiting' so the reviewer stage proceeds. Returns 'verified'.
+   *   - work-defect (tests-fail / dirty-worktree) → within the SHARED repair
+   *     budget, reopen to 'doing' (fixRounds++) so the assignee fixes it; at/over
+   *     budget park 'blocked' (classification='budget_exhausted'). Returns
+   *     'reopened' | 'blocked'.
+   *   - infra (could not run/measure) → park 'blocked' (infraAttempts++, NO fix
+   *     round burned), like blockReviewInfra. Returns 'blocked-infra'.
+   * The verification sub-record is stored in ALL cases (for caching + the UI).
+   */
+  recordVerificationResult(
+    taskId: string,
+    attemptId: string,
+    result: {
+      outcome: 'tests-green+clean' | 'tests-fail' | 'dirty-worktree' | 'no-test-command' | 'infra-error';
+      reason: string;
+      disposition: 'pass' | 'work-defect' | 'infra';
+      headSha?: string;
+      commandHash?: string;
+      exitCode?: number;
+      durationMs?: number;
+      outputTail?: string;
+      outputTruncated?: boolean;
+    },
+    opts: { maxRounds: number }
+  ): { ok: true; disposition: 'verified' | 'reopened' | 'blocked' | 'blocked-infra' } | { ok: false; reason: 'missing' | 'stale' | 'not-awaiting' } {
+    const tasks = this.readTaskListStrict();
+    const i = tasks.findIndex((t) => t.id === taskId);
+    if (i < 0) return { ok: false, reason: 'missing' };
+    const cur = tasks[i];
+    const r = cur.review;
+    if (!r) return { ok: false, reason: 'missing' };
+    // Verification runs while the card is still queued for review (state 'awaiting').
+    // A result arriving after the reviewer already moved the card on is stale.
+    if (r.state !== 'awaiting') return { ok: false, reason: 'not-awaiting' };
+    if (attemptId && r.attemptId && attemptId !== r.attemptId) return { ok: false, reason: 'stale' };
+
+    const now = Date.now();
+    const verification: NonNullable<TaskReview['verification']> = {
+      outcome: result.outcome,
+      reason: result.reason,
+      headSha: result.headSha,
+      commandHash: result.commandHash,
+      exitCode: result.exitCode,
+      durationMs: result.durationMs,
+      outputTail: result.outputTail,
+      outputTruncated: result.outputTruncated,
+      at: now
+    };
+
+    if (result.disposition === 'pass') {
+      // Verified (or no command): keep 'awaiting' so the reviewer stage proceeds.
+      const review: TaskReview = { ...r, verification };
+      tasks[i] = { ...cur, review, rev: (cur.rev ?? 0) + 1 };
+      this.writeTasks(tasks);
+      this.appendLog({ kind: 'review_verify_pass', taskId, outcome: result.outcome });
+      return { ok: true, disposition: 'verified' };
+    }
+
+    if (result.disposition === 'infra') {
+      // Could not run/measure faithfully — park, do NOT burn a fix round.
+      const review: TaskReview = {
+        ...r, state: 'blocked', classification: `verify_${result.outcome}`,
+        infraAttempts: (r.infraAttempts ?? 0) + 1, verification, completedAt: now
+      };
+      tasks[i] = { ...cur, status: 'blocked', review, rev: (cur.rev ?? 0) + 1 };
+      this.writeTasks(tasks);
+      this.appendLog({ kind: 'review_verify_infra', taskId, reason: result.reason });
+      return { ok: true, disposition: 'blocked-infra' };
+    }
+
+    // work-defect: reopen within the SHARED repair budget, else park blocked.
+    const roundsUsed = (r.fixRounds ?? 0) + 1;
+    if (roundsUsed <= Math.max(0, opts.maxRounds)) {
+      const review: TaskReview = { ...r, state: 'fail', classification: result.outcome, fixRounds: roundsUsed, verification, completedAt: now };
+      tasks[i] = { ...cur, status: 'doing', review, rev: (cur.rev ?? 0) + 1 };
+      this.writeTasks(tasks);
+      this.appendLog({ kind: 'review_verify_reopen', taskId, outcome: result.outcome, round: roundsUsed });
+      return { ok: true, disposition: 'reopened' };
+    }
+    const review: TaskReview = { ...r, state: 'blocked', classification: 'budget_exhausted', fixRounds: roundsUsed, verification, completedAt: now };
+    tasks[i] = { ...cur, status: 'blocked', review, rev: (cur.rev ?? 0) + 1 };
+    this.writeTasks(tasks);
+    this.appendLog({ kind: 'review_verify_blocked', taskId, outcome: result.outcome, round: roundsUsed });
+    return { ok: true, disposition: 'blocked' };
   }
 
   memory(id: string): string {

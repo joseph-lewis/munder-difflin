@@ -14,7 +14,7 @@ import { applyAgentCredGuard } from './agentEnvGuard';
 import { GitContextRegistry, agentBranchName } from './gitContext';
 import { GitBroker } from './gitBroker';
 import { TaskBroker } from './taskBroker';
-import { resolveCommand as resolveCliCommand } from './shellEnv';
+import { resolveCommand as resolveCliCommand, userShellPath } from './shellEnv';
 import { initAutoUpdater } from './updater';
 import { RealtimeFloorWatcher } from './realtimeFloorWatcher';
 import {
@@ -89,7 +89,8 @@ import {
   canReceiveInbox,
   type AgentProvider
 } from '../shared/agentProvider';
-import { ReviewGateController, effectivePolicy, type GateTask, type DiffSnapshot } from './reviewGate';
+import { ReviewGateController, effectivePolicy, classifyVerification, verificationDisposition, commandHashOf, type GateTask, type DiffSnapshot, type GateProjectConfig } from './reviewGate';
+import { runVerification, recheckWorktreeClean } from './verifyRunner';
 import { buildMissingCliScript, chooseInstallRung } from './cliInstall';
 import { detectNodeVersion, nodeIsUsable, resolveNodeInstaller } from './nodeInstall';
 import {
@@ -2103,14 +2104,21 @@ const TERMINAL_SLACK_ERRORS = new Set<string>([
   'not_in_channel', 'is_archived', 'restricted_action', 'org_login_required',
 ]);
 
-/** Whether a task's project has an ACTIVE review gate (reviewerIds + policy != off).
- *  Used to gate completion consumers on the accepted-done predicate correctly during
- *  the brief window before the gate observer stamps a review record onto a done card. */
+/** Whether a task's project GATES completion — i.e. a bare `done` is not yet
+ *  accepted because a gate must clear first. TWO gates count:
+ *    (1) an ACTIVE LLM review (reviewerIds + policy != off), OR
+ *    (2) a configured deterministic verification bookend (verifyCommand).
+ *  Either one means the completion consumers (Slack/webhook/PR-ready) must WAIT
+ *  for the gate controller to stamp a review record (pass/skipped/…) onto the card,
+ *  closing the brief pre-stamp window where a raw `done` would otherwise fire an
+ *  irreversible action before verification/review has run. */
 function isGatedTask(task: Pick<HiveTask, 'projectId'>): boolean {
   if (!task.projectId) return false;
   const proj = (readConfig().projects ?? []).find((p) => p.id === task.projectId);
   if (!proj) return false;
-  return effectivePolicy(proj.reviewerIds, proj.reviewPolicy) !== 'off';
+  const reviewOn = effectivePolicy(proj.reviewerIds, proj.reviewPolicy) !== 'off';
+  const verifyOn = typeof proj.verifyCommand === 'string' && proj.verifyCommand.trim().length > 0;
+  return reviewOn || verifyOn;
 }
 
 /** The single in-thread summary for a finished task. Sourced from the task's
@@ -4041,6 +4049,12 @@ ipcMain.handle('config:update', (_evt, patch: Partial<HarnessConfig>) => {
     // is returned in `next`, so the UI reconciles its text field to it.
     safePatch = { ...patch, approvalTools: projects.coerceToolList(patch.approvalTools) };
   }
+  // PRIVILEGED-FIELD FIREWALL (verification bookends): projects[] carries the
+  // per-project `verifyCommand` — intentional automatic code execution. It may be
+  // written ONLY through `projects:upsert` (trusted-window + native confirm). Strip
+  // any privileged keys that ride in on this generic bulk-config path so they can
+  // never bypass those gates (an unvalidated blob would also skip the sanitizers).
+  safePatch = projects.stripPrivilegedConfigFields(safePatch as Record<string, unknown>) as Partial<HarnessConfig>;
   const next = writeConfig(safePatch);
   // Live opt-in/out from Settings → Privacy (TELEMETRY.md).
   if (typeof patch?.telemetryEnabled === 'boolean') analytics.setEnabled(patch.telemetryEnabled);
@@ -4367,9 +4381,42 @@ ipcMain.handle('hive:updateAgentMeta', (_evt, id: unknown, patch: unknown) => {
 });
 // ─── IPC: projects registry (validated CRUD over config.projects) ────────────
 ipcMain.handle('projects:list', () => projects.listProjects());
-ipcMain.handle('projects:upsert', (_evt, project: unknown) => projects.upsertProject(project));
-ipcMain.handle('projects:remove', (_evt, id: unknown) =>
-  typeof id === 'string' ? projects.removeProject(id) : { ok: false });
+ipcMain.handle('projects:upsert', async (evt, project: unknown) => {
+  // TRUSTED-WINDOW ONLY: a project carries the verifyCommand — INTENTIONAL automatic
+  // code execution on task completion. Writing it from anything but the app window is
+  // refused so a compromised/renderer-injected path can't provision a payload.
+  if (!senderIsTrustedWindow(evt)) return { ok: false as const, error: 'projects can only be edited from the app window' };
+  // Validate FIRST (so we compare a sanitized command, and reject junk up front).
+  const validated = projects.validateProject(project);
+  if (!validated.ok) return validated;
+  // NATIVE CONFIRM on a verifyCommand CHANGE (add or edit). The command runs with
+  // your privileges whenever a task on this project completes — a real OS gesture is
+  // required to arm it, so it can never be enabled silently.
+  const prev = projects.listProjects().find((p) => p.id === validated.value.id);
+  const nextCmd = validated.value.verifyCommand ?? '';
+  const prevCmd = prev?.verifyCommand ?? '';
+  if (nextCmd && nextCmd !== prevCmd) {
+    const win = BrowserWindow.fromWebContents(evt.sender);
+    const choice = await dialog.showMessageBox(win ?? undefined as unknown as BrowserWindow, {
+      type: 'warning',
+      buttons: ['Cancel', 'Enable verification command'],
+      defaultId: 0,
+      cancelId: 0,
+      title: 'Confirm verification command',
+      message: `Run this command automatically when a task on "${validated.value.name}" completes?`,
+      detail:
+        `${nextCmd}\n\n` +
+        'This is NOT a sandbox — it runs in the project worktree with YOUR privileges every time a task finishes, ' +
+        'like a git hook you configured. Only enable a command you trust.'
+    });
+    if (choice.response !== 1) return { ok: false as const, error: 'cancelled' };
+  }
+  return projects.upsertProject(validated.value);
+});
+ipcMain.handle('projects:remove', (evt, id: unknown) => {
+  if (!senderIsTrustedWindow(evt)) return { ok: false as const, error: 'projects can only be edited from the app window' };
+  return typeof id === 'string' ? projects.removeProject(id) : { ok: false };
+});
 
 // ─── IPC: semantic memory (MemPalace CLI) ───────────────────────────────────
 ipcMain.handle('hive:memoryStatus', () => { memory.resetBinCache(); return memory.status(); });
@@ -4721,13 +4768,75 @@ function computeReviewDiff(task: GateTask): DiffSnapshot | null {
   return { baseSha, headSha, diffHash, patch, nameStatus, truncated, empty };
 }
 
+/** Run the deterministic verification bookend for a task's worktree. Resolves the
+ *  worktree from the AUTHORITATIVE git context (must match the task's project), runs
+ *  the project's verifyCommand via the bounded, scrubbed-env, process-tree-killing
+ *  runner, and classifies the facts. Returns null when verification isn't configured. */
+async function computeVerification(task: GateTask, proj: GateProjectConfig): Promise<{
+  result: ReturnType<typeof classifyVerification>;
+  disposition: 'pass' | 'work-defect' | 'infra';
+  headSha?: string; commandHash?: string; durationMs?: number; outputTail?: string; outputTruncated?: boolean;
+} | null> {
+  const command = (proj.verifyCommand ?? '').trim();
+  if (!command) return null; // not configured
+  const assignee = task.assignee;
+  // Worktree IDENTITY guard (Codex plan review + review P1): resolve ONLY from the
+  // authoritative git context, and require it to belong to the SAME project as the
+  // task, with BOTH ids present and EXACTLY equal. A missing task.projectId or a
+  // context with projectId:null (agent spawned/restored without a project) must
+  // REFUSE — we never run a project's shell command in an unbound/unrelated worktree.
+  const ctx = assignee ? gitContexts.getByAgent(assignee) : undefined;
+  const projectBound = !!ctx && !!ctx.projectId && !!task.projectId && ctx.projectId === task.projectId;
+  if (!ctx || !ctx.worktreePath || !existsSync(ctx.worktreePath) || !projectBound) {
+    const facts = { hasCommand: true, cleanBefore: null as boolean | null };
+    const result = classifyVerification(facts);
+    return { result, disposition: verificationDisposition(result.outcome) };
+  }
+  const timeoutMs = projects.effectiveVerifyTimeout(proj.verifyTimeoutMs);
+  // Login-shell PATH: a Finder-launched packaged app inherits a minimal PATH that
+  // lacks node/npm/nvm etc, which would make `npm test` exit 127 and be misread as a
+  // worker test failure. Seed the command with the same PATH the user's shell sees.
+  const facts = await runVerification({
+    cwd: ctx.worktreePath, expectedRoot: ctx.worktreePath, command, timeoutMs,
+    resolvedPath: userShellPath()
+  });
+  const result = classifyVerification(facts);
+  const commandHash = commandHashOf(command); // shared w/ the controller cache
+  return {
+    result,
+    disposition: verificationDisposition(result.outcome),
+    headSha: facts.headAfter ?? facts.headBefore ?? undefined,
+    commandHash,
+    durationMs: facts.durationMs,
+    outputTail: facts.outputTail,
+    outputTruncated: facts.outputTruncated
+  };
+}
+
+/** Execution-free worktree-clean probe for reviewer-PASS finalization (review P1).
+ *  Same authoritative worktree-identity guard as computeVerification, but reads only
+ *  git status/HEAD — never runs the command. Returns null when verification isn't
+ *  configured (nothing to re-check). */
+async function computeRecheck(task: GateTask, proj: GateProjectConfig): Promise<{ kind: 'clean' | 'dirty' | 'infra'; headSha?: string | null; reason?: string } | null> {
+  const command = (proj.verifyCommand ?? '').trim();
+  if (!command) return null;
+  const assignee = task.assignee;
+  const ctx = assignee ? gitContexts.getByAgent(assignee) : undefined;
+  const projectBound = !!ctx && !!ctx.projectId && !!task.projectId && ctx.projectId === task.projectId;
+  if (!ctx || !ctx.worktreePath || !existsSync(ctx.worktreePath) || !projectBound) {
+    return { kind: 'infra', reason: 'worktree_context_unavailable' };
+  }
+  return recheckWorktreeClean({ cwd: ctx.worktreePath, expectedRoot: ctx.worktreePath });
+}
+
 const reviewGate = new ReviewGateController({
   readTasks: () => {
     try { return ((hive.tasks() as { tasks?: GateTask[] }).tasks ?? []); } catch { return []; }
   },
   readProjects: () => (readConfig().projects ?? []).map((p) => ({
     id: p.id, reviewerIds: p.reviewerIds, reviewPolicy: p.reviewPolicy,
-    reviewMaxRounds: p.reviewMaxRounds, primaryManagerId: p.primaryManagerId ?? null
+    reviewMaxRounds: p.reviewMaxRounds, primaryManagerId: p.primaryManagerId ?? null,
+    verifyCommand: p.verifyCommand, verifyTimeoutMs: p.verifyTimeoutMs
   })),
   readAgents: () => hive.registry().agents,
   liveIds: () => new Set(ptyToAgent.values()),
@@ -4739,6 +4848,10 @@ const reviewGate = new ReviewGateController({
     const head = readonlyGit(ctx.worktreePath, ['rev-parse', 'HEAD']);
     return head.ok && head.out.trim() ? head.out.trim() : null;
   },
+  verify: computeVerification,
+  recordVerification: (taskId, attemptId, payload, opts) => hive.recordVerificationResult(taskId, attemptId, payload, opts),
+  recheckClean: computeRecheck,
+  finalizeVerifiedPass: (taskId, binding, check, opts) => hive.finalizeVerifiedPass(taskId, binding, check, opts),
   openReview: (taskId, pin) => hive.openReview(taskId, pin),
   markPending: (taskId, attemptId, reviewerId, requestMessageId) => hive.markReviewPending(taskId, attemptId, reviewerId, requestMessageId),
   markSkipped: (taskId, pin, reason) => { hive.markReviewSkipped(taskId, pin, reason); },
@@ -4752,7 +4865,17 @@ const reviewGate = new ReviewGateController({
 hive.subscribeRoutedObserver((msg) => reviewGate.onRouted(msg));
 // Reconciliation tick: dispatches reviews for newly-done cards + recovers pending
 // reviews after a restart. 5s cadence matches the Slack/webhook observers.
-const reviewGateTimer = setInterval(() => { try { reviewGate.tick(); } catch { /* never break the loop */ } }, 5000);
+// tick() is async (a card may need a verification suite run). Guard against
+// overlapping ticks with a re-entrancy flag, and never let a rejection break the
+// loop. The controller itself single-flights per task and caps concurrency.
+let reviewGateTickInFlight = false;
+const reviewGateTimer = setInterval(() => {
+  if (reviewGateTickInFlight) return;
+  reviewGateTickInFlight = true;
+  void reviewGate.tick()
+    .catch((e) => console.error('[reviewGate] tick failed:', e))
+    .finally(() => { reviewGateTickInFlight = false; });
+}, 5000);
 if (typeof reviewGateTimer.unref === 'function') reviewGateTimer.unref();
 // Real human endpoint: a message to 'human' parks a durable ASK-ME/approval record
 // and surfaces it on the floor. This is what makes the human merge/deploy gate real
@@ -5676,6 +5799,9 @@ registerRealtimeIpc();
 // (so Michael speaks them unprompted), and bridge waitFor / queue-drain over IPC.
 const completionWatcher = initCompletionWatcher({
   readTasks: () => { const t = hive.tasks() as { tasks?: TaskCard[] }; return Array.isArray(t?.tasks) ? t.tasks : []; },
+  // Close the pre-stamp window for the voice notifier: a gated project's bare `done`
+  // (verifyCommand or reviewers) is PENDING until the gate controller stamps a review.
+  isProjectGated: (projectId) => isGatedTask({ projectId }),
   // Voice dispatches go out as from:michael-voice, so assignee done-replies land here.
   readInbox: () => {
     // Voice dispatches go out from:michael-voice, so done-replies normally land in its

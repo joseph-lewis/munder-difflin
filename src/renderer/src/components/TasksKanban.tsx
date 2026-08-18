@@ -34,6 +34,20 @@ export interface TaskReview {
   findings?: string;
   classification?: string;
   fixRounds?: number;
+  /** Deterministic verification-bookend outcome (mirrors main's TaskReview.verification).
+   *  OPAQUE passthrough — the renderer never mutates it; parseTasks preserves it so the
+   *  durable record (and any future badge) survives a human kanban edit. */
+  verification?: {
+    outcome?: 'tests-green+clean' | 'tests-fail' | 'dirty-worktree' | 'no-test-command' | 'infra-error';
+    reason?: string;
+    headSha?: string;
+    commandHash?: string;
+    exitCode?: number;
+    durationMs?: number;
+    outputTail?: string;
+    outputTruncated?: boolean;
+    at?: number;
+  };
 }
 
 export interface HiveTask {

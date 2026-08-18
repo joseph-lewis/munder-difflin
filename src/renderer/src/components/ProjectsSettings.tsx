@@ -18,6 +18,12 @@ interface Project {
   dispatchPolicy?: 'assigned-only' | 'pull-when-idle' | 'auto';
   /** Tools that require human approval for this project's unattended workers. */
   approvalTools?: string[];
+  /** Deterministic verification bookend: a shell command run in the worker's worktree
+   *  when a task completes. Non-zero exit / a dirty tree REOPENS the card. Runs with
+   *  your privileges — arming it requires a native confirm. */
+  verifyCommand?: string;
+  /** Wall-clock timeout for verifyCommand (ms). Blank ⇒ 120s default. */
+  verifyTimeoutMs?: number;
 }
 
 /** Parse a comma/space-separated tool list into a clean array (UI-side; main
@@ -147,6 +153,30 @@ export function ProjectsSettings() {
               Claude Code tool ids.
             </span>
           </div>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <div style={{ ...field, flex: 3 }}>
+              <span style={labelStyle}>Verification command</span>
+              <input style={input} value={draft.verifyCommand ?? ''}
+                placeholder="e.g. npm test  (blank = off)"
+                onChange={(e) => patch({ verifyCommand: e.target.value })} />
+            </div>
+            <div style={{ ...field, flex: 1 }}>
+              <span style={labelStyle}>Timeout (s)</span>
+              <input style={input} type="number" min={1} max={1800}
+                value={draft.verifyTimeoutMs != null ? Math.round(draft.verifyTimeoutMs / 1000) : ''}
+                placeholder="120"
+                onChange={(e) => {
+                  const s = e.target.value.trim();
+                  patch({ verifyTimeoutMs: s === '' ? undefined : Math.max(1, Math.round(Number(s))) * 1000 });
+                }} />
+            </div>
+          </div>
+          <span style={{ fontSize: 11, color: 'var(--cth-ink-500)', lineHeight: '15px', marginTop: -4 }}>
+            When a task on this project completes, this command runs in the worker's worktree BEFORE
+            the reviewer sees it. A non-zero exit, or any uncommitted changes it leaves, REOPENS the card
+            for the worker to fix. <strong style={{ color: 'var(--cth-ink-700)' }}>This is not a sandbox</strong> — it
+            runs with your privileges, like a git hook you configured. Changing it needs a confirm.
+          </span>
           {err && <span style={{ fontSize: 12, color: 'var(--cth-danger, #c0392b)' }}>{err}</span>}
           <div style={{ display: 'flex', gap: 8 }}>
             <button type="button" style={btn} onClick={() => void save()}>{isNew ? 'Create' : 'Save'}</button>
@@ -166,7 +196,7 @@ export function ProjectsSettings() {
                   {p.name} <code style={{ fontFamily: 'var(--cth-font-mono)', fontSize: 11, color: 'var(--cth-ink-500)', fontWeight: 400 }}>{p.id}</code>
                 </span>
                 <span style={{ fontSize: 11, color: 'var(--cth-ink-500)', fontFamily: 'var(--cth-font-mono)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {p.dispatchPolicy ?? 'pull-when-idle'}{p.primaryManagerId ? ` · PM: ${p.primaryManagerId}` : ''}{p.repoRoot ? ` · ${p.repoRoot}` : ''}
+                  {p.dispatchPolicy ?? 'pull-when-idle'}{p.primaryManagerId ? ` · PM: ${p.primaryManagerId}` : ''}{p.verifyCommand?.trim() ? ' · verify ✓' : ''}{p.repoRoot ? ` · ${p.repoRoot}` : ''}
                 </span>
               </div>
               <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>

@@ -293,6 +293,28 @@ export interface Project {
    *  projects it's assigned to (a cross-project floater gets the union). Empty/
    *  unset ⇒ no per-project gate (default — preserves existing autonomy). */
   approvalTools?: string[];
+  /** VERIFICATION BOOKEND (ported from Homer's deterministic post-task gate). A
+   *  shell command run in the task's worktree AFTER a card reaches 'done' and
+   *  BEFORE it is accepted: if it exits non-zero the work is REOPENED for the
+   *  worker to fix (within reviewMaxRounds), and if the worktree is left dirty
+   *  (uncommitted changes) the card is likewise reopened. Combined with the LLM
+   *  review gate it forms a two-stage completion gate (deterministic tests first,
+   *  then the reviewer). Empty/unset ⇒ no verification (only the LLM gate, if any,
+   *  runs).
+   *
+   *  SECURITY: this is INTENTIONAL, AUTOMATIC code execution — the command runs
+   *  with the user's privileges whenever a task on this project completes. It is
+   *  therefore writable ONLY from the trusted app window (projects:upsert), a
+   *  native confirmation is shown when it CHANGES, and the generic config:update
+   *  IPC refuses to write `projects` so this can never be set via that path. The
+   *  runner executes it via an explicit shell with a SINGLE trusted argument (no
+   *  task text / paths / branch names are ever interpolated in), a scrubbed env
+   *  (no API keys / broker tokens), a hard timeout, and process-tree kill. It is
+   *  NOT a sandbox — treat it like a git hook you configured yourself. */
+  verifyCommand?: string;
+  /** Hard wall-clock timeout (ms) for verifyCommand. Clamped to [1_000, 1_800_000]
+   *  (1s–30min). Unset ⇒ VERIFY_DEFAULT_TIMEOUT_MS (120_000). */
+  verifyTimeoutMs?: number;
 }
 
 export interface HarnessConfig {
