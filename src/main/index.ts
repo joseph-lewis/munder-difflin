@@ -87,9 +87,12 @@ import {
   providerPreset,
   installInfoForProvider,
   canReceiveInbox,
+  bridgeOf,
   type AgentProvider
 } from '../shared/agentProvider';
 import { ReviewGateController, effectivePolicy, classifyVerification, verificationDisposition, commandHashOf, type GateTask, type DiffSnapshot, type GateProjectConfig } from './reviewGate';
+import { AvailabilityTracker } from './availability';
+import { DispatchController, type DispatchTask, type DispatchAgent, type DispatchProjectConfig, type DispatchAuditEvent, type DispatchMode } from './dispatchController';
 import { runVerification, recheckWorktreeClean } from './verifyRunner';
 import { buildMissingCliScript, chooseInstallRung } from './cliInstall';
 import { detectNodeVersion, nodeIsUsable, resolveNodeInstaller } from './nodeInstall';
@@ -271,6 +274,10 @@ const hive = new HiveManager(
 // #7C — operator control state (pause/gate/steer/halt), read by the HookServer
 // when deciding hook returns.
 const control = new ControlRegistry();
+// #23 auto-dispatch — the AUTHORITATIVE idle signal, derived from raw Claude
+// lifecycle hooks (registry.status is written once at spawn and never updated, so
+// it can't be trusted). Fed by HookServer.onBoundary below.
+const availability = new AvailabilityTracker();
 // Stage 7A — the live observability tap. Receives Claude Code's first-party OTel
 // over loopback OTLP/JSON and exposes the locked usage-provider seam. resolveCwd
 // lets the transcript fallback find an agent's cwd from the hive registry.
@@ -329,6 +336,19 @@ const hookServer = new HookServer(
     if (toolAttemptsRepoMutation(toolName, toolInput, root)) {
       progressTracker.recordMutationAttempt(agentId, runtimeId);
     }
+  },
+  // #23 availability seam: forward every hook boundary to the idle tracker — but only
+  // from the agent's CURRENT runtime. A delayed `Stop` from a torn-down PTY (A) must
+  // not mark a NEW PTY (B) reusing the same agent id as idle, or B could be
+  // auto-dispatched a card while still working (Codex review, mirrors the mutation
+  // path above). Unlabelled hooks (no runtime) are accepted (legacy/best-effort).
+  (agentId, event, runtimeId, detail) => {
+    if (agentId && runtimeId !== undefined) {
+      const ptyId = ptyForAgent(agentId);
+      const liveRt = ptyId ? ptyToRuntime.get(ptyId) : undefined;
+      if (liveRt !== undefined && liveRt !== runtimeId) return; // stale runtime → ignore
+    }
+    availability.record(agentId, event, detail);
   }
 );
 const memory = new MemoryManager(
@@ -1016,6 +1036,9 @@ function teardownPty(id: string): void {
     ptyToAgent.delete(id);
     // Drop breaker state so a dead agent can't leak/zombie a tripped level.
     try { breaker.forget(agentId); } catch { /* best-effort */ }
+    // Drop the availability idle signal so a torn-down id can't read "idle" and get
+    // auto-dispatched work after its PTY is gone (#23).
+    try { availability.forget(agentId); } catch { /* best-effort */ }
     // Drop approval-gate state (pending requests, grants, denial tombstones,
     // runtime classification) so a respawn can't inherit a stale decision — but
     // ONLY if this exact PTY still owns the agent's current runtime. A stale PTY
@@ -2116,7 +2139,7 @@ function isGatedTask(task: Pick<HiveTask, 'projectId'>): boolean {
   if (!task.projectId) return false;
   const proj = (readConfig().projects ?? []).find((p) => p.id === task.projectId);
   if (!proj) return false;
-  const reviewOn = effectivePolicy(proj.reviewerIds, proj.reviewPolicy) !== 'off';
+  const reviewOn = effectivePolicy(proj.reviewerIds, proj.reviewPolicy, proj.primaryManagerId) !== 'off';
   const verifyOn = typeof proj.verifyCommand === 'string' && proj.verifyCommand.trim().length > 0;
   return reviewOn || verifyOn;
 }
@@ -4877,6 +4900,170 @@ const reviewGateTimer = setInterval(() => {
     .finally(() => { reviewGateTickInFlight = false; });
 }, 5000);
 if (typeof reviewGateTimer.unref === 'function') reviewGateTimer.unref();
+
+// ── #23 Auto-dispatch controller ──────────────────────────────────────────────
+// Idle workers autonomously pull eligible, God-authored, project-scoped work.
+// Ships OFF (config.dispatchMode defaults 'off'); 'observe' computes matches +
+// audits WITHOUT mutating the ledger; 'on' claims → delivers → rolls back on
+// failure, and maintains leases. All the safety guards live in DispatchController;
+// index.ts just injects authoritative main-process state (never anything an agent
+// sends). Merge stays human-only — this only routes WORK, never GitHub actions.
+
+/** Content-free dispatch audit ring (last N events) for observe-mode inspection +
+ *  the renderer's dispatch panel. No titles/bodies — ids + reasons only. */
+const dispatchAudit: DispatchAuditEvent[] = [];
+const DISPATCH_AUDIT_CAP = 500;
+function pushDispatchAudit(e: DispatchAuditEvent): void {
+  dispatchAudit.push(e);
+  if (dispatchAudit.length > DISPATCH_AUDIT_CAP) dispatchAudit.splice(0, dispatchAudit.length - DISPATCH_AUDIT_CAP);
+  try { liveWebContents()?.send('dispatch:audit', e); } catch { /* best-effort */ }
+}
+
+/** Is this worker paused / halted / awaiting a human approval per operator control? */
+function isControlBlocked(agentId: string): boolean {
+  try {
+    const s = control.snapshot(agentId);
+    return s.paused || s.halted || s.autoDeliveryPaused || s.pendingApprovals > 0;
+  } catch { return true; } // fail-closed: if we can't read control state, don't dispatch
+}
+
+/** For a code project: does this worker's worktree have NO uncommitted changes AND
+ *  no un-merged prior work (its agent branch is not ahead of base)? Returns null
+ *  when there's no git context / repo (⇒ non-code card ⇒ fine to dispatch). Returns
+ *  false when the tree is dirty or the branch is ahead of base (unmerged prior work),
+ *  so we never stack a second card's diff on top of work awaiting a human merge. */
+function dispatchWorktreeReady(agentId: string, proj: DispatchProjectConfig): boolean | null {
+  // No repo configured for the project ⇒ not a code-project pull ⇒ nothing to guard.
+  if (!proj.repoRoot || !proj.repoRoot.trim()) return null;
+  const ctx = gitContexts.getByAgent(agentId);
+  if (!ctx || !ctx.worktreePath || !existsSync(ctx.worktreePath)) {
+    // The project IS a code repo (repoRoot set) but this worker has NO matching
+    // isolated worktree/broker context — it was spawned without isolation or from a
+    // non-repo cwd. Dispatching code work here would let it operate in the wrong /
+    // shared cwd with no branch of its own. FAIL CLOSED: block the pull (false), never
+    // treat missing context as ready (Codex review). A correctly-isolated worker gets
+    // a fresh worktree at spawn, so a real code worker WILL have a context.
+    return false;
+  }
+  // The worker's ACTIVE worktree belongs to a DIFFERENT project. Dispatching project B
+  // to a worker whose live worktree/branch is checked out on project A would let it
+  // scribble project B's work onto project A's branch (Codex review). A multi-project
+  // worker must finish + hand off its current project's branch before taking another
+  // project's card — treat as NOT ready (skip), never as n/a.
+  if (ctx.projectId && ctx.projectId !== proj.id) return false;
+  // Dirty tree? (any porcelain output = uncommitted changes)
+  const status = readonlyGit(ctx.worktreePath, ['status', '--porcelain']);
+  if (!status.ok) return false;                 // can't measure ⇒ fail-closed (skip)
+  if (status.out.trim().length > 0) return false; // uncommitted changes present
+  // Unmerged prior work? (commits on the agent branch not in base)
+  const base = ctx.baseBranch || 'main';
+  const ahead = readonlyGit(ctx.worktreePath, ['rev-list', '--count', `${base}..HEAD`]);
+  if (!ahead.ok) return false;                  // can't measure ⇒ fail-closed (skip)
+  const n = parseInt(ahead.out.trim() || '0', 10);
+  if (!Number.isFinite(n)) return false;
+  if (n === 0) return true;                      // nothing ahead ⇒ clean, ready
+  // Ahead of base by commit COUNT — but a SQUASH or REBASE merge upstream rewrites
+  // history so the branch is "ahead" yet its content is already merged. If HEAD's tree
+  // is identical to base's tree, there is no un-merged content — treat as ready. This
+  // stops a worker being permanently blocked after its PR was squash-merged (Codex
+  // review). `git diff --quiet <base> HEAD` exits 0 when trees match, 1 when they differ.
+  const treeDiff = readonlyGit(ctx.worktreePath, ['diff', '--quiet', base, 'HEAD']);
+  if (treeDiff.ok) return true;                  // exit 0 ⇒ no content diff vs base ⇒ merged
+  return false;                                  // real un-merged content awaits a human merge
+}
+
+/** Deliver a bounded work contract to a worker's inbox (durable). Returns the
+ *  message id, or null when the provider can't receive durable inbox work (⇒ the
+ *  dispatcher rolls the claim back). Never leaks secrets; carries only ids + a
+ *  report-to-god instruction (a worker completes THROUGH god, which owns the
+ *  ledger's md-task broker — see the readiness gate). */
+  /** True iff mail to this provider lands in a DURABLE inbox file (Claude + bridged
+   *  Antigravity/Codex), NOT the ephemeral terminal work-order handoff (proxy tier:
+   *  qwen/crush). Used to gate autonomous dispatch so a claim is only made when the
+   *  work can actually be delivered durably. */
+  function hasDurableInbox(provider: AgentProvider | undefined): boolean {
+    if (!canReceiveInbox(provider)) return false;
+    const b = bridgeOf(provider);
+    if (b && b.kind === 'proxy' && b.inboxDelivery === 'terminal') return false;
+    return true;
+  }
+
+  function deliverDispatch(workerId: string, task: DispatchTask): string | null {
+    const agent = hive.registry().agents[workerId];
+    if (!agent) return null;
+    // Auto-dispatch ONLY to providers with a DURABLE inbox (Claude + bridged
+    // Antigravity/Codex). Proxy-terminal providers (qwen/crush) "canReceiveInbox"
+    // but their mail actually rides the terminal work-order handoff, which bounces
+    // to god when the renderer is unavailable — hive.send() still returns a message
+    // id, so we'd report a false delivery success and never roll the claim back
+    // (Codex review). God can still hand-dispatch to those providers; autonomous
+    // pull won't. This also means eligible workers below are pre-filtered the same
+    // way so we never *claim* a card we then can't durably deliver.
+    if (!hasDurableInbox(agent.provider as AgentProvider | undefined)) return null;
+  try {
+    const msg = hive.send({
+      to: workerId,
+      act: 'request',
+      subject: `[dispatch] ${task.title}`,
+      body: `You've been auto-assigned kanban card ${task.id} (project ${task.projectId ?? 'n/a'}). It is yours (leased to you) — work it now.\n\nWhen you finish, report completion to god (do NOT edit the task board yourself); god moves the card to 'done' through the task broker so the review gate and your lease are handled correctly. If you get stuck or it needs a human decision, tell god.`,
+      requires_reply: false,
+      projectId: task.projectId
+    }, 'dispatch');
+    return msg.id;
+  } catch { return null; }
+}
+
+const dispatchController = new DispatchController({
+  mode: () => (readConfig().dispatchMode ?? 'off') as DispatchMode,
+  readTasks: () => {
+    // STRICT read (throws on corrupt/dup-id) — the controller catches + stands down.
+    return hive.listTasksStrict() as unknown as DispatchTask[];
+  },
+  readProjects: () => (readConfig().projects ?? []).map((p) => ({
+    id: p.id, dispatchPolicy: p.dispatchPolicy, repoRoot: p.repoRoot
+  })),
+  readAgents: () => hive.registry().agents as unknown as Record<string, DispatchAgent>,
+  liveIds: () => new Set(ptyToAgent.values()),
+  foreignLedgerWrite: () => !!hive.foreignLedgerWrite(),
+  isAvailable: (agentId) => availability.isAvailable(agentId),
+    inboxBacklog: (agentId) => { try { return hive.inboxBacklog(agentId); } catch { return 1; } },
+    isControlBlocked,
+    canDeliverTo: (agentId) => {
+      const a = hive.registry().agents[agentId];
+      return hasDurableInbox(a?.provider as AgentProvider | undefined);
+    },
+    worktreeReadyFor: dispatchWorktreeReady,
+  isDepSatisfied: (depId, tasks) => {
+    const dep = (tasks as unknown as HiveTask[]).find((t) => t.id === depId);
+    if (!dep) return false; // missing dependency → not satisfied (blocks the card)
+    return isAcceptedDone(dep, { gated: isGatedTask(dep) });
+  },
+  claimTask: (taskId, agentId, opts) => {
+    const r = hive.claimTask(taskId, agentId, opts);
+    return r.ok
+      ? { ok: true, task: r.task as unknown as DispatchTask }
+      : { ok: false, reason: r.reason, currentRev: r.currentRev };
+  },
+  releaseClaim: (taskId, agentId, opts) => { const r = hive.releaseClaim(taskId, agentId, opts); return r.ok ? { ok: true } : { ok: false, reason: r.reason }; },
+  deliver: deliverDispatch,
+  renewLease: (taskId, agentId) => { const r = hive.renewLease(taskId, agentId); return { ok: r.ok }; },
+  reapExpiredLeases: () => hive.reapExpiredLeases(),
+  audit: pushDispatchAudit,
+  log: (line) => { console.log('[dispatch]', line); }
+});
+// Reconciliation tick: 5s cadence, re-entrancy-guarded, unref'd. When dispatchMode
+// is 'off' the tick returns immediately (fully inert — no ledger read/write). The
+// controller itself gates every mutation on mode + the foreign-write tripwire.
+let dispatchTickInFlight = false;
+const dispatchTimer = setInterval(() => {
+  if (dispatchTickInFlight) return;
+  dispatchTickInFlight = true;
+  try { dispatchController.tick(); }
+  catch (e) { console.error('[dispatch] tick failed:', e); }
+  finally { dispatchTickInFlight = false; }
+}, 5000);
+if (typeof dispatchTimer.unref === 'function') dispatchTimer.unref();
+
 // Real human endpoint: a message to 'human' parks a durable ASK-ME/approval record
 // and surfaces it on the floor. This is what makes the human merge/deploy gate real
 // (the god can no longer self-approve as "the human"). Best-effort renderer nudge.
@@ -4907,6 +5094,22 @@ ipcMain.handle('hive:humanAskAck', (_e, id: unknown, answer: unknown) => {
 });
 ipcMain.handle('app:startClosingTime', () => closingTime.start());
 ipcMain.handle('app:cancelClosingTime', () => closingTime.cancel());
+
+// ─── IPC: #23 auto-dispatch (observe/on) ─────────────────────────────────────
+// Read the current mode + the content-free audit ring (what auto-dispatch has
+// matched/dispatched). Setting the mode goes through the validated config path; a
+// human confirm for switching to 'on' is left to the renderer settings UI.
+ipcMain.handle('dispatch:status', () => ({
+  mode: (readConfig().dispatchMode ?? 'off') as DispatchMode,
+  audit: dispatchAudit.slice(-200)
+}));
+ipcMain.handle('dispatch:setMode', (_e, mode: unknown) => {
+  if (mode !== 'off' && mode !== 'observe' && mode !== 'on') {
+    return { ok: false, error: 'mode must be off|observe|on' };
+  }
+  try { writeConfig({ dispatchMode: mode }); return { ok: true, mode }; }
+  catch (e) { return { ok: false, error: e instanceof Error ? e.message : String(e) }; }
+});
 
 // ─── IPC: full reset (wipe data + config, relaunch into onboarding) ──────────
 ipcMain.handle('app:resetAll', () => {

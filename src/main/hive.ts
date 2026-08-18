@@ -2198,19 +2198,32 @@ export class HiveManager {
   claimTask(
     taskId: string,
     agentId: string,
-    opts: { expectRev?: number; leaseMs?: number } = {}
-  ): { ok: true; task: HiveTask } | { ok: false; reason: 'missing' | 'stale-rev' | 'not-claimable' } {
+    opts: { expectRev?: number; leaseMs?: number; allowAssignedTo?: string } = {}
+  ): { ok: true; task: HiveTask } | { ok: false; reason: 'missing' | 'stale-rev' | 'not-claimable' | 'foreign-write'; currentRev?: number } {
     const root = this.root();
     if (!root) return { ok: false, reason: 'missing' };
+    // readTaskListStrict runs the foreign-write tripwire. If a foreign write is
+    // latched, STAND DOWN — never claim against a ledger snapshot we didn't author
+    // (the human must reconcile + acknowledge first). Read first so the tripwire
+    // fires, then bail if latched — closing the TOCTOU hole Codex flagged.
     const tasks = this.readTaskListStrict();
+    if (this._foreignLedgerWrite) return { ok: false, reason: 'foreign-write' };
     const i = tasks.findIndex((t) => t.id === taskId);
     if (i < 0) return { ok: false, reason: 'missing' };
     const cur = tasks[i];
     const rev = cur.rev ?? 0;
-    if (opts.expectRev !== undefined && opts.expectRev !== rev) return { ok: false, reason: 'stale-rev' };
+    if (opts.expectRev !== undefined && opts.expectRev !== rev) return { ok: false, reason: 'stale-rev', currentRev: rev };
     const now = Date.now();
     const lessee = cur.lease ? this.registry().agents[cur.lease.agentId] : undefined;
     const leaseLive = !!cur.lease && cur.lease.until > now && !!lessee && !lessee.archived;
+    // Refuse a card that is already ASSIGNED to a DIFFERENT agent (a god-pushed
+    // card, or a card another dispatch tick just handed out). Autonomous pull must
+    // never yank a card out from under an existing owner. A dead-lease reclaim is
+    // still allowed (the reaper's job); a caller reclaiming its OWN card is allowed
+    // via allowAssignedTo. Codex plan review: "Refuse claiming an already-assigned todo".
+    if (cur.assignee && cur.assignee !== agentId && cur.assignee !== opts.allowAssignedTo && leaseLive) {
+      return { ok: false, reason: 'not-claimable' };
+    }
     // Claimable if EITHER:
     //   - it's a fresh 'todo' with no live lease; OR
     //   - it's 'doing' but its lease is dead/expired (a crashed or closed worker) —
@@ -2230,6 +2243,43 @@ export class HiveManager {
     tasks[i] = next;
     this.writeTasks(tasks);
     this.appendLog({ kind: 'task_claim', taskId, agentId, rev: next.rev });
+    return { ok: true, task: next };
+  }
+
+  /**
+   * Roll back a dispatch claim that could not be delivered — the EXACT-CLAIM undo
+   * for the auto-dispatcher's "claim → send → rollback on failure" path. Resets a
+   * card back to 'todo' + clears the assignee + clears the lease, but ONLY when the
+   * card is STILL exactly the claim we made: it is 'doing', assigned to `agentId`,
+   * leased by `agentId`, AND its rev matches `expectRev` (the rev the claim
+   * returned). If ANY of those drifted (a human moved it, the reaper reclaimed it,
+   * the worker already picked it up and bumped rev), we REFUSE — a generic
+   * moveTask/patchTask rollback could clobber a later legitimate mutation, which is
+   * exactly what Codex warned against. Returns 'drifted' when the card is no longer
+   * our pristine claim (the caller simply leaves it — the lease will expire and the
+   * reaper reclaims it safely).
+   */
+  releaseClaim(
+    taskId: string,
+    agentId: string,
+    opts: { expectRev: number }
+  ): { ok: true; task: HiveTask } | { ok: false; reason: 'missing' | 'drifted' | 'foreign-write' } {
+    const tasks = this.readTaskListStrict();
+    if (this._foreignLedgerWrite) return { ok: false, reason: 'foreign-write' };
+    const i = tasks.findIndex((t) => t.id === taskId);
+    if (i < 0) return { ok: false, reason: 'missing' };
+    const cur = tasks[i];
+    const rev = cur.rev ?? 0;
+    // Only undo our OWN pristine, unmodified claim.
+    const isOurClaim = cur.status === 'doing'
+      && cur.assignee === agentId
+      && !!cur.lease && cur.lease.agentId === agentId
+      && rev === opts.expectRev;
+    if (!isOurClaim) return { ok: false, reason: 'drifted' };
+    const next: HiveTask = { ...cur, status: 'todo', assignee: undefined, lease: null, rev: rev + 1 };
+    tasks[i] = next;
+    this.writeTasks(tasks);
+    this.appendLog({ kind: 'task_release', taskId, agentId, rev: next.rev });
     return { ok: true, task: next };
   }
 
@@ -2275,6 +2325,11 @@ export class HiveManager {
       if (dead || expired) {
         t.status = 'todo';
         t.lease = null;
+        // Clear the stale assignee too — a reaped card belonged to a crashed/expired
+        // worker, so leaving `assignee` set makes the auto-dispatcher's
+        // already-assigned guard reject it forever (work never auto-recovers) (Codex
+        // review). A fresh `todo` with no assignee + no lease is cleanly re-claimable.
+        t.assignee = undefined;
         t.rev = (t.rev ?? 0) + 1;
         reset.push(t.id);
       }
@@ -2561,8 +2616,11 @@ export class HiveManager {
     taskId: string,
     agentId: string,
     opts: { leaseMs?: number } = {}
-  ): { ok: true; until: number } | { ok: false; reason: 'missing' | 'not-lessee' | 'not-leased' | 'dead-lessee' } {
+  ): { ok: true; until: number } | { ok: false; reason: 'missing' | 'not-lessee' | 'not-leased' | 'dead-lessee' | 'foreign-write' } {
+    // Tripwire first: never extend a lease against a ledger snapshot we didn't
+    // author — a foreign write means the human must reconcile before we mutate.
     const tasks = this.readTaskListStrict();
+    if (this._foreignLedgerWrite) return { ok: false, reason: 'foreign-write' };
     const i = tasks.findIndex((t) => t.id === taskId);
     if (i < 0) return { ok: false, reason: 'missing' };
     const cur = tasks[i];

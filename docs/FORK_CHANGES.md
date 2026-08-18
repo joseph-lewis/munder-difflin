@@ -80,8 +80,8 @@ Legend: ✅ done + committed · 🟡 partial/needs follow-up · 🔜 designed, n
 | 20 | **Task-ledger hardening** (transactional, fail-closed) | ✅ | `src/main/hive.ts` (this session) |
 | 21 | Command palette (⌘K) | ✅ | `src/renderer/src/command/*` |
 | 22 | **`md-task` god sole-writer broker** | ✅ | `src/main/taskBroker.ts`, `src/main/hive.ts` (this session) |
-| 23 | **Auto-dispatch** (idle workers pull project work) | 🔜 | OFF by default when built; gate now satisfied (#22 done) |
-| 24 | **Manager review controller** (org-model reviewers) | 🔜 | reviewer gate exists; per-project manager wiring pending |
+| 23 | **Auto-dispatch** (idle workers pull project work) | ✅ | `src/main/dispatchController.ts`, `src/main/availability.ts`; ships **OFF** (observe/on via Settings → Connections) |
+| 24 | **Manager review controller** (org-model reviewers) | ✅ | `src/main/reviewGate.ts` (PM-preferred reviewer ranking); `ProjectsSettings` reviewer UI |
 
 ## What's LEFT (open TODOs) — and *why* each is deferred, not forgotten
 
@@ -116,20 +116,50 @@ These are tracked deliberately. None is a silent gap.
         worker), gating the reaper being enabled later.
       Tests: `test/task-broker.test.cjs` (adversarial broker: non-god denied, stale-rev
       409, patch whitelist, no-resolve, token/loopback; + primitives + tripwire).
-- [ ] **Auto-dispatch controller** (#23). Idle workers should pull eligible,
-      project-scoped `todo` cards (rev-checked claim → `hive.send` → rollback on
-      fail). Ships **OFF by default** with an observe-only mode first, per the
-      approved plan. Depends on #22 (now done). **Readiness gate** (must all hold
-      before dispatch/reaper are armed — none is armed this pass): the task broker is
-      running; the live god session has been granted a fresh md-task capability +
-      the updated prompt; lease-renewal is wired (done). The lease-reaper
-      (`reapExpiredLeases`) has **no timer caller** today — it stays dormant until
-      this controller lands.
-- [ ] **Manager review controller** (#24). The reviewer *gate* is already live
-      (an independent agent judges a pinned diff, fail-closed PASS/FAIL — see
-      `docs/REVIEWER_GATE.md`). What's pending is wiring **project managers** as
-      the reviewers (reviewer ≠ assignee, pinned reviewed rev, pass/fail →
-      reopen/block/escalate). Merge stays human-only via the git broker.
+- [x] **Auto-dispatch controller** (#23) — **DONE this session.** Idle workers
+      autonomously pull eligible, God-authored, project-scoped `todo` cards
+      (`src/main/dispatchController.ts`). Ships **OFF** (`config.dispatchMode`
+      defaults `'off'`); operator toggles off/observe/on in **Settings →
+      Connections → Auto-dispatch** (`DispatchSettings.tsx`), with an explicit
+      confirm to go live. Modes: `off` fully inert; `observe` computes + audits
+      matches with **zero ledger mutation**; `on` does rev-checked claim → durable
+      inbox deliver → **exact-claim rollback** on failure, plus lease
+      maintenance. Safety envelope (Codex-reviewed twice):
+      - **Idle signal from hooks, not `registry.status`** — a new
+        `AvailabilityTracker` (`src/main/availability.ts`) derives "safely idle"
+        from lifecycle hooks: `Stop`/`PostInvocation` = idle; `SubagentStop` and all
+        work events = busy; `Notification` classified by subtype (idle-prompt vs
+        permission). Bound to the agent's **current runtime** so a stale PTY's
+        delayed `Stop` can't free its successor.
+      - **God-authored + opt-in only** — meeting/webhook/github/human cards are
+        never auto-pulled; a project must set a pull dispatch policy.
+      - **One active card per worker**, **dependsOn** must be accepted-done,
+        **clean + project-matched worktree** (dirty / unmerged / wrong-project /
+        missing-context all block; squash/rebase-merged branches recognised as
+        ready), **durable-inbox providers only** (proxy-terminal providers excluded
+        so a bounce-to-god never reads as a false delivery).
+      - **Reaper runs before renewal**, and `reapExpiredLeases` now **clears the
+        stale assignee** so a crashed worker's card auto-recovers.
+      - **Foreign-write tripwire re-checked after every strict read** (even in
+        observe) — never acts on a ledger snapshot it didn't author. Merge stays
+        human-only; this routes WORK, never GitHub actions.
+      Tests: `test/dispatch-controller.test.cjs` (30+ controller + availability
+      cases), plus hardened-primitive tests in `test/hive-task-ledger.test.cjs`.
+- [x] **Manager review controller** (#24) — **DONE this session.** The reviewer
+      gate (independent agent, fail-closed PASS/FAIL — `docs/REVIEWER_GATE.md`) now
+      ranks reviewers by org hierarchy: `pickReviewer` prefers the project's
+      **primaryManager**, then any `orgRole:'manager'`/orchestrator, then plain
+      reviewers, breaking ties toward a different provider family (independence).
+      `reviewerCandidates` includes the primaryManager **implicitly only when the
+      gate is already active** (explicit reviewers or a non-`off` policy), and an
+      **implicit** PM must actually hold manager rank to review (an explicit
+      reviewer is trusted at any role). `effectivePolicy` is PM-aware. Project
+      review settings (`reviewerIds` / `reviewPolicy` / `reviewMaxRounds`) are now
+      editable in **Settings → Connections → Projects** (`ProjectsSettings.tsx`),
+      with the form normalising legacy-undefined policies so what's shown is what's
+      saved. Reviewer ≠ assignee always holds; merge stays human-only.
+      Tests: `test/review-gate.test.cjs` (PM ranking, implicit-PM rank gate,
+      candidate activation, `effectivePolicy`).
 - [ ] **Review-gate P2 fixes** (from Codex review of this session): honour a
       `reviewMaxRounds: 0` budget (currently clamped up to 1 by `Math.max(1,…)`);
       enforce `INFRA_RETRY_LIMIT` on *every* redispatch path (a reviewer that
@@ -208,6 +238,16 @@ it locks the ledger, review gate, broker, and cross-ref invariants.
 
 ## Change log (fork commits, newest first)
 
+- **Auto-dispatch (#23) + manager-review (#24)** *(this session)* — idle workers
+  autonomously pull God-authored, project-scoped, dependency-satisfied cards
+  (`dispatchController.ts` + hook-derived `availability.ts`); ships **OFF**, with an
+  off/observe/on toggle in Settings → Connections (`DispatchSettings.tsx`) gated by a
+  confirm. Reviewer selection is now org-hierarchy-aware (primaryManager → manager →
+  reviewer, independence tie-break) with project reviewer settings UI. Two Codex
+  review rounds; round-2 P1s fixed: reap-clears-assignee, `SubagentStop`≠idle,
+  fail-closed on missing/mismatched worktree, runtime-bound availability,
+  durable-inbox-only delivery; P2 renderer control added. Tests:
+  `test/dispatch-controller.test.cjs`, `test/review-gate.test.cjs`.
 - **`md-task` god sole-writer broker** *(this session)* — loopback `TaskBroker`
   (`src/main/taskBroker.ts`) + GOD-only `md-task` CLI shim; every ledger change is
   dynamically-authorized (live-god re-check), `expectRev`-required (stale → 409 +

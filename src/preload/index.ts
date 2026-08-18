@@ -992,6 +992,18 @@ const api = {
     ipcRenderer.invoke('app:startClosingTime'),
   /** Abort an in-progress closing time and tell the floor to resume work. */
   cancelClosingTime: (): Promise<void> => ipcRenderer.invoke('app:cancelClosingTime'),
+  /** #23 auto-dispatch: current mode + the recent content-free audit ring. */
+  dispatchStatus: (): Promise<{ mode: 'off' | 'observe' | 'on'; audit: Array<{ at: number; mode: string; kind: string; taskId?: string; workerId?: string; projectId?: string; taskRev?: number; reason?: string }> }> =>
+    ipcRenderer.invoke('dispatch:status'),
+  /** Set the auto-dispatch mode (off/observe/on) via the validated config path. */
+  dispatchSetMode: (mode: 'off' | 'observe' | 'on'): Promise<{ ok: boolean; mode?: string; error?: string }> =>
+    ipcRenderer.invoke('dispatch:setMode', mode),
+  /** Live content-free dispatch audit events (observe + on). */
+  onDispatchAudit: (cb: (e: { at: number; mode: string; kind: string; taskId?: string; workerId?: string; projectId?: string; taskRev?: number; reason?: string }) => void): (() => void) => {
+    const h = (_e: unknown, data: { at: number; mode: string; kind: string; taskId?: string; workerId?: string; projectId?: string; taskRev?: number; reason?: string }): void => cb(data);
+    ipcRenderer.on('dispatch:audit', h);
+    return () => ipcRenderer.removeListener('dispatch:audit', h);
+  },
   /** Progress events for the quit dialog: started → progress (ACK counts) →
    *  complete (the app tears down moments later) | timeout | cancelled. */
   onClosingTime: (cb: (ev: ClosingTimeEvent) => void): (() => void) => {

@@ -15,6 +15,10 @@ interface Project {
   githubRepo?: string;
   primaryManagerId?: string | null;
   reviewerIds?: string[];
+  /** Review-gate policy. 'off' (or unset with no reviewers) disables the gate. */
+  reviewPolicy?: 'off' | 'smart' | 'every' | 'risky-only';
+  /** How many fix rounds a worker gets on a FAIL before the card is parked blocked. */
+  reviewMaxRounds?: number;
   dispatchPolicy?: 'assigned-only' | 'pull-when-idle' | 'auto';
   /** Tools that require human approval for this project's unattended workers. */
   approvalTools?: string[];
@@ -36,6 +40,13 @@ const DISPATCH: Array<{ id: NonNullable<Project['dispatchPolicy']>; label: strin
   { id: 'assigned-only', label: 'Assigned only (safest — workers act only on pushed cards)' },
   { id: 'pull-when-idle', label: 'Pull when idle (idle workers may lease eligible cards)' },
   { id: 'auto', label: 'Auto (fully autonomous claim; still human-gated at merge)' }
+];
+
+const REVIEW_POLICY: Array<{ id: NonNullable<Project['reviewPolicy']>; label: string }> = [
+  { id: 'off', label: 'Off (no independent review gate)' },
+  { id: 'smart', label: 'Smart (review non-trivial/risky diffs; skip tiny docs changes)' },
+  { id: 'risky-only', label: 'Risky only (review only auth/payments/migrations/large diffs)' },
+  { id: 'every', label: 'Every (review every completed card)' }
 ];
 
 const labelStyle: React.CSSProperties = {
@@ -70,7 +81,20 @@ export function ProjectsSettings() {
 
   const flash = (m: string) => { setNote(m); setTimeout(() => setNote(''), 1800); };
   const startNew = () => { setDraft(blankDraft()); setIsNew(true); setErr(''); };
-  const startEdit = (p: Project) => { setDraft({ ...p }); setIsNew(false); setErr(''); };
+  // Normalise the draft so what the form SHOWS is what will be SAVED. Legacy projects
+  // may have an undefined dispatchPolicy/reviewPolicy; the selects render a default
+  // for those, so we materialise that default into the draft up front — otherwise a
+  // save-without-touching-the-select would silently persist `undefined` (which the
+  // dispatcher reads as 'assigned-only' and the review gate reads as 'off'),
+  // contradicting the displayed value (Codex review).
+  const startEdit = (p: Project) => {
+    setDraft({
+      ...p,
+      dispatchPolicy: p.dispatchPolicy ?? 'pull-when-idle',
+      reviewPolicy: p.reviewPolicy ?? ((p.reviewerIds && p.reviewerIds.length) ? 'smart' : 'off')
+    });
+    setIsNew(false); setErr('');
+  };
   const cancel = () => { setDraft(null); setErr(''); };
   const patch = (p: Partial<Project>) => setDraft((d) => (d ? { ...d, ...p } : d));
 
@@ -135,6 +159,42 @@ export function ProjectsSettings() {
               onChange={(e) => patch({ primaryManagerId: e.target.value || null })} />
           </div>
           <div style={field}>
+            <span style={labelStyle}>Reviewers (agent ids)</span>
+            <input style={input}
+              value={(draft.reviewerIds ?? []).join(', ')}
+              placeholder="e.g. dwight, jim  (blank = gate off unless a policy + PM is set)"
+              onChange={(e) => patch({ reviewerIds: parseToolList(e.target.value) })} />
+            <span style={{ fontSize: 11, color: 'var(--cth-ink-500)', lineHeight: '15px' }}>
+              Independent reviewers who approve a worker's completed cards before they're accepted. A
+              reviewer is never the card's assignee (no self-review); the project manager above is
+              preferred as reviewer when the gate is active. Merge always stays human-only.
+            </span>
+          </div>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <div style={{ ...field, flex: 3 }}>
+              <span style={labelStyle}>Review policy</span>
+              <select style={{ ...input, fontFamily: 'var(--cth-font-mono)' }}
+                value={draft.reviewPolicy ?? ((draft.reviewerIds && draft.reviewerIds.length) ? 'smart' : 'off')}
+                onChange={(e) => patch({ reviewPolicy: e.target.value as Project['reviewPolicy'] })}>
+                {REVIEW_POLICY.map((r) => <option key={r.id} value={r.id}>{r.label}</option>)}
+              </select>
+            </div>
+            <div style={{ ...field, flex: 1 }}>
+              <span style={labelStyle}>Max fix rounds</span>
+              <input style={input} type="number" min={0} max={10}
+                value={draft.reviewMaxRounds != null ? draft.reviewMaxRounds : ''}
+                placeholder="1"
+                onChange={(e) => {
+                  const s = e.target.value.trim();
+                  patch({ reviewMaxRounds: s === '' ? undefined : Math.max(0, Math.min(10, Math.round(Number(s)))) });
+                }} />
+            </div>
+          </div>
+          <span style={{ fontSize: 11, color: 'var(--cth-ink-500)', lineHeight: '15px', marginTop: -4 }}>
+            The gate is OFF unless this project lists at least one reviewer, OR sets a non-Off policy
+            together with a project manager (who then reviews). A PM alone with no policy never gates.
+          </span>
+          <div style={field}>
             <span style={labelStyle}>Dispatch policy</span>
             <select style={{ ...input, fontFamily: 'var(--cth-font-mono)' }} value={draft.dispatchPolicy ?? 'pull-when-idle'}
               onChange={(e) => patch({ dispatchPolicy: e.target.value as Project['dispatchPolicy'] })}>
@@ -196,7 +256,7 @@ export function ProjectsSettings() {
                   {p.name} <code style={{ fontFamily: 'var(--cth-font-mono)', fontSize: 11, color: 'var(--cth-ink-500)', fontWeight: 400 }}>{p.id}</code>
                 </span>
                 <span style={{ fontSize: 11, color: 'var(--cth-ink-500)', fontFamily: 'var(--cth-font-mono)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {p.dispatchPolicy ?? 'pull-when-idle'}{p.primaryManagerId ? ` · PM: ${p.primaryManagerId}` : ''}{p.verifyCommand?.trim() ? ' · verify ✓' : ''}{p.repoRoot ? ` · ${p.repoRoot}` : ''}
+                  {p.dispatchPolicy ?? 'dispatch: unset'}{p.primaryManagerId ? ` · PM: ${p.primaryManagerId}` : ''}{(p.reviewerIds && p.reviewerIds.length) ? ` · review: ${p.reviewerIds.length}` : ''}{p.verifyCommand?.trim() ? ' · verify ✓' : ''}{p.repoRoot ? ` · ${p.repoRoot}` : ''}
                 </span>
               </div>
               <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>

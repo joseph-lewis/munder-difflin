@@ -436,6 +436,21 @@ export interface HarnessConfig {
    *  AC). Default OFF: the honest default is "survive sleep + catch up once on
    *  resume" (see the powerMonitor 'resume' handler), not "stay awake". */
   strongKeepalive?: boolean;
+  /**
+   * Auto-dispatch mode (#23) — whether idle workers autonomously pull eligible,
+   * project-scoped work. Ships OFF and is promoted deliberately:
+   *   - 'off'     (DEFAULT): the dispatcher does nothing — no ledger reads/writes,
+   *               no lease renewal, no lease reaping. Fully inert.
+   *   - 'observe': the dispatcher COMPUTES the matches it WOULD make and records a
+   *               content-free audit, but performs NO claim/send/renew/reap. Use
+   *               this to watch what auto-dispatch would do before trusting it.
+   *   - 'on'      : the dispatcher claims + delivers work to idle workers, renews
+   *               live leases, and reaps dead ones. Still per-project gated by
+   *               `Project.dispatchPolicy`, still God-triaged (only God-authored
+   *               cards are pulled), and merge stays human-only.
+   * The global mode is the FIRST gate; each project's `dispatchPolicy` is the second.
+   */
+  dispatchMode?: 'off' | 'observe' | 'on';
   /** Auto-update from GitHub releases (v0.3.4). Default ON. Packaged builds
    *  check on boot + every ~6h, download in the background, and show a
    *  "restart to update" toast — installation is always user-initiated. OFF
@@ -615,6 +630,7 @@ const DEFAULTS: HarnessConfig = {
   missions: [OPS_STANDUP_MISSION],
   notifications: false,
   strongKeepalive: false,
+  dispatchMode: 'off',
   autoUpdate: true,
   telemetryEnabled: true,
   multiWindow: true,

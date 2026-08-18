@@ -155,7 +155,15 @@ export class HookServer {
      *  file-mutating tool or a mutating shell command in the agent's cwd. The tracker
      *  diffs the worktree fingerprint across beats; a mutation attempt that leaves the
      *  tree unchanged is stall evidence. Optional so the server runs without it. */
-    private onMutationAttempt?: (agentId: string, toolName: string | undefined, toolInput: unknown, cwd: string | undefined, runtimeId: string | undefined) => void
+    private onMutationAttempt?: (agentId: string, toolName: string | undefined, toolInput: unknown, cwd: string | undefined, runtimeId: string | undefined) => void,
+    /** Availability seam (#23 auto-dispatch): every hook boundary is forwarded here
+     *  so the AvailabilityTracker can derive a trusted safe-idle signal from the raw
+     *  lifecycle events (Stop ⇒ idle; any working event ⇒ busy). The Notification
+     *  subtype (message/notificationType) is included so an "idle prompt" is treated
+     *  as idle, not busy. Telemetry events (Status/CostSample) ARE forwarded — the
+     *  tracker ignores them itself. Optional so the server runs without it.
+     *  Best-effort; a throw here never breaks a hook. */
+    private onBoundary?: (agentId: string | undefined, event: string, runtimeId: string | undefined, detail?: { message?: string; notificationType?: string }) => void
   ) {}
 
   start(): void {
@@ -218,6 +226,11 @@ export class HookServer {
     if (agentId && typeof p.transcript_path === 'string' && p.transcript_path) {
       this.transcriptPaths.set(agentId, p.transcript_path);
     }
+    // Feed the availability tracker on EVERY hook boundary (before any early return)
+    // so the auto-dispatcher's idle signal reflects the true, latest lifecycle state.
+    // Pass the Notification subtype so an idle prompt reads as idle, not busy.
+    // Best-effort — a throw here must never affect hook handling.
+    try { this.onBoundary?.(agentId, event, p.runtime_id ?? undefined, { message: p.message, notificationType: p.notification_type }); } catch { /* best-effort */ }
 
     // Status-line payloads carry the session's EXACT context accounting —
     // current tokens AND the real window size (200k vs 1M, which nothing else

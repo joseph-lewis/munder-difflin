@@ -95,15 +95,29 @@ export interface DiffSnapshot {
 
 export type EffectivePolicy = 'off' | 'smart' | 'every' | 'risky-only';
 
-/** Resolve the effective review policy for a project: an explicit policy wins; else
- *  'smart' when there are reviewers, else 'off'. Empty reviewer list ⇒ always 'off'. */
+/** Resolve the effective review policy for a project. The gate is ACTIVE when the
+ *  project either lists explicit `reviewerIds` OR sets an explicit non-'off'
+ *  `reviewPolicy` (in which case its `primaryManagerId` becomes an implicit
+ *  reviewer — see `reviewerCandidates`). An explicit policy always wins; when the
+ *  gate is active without an explicit policy it defaults to 'smart'; an inactive
+ *  project (no reviewers AND no explicit non-'off' policy) is 'off'.
+ *
+ *  `primaryManagerId` is passed so a project that names a PM + an explicit policy
+ *  (but lists no reviewerIds) still activates — the PM alone can gate it. A PM
+ *  WITHOUT an explicit policy stays 'off' (we never auto-gate legacy projects). */
 export function effectivePolicy(
   reviewerIds: string[] | undefined,
-  policy: EffectivePolicy | undefined
+  policy: EffectivePolicy | undefined,
+  primaryManagerId?: string | null
 ): EffectivePolicy {
-  const hasReviewers = Array.isArray(reviewerIds) && reviewerIds.length > 0;
-  if (!hasReviewers) return 'off';
-  if (policy === 'off' || policy === 'every' || policy === 'risky-only' || policy === 'smart') return policy;
+  const hasReviewers = Array.isArray(reviewerIds) && reviewerIds.filter((r) => typeof r === 'string' && !!r.trim()).length > 0;
+  const explicitPolicy = policy === 'every' || policy === 'risky-only' || policy === 'smart';
+  // The implicit PM only counts toward "active" when an explicit policy asks for
+  // review — never on its own (that would retroactively gate PM-only projects).
+  const pmActivates = explicitPolicy && !!primaryManagerId && typeof primaryManagerId === 'string';
+  if (policy === 'off') return 'off';
+  if (!hasReviewers && !pmActivates) return 'off';
+  if (explicitPolicy) return policy as EffectivePolicy;
   return 'smart';
 }
 
@@ -305,18 +319,59 @@ export function commandHashOf(command: string | undefined): string {
 // ─── Reviewer eligibility ─────────────────────────────────────────────────────
 
 /**
+ * Resolve the ordered set of reviewer CANDIDATES for a project, honouring the
+ * org hierarchy. This is the single place that decides WHO may review a card.
+ *
+ * The project's `primaryManagerId` is included as an IMPLICIT candidate — but
+ * ONLY when review is already explicitly active for the project (it has a
+ * non-empty `reviewerIds`, OR an explicit non-'off' `reviewPolicy`). This is the
+ * deliberate "only-when-active" rule (Codex plan review + human decision): we
+ * must NOT auto-gate every legacy project that merely names a PM, because that
+ * could retroactively block already-completed work. A PM-only project with no
+ * reviewers and no explicit policy stays ungated.
+ *
+ * The returned list is deduped and preserves an intent ordering (explicit
+ * reviewerIds first, then the implicit PM) — final ranking is applied in
+ * `pickReviewer` by org role.
+ */
+export function reviewerCandidates(proj: {
+  reviewerIds?: string[];
+  reviewPolicy?: EffectivePolicy;
+  primaryManagerId?: string | null;
+}): string[] {
+  const explicit = (proj.reviewerIds ?? []).filter((r): r is string => typeof r === 'string' && !!r.trim());
+  const hasExplicitReviewers = explicit.length > 0;
+  const policyActive = proj.reviewPolicy !== undefined && proj.reviewPolicy !== 'off';
+  const active = hasExplicitReviewers || policyActive;
+  const out: string[] = [...explicit];
+  // Include the PM implicitly ONLY when the gate is already active for this project.
+  if (active && proj.primaryManagerId && typeof proj.primaryManagerId === 'string') {
+    if (!out.includes(proj.primaryManagerId)) out.push(proj.primaryManagerId);
+  }
+  // Dedup while preserving order.
+  return [...new Set(out)];
+}
+
+/**
  * Pick an eligible reviewer for a card. A reviewer MUST be:
- *   - listed in the project's `reviewerIds`;
+ *   - a resolved candidate (project `reviewerIds`, plus the `primaryManagerId`
+ *     when the gate is active — see `reviewerCandidates`);
  *   - NOT the card's assignee (never self-review);
  *   - a LIVE agent (has a live PTY per `liveIds`) — a registry record alone isn't
  *     enough (an orphaned/gone worker can't review);
  *   - not archived, not the send-only assistant;
  *   - able to receive inbox work (checked by the caller via canReceiveInbox on its
  *     provider — passed in as `receivable`).
- * Preference: a reviewer on a DIFFERENT provider than the assignee (a different
- * "model family") is preferred, matching Homer's "reviewer never accepts its own
- * work" rule; if none differ, any eligible reviewer is used (better a same-family
- * independent reviewer than none). Returns the chosen id or null.
+ *
+ * Ranking honours the org hierarchy (#24 manager-review), tie-broken by provider
+ * family so the reviewer is a different "model family" than the assignee wherever
+ * possible (Homer's "reviewer never accepts its own work" rule):
+ *   TIER 1: the project's primaryManager (if a candidate);
+ *   TIER 2: other agents with orgRole === 'manager' | 'orchestrator';
+ *   TIER 3: everyone else (plain reviewers).
+ * Within each tier a different-provider candidate is preferred over a same-family
+ * one; a same-family independent reviewer still beats no reviewer at all.
+ * Returns the chosen id or null.
  */
 export function pickReviewer(args: {
   reviewerIds: string[];
@@ -324,20 +379,43 @@ export function pickReviewer(args: {
   liveIds: Set<string>;
   agents: Record<string, GateAgent>;
   receivable: (provider: string | undefined) => boolean;
+  /** The project's primary manager — ranked first among eligible candidates. */
+  primaryManagerId?: string | null;
+  /** The EXPLICIT reviewerIds from the project config (before the implicit PM was
+   *  merged in). A PM that appears here is an explicit reviewer and is trusted at
+   *  any role; a PM added ONLY implicitly must actually hold manager/orchestrator/god
+   *  rank to review — we never grant a plain worker implicit review authority over a
+   *  peer (Codex review; mirrors the escalation router's isUsableManager). */
+  explicitReviewerIds?: string[];
 }): string | null {
-  const { reviewerIds, assigneeId, liveIds, agents, receivable } = args;
+  const { reviewerIds, assigneeId, liveIds, agents, receivable, primaryManagerId, explicitReviewerIds } = args;
   const assigneeProvider = assigneeId ? agents[assigneeId]?.provider : undefined;
+  const isManager = (rid: string): boolean => {
+    const role = agents[rid]?.orgRole;
+    return role === 'manager' || role === 'orchestrator' || !!agents[rid]?.isGod;
+  };
+  const explicitSet = new Set(explicitReviewerIds ?? reviewerIds);
   const eligible = reviewerIds.filter((rid) => {
     if (!rid || rid === assigneeId) return false;
     const a = agents[rid];
     if (!a || a.archived || a.isAssistant) return false;
     if (!liveIds.has(rid)) return false;
+    // An IMPLICIT PM (not an explicit reviewer) must hold manager/orchestrator/god
+    // rank — a stale/mis-set PM pointing at a plain worker gets no review authority.
+    if (!explicitSet.has(rid) && !isManager(rid)) return false;
     return receivable(a.provider);
   });
   if (eligible.length === 0) return null;
-  // Prefer a different provider family than the assignee.
-  const differentFamily = eligible.find((rid) => agents[rid]?.provider !== assigneeProvider);
-  return differentFamily ?? eligible[0];
+  // Partition into hierarchy tiers, preserving input order within each.
+  const tier1 = eligible.filter((rid) => !!primaryManagerId && rid === primaryManagerId);
+  const tier2 = eligible.filter((rid) => rid !== primaryManagerId && isManager(rid));
+  const tier3 = eligible.filter((rid) => rid !== primaryManagerId && !isManager(rid));
+  for (const tier of [tier1, tier2, tier3]) {
+    if (tier.length === 0) continue;
+    const differentFamily = tier.find((rid) => agents[rid]?.provider !== assigneeProvider);
+    return differentFamily ?? tier[0];
+  }
+  return null;
 }
 
 // ─── Verdict parsing (fail-closed) ────────────────────────────────────────────
@@ -605,7 +683,7 @@ export class ReviewGateController {
     for (const task of tasks) {
       if (task.status !== 'done') continue;
       const proj = task.projectId ? projById.get(task.projectId) : undefined;
-      const policy = effectivePolicy(proj?.reviewerIds, proj?.reviewPolicy);
+      const policy = effectivePolicy(proj?.reviewerIds, proj?.reviewPolicy, proj?.primaryManagerId);
       const reviewOn = policy !== 'off';
       const verifyOn = this.verifyEnabled(proj);
       if (!reviewOn && !verifyOn) continue; // completion NOT gated for this project
@@ -725,7 +803,7 @@ export class ReviewGateController {
           && v.headSha === rr.headSha && v.commandHash === wantHash;
         if (!greenOk) {
           this.log(`review: PASS finalize ${key} — no matching green verification, re-gating`);
-          const p = effectivePolicy(proj.reviewerIds, proj.reviewPolicy);
+          const p = effectivePolicy(proj.reviewerIds, proj.reviewPolicy, proj.primaryManagerId);
           void this.runGate(t1, p, proj, this.verifyEnabled(proj))
             .catch((e) => this.log(`review: PASS finalize re-gate failed ${key}: ${e instanceof Error ? e.message : String(e)}`));
           return;
@@ -772,7 +850,7 @@ export class ReviewGateController {
             if (t3 && t3.status === 'done' && r3?.state === 'pending'
               && r3.attemptId === r.attemptId && r3.requestMessageId === r.requestMessageId) {
               this.log(`review: PASS finalize ${key} drifted (${res.reason}) — re-gating`);
-              const p = effectivePolicy(proj.reviewerIds, proj.reviewPolicy);
+              const p = effectivePolicy(proj.reviewerIds, proj.reviewPolicy, proj.primaryManagerId);
               void this.runGate(t3, p, proj, this.verifyEnabled(proj))
                 .catch((e) => this.log(`review: PASS drift re-gate failed ${key}: ${e instanceof Error ? e.message : String(e)}`));
             }
@@ -963,11 +1041,17 @@ export class ReviewGateController {
     const opened = this.deps.openReview(task.id, { baseSha: diff.baseSha, headSha: diff.headSha, diffHash: diff.diffHash });
     if (!opened.ok || !opened.attemptId) return;
     const reviewerId = pickReviewer({
-      reviewerIds: proj?.reviewerIds ?? [],
+      reviewerIds: reviewerCandidates({
+        reviewerIds: proj?.reviewerIds,
+        reviewPolicy: proj?.reviewPolicy,
+        primaryManagerId: proj?.primaryManagerId
+      }),
+      explicitReviewerIds: proj?.reviewerIds ?? [],
       assigneeId: task.assignee,
       liveIds: this.deps.liveIds(),
       agents: this.deps.readAgents(),
-      receivable: this.deps.receivable
+      receivable: this.deps.receivable,
+      primaryManagerId: proj?.primaryManagerId
     });
     if (!reviewerId) {
       // No independent reviewer online → PARK, never fail-open (Codex Q1).
@@ -1031,7 +1115,7 @@ export class ReviewGateController {
     // Drift observed by the probe itself ⇒ not the tree we would accept — re-gate.
     if ((probe?.kind === 'clean' || probe?.kind === 'dirty') && probe.headSha && probe.headSha !== diff.headSha) {
       this.log(`review: skip-accept ${task.id} — head drifted during recheck, re-gating`);
-      const p = effectivePolicy(proj?.reviewerIds, proj?.reviewPolicy);
+      const p = effectivePolicy(proj?.reviewerIds, proj?.reviewPolicy, proj?.primaryManagerId);
       void this.runGate(t2, p, proj, true)
         .catch((e) => this.log(`review: skip re-gate failed ${task.id}: ${e instanceof Error ? e.message : String(e)}`));
       return;
@@ -1098,7 +1182,7 @@ export class ReviewGateController {
           this.log(`review: empty verdict ${task.id} (infra attempt ${infraSoFar + 1}) — re-dispatching`);
           // Reviewer stage only (verification for this head is already cached on the
           // card). Fire-and-forget: onRouted stays sync; errors are logged, not thrown.
-          void this.dispatchReview(task, effectivePolicy(proj?.reviewerIds, proj?.reviewPolicy), proj)
+          void this.dispatchReview(task, effectivePolicy(proj?.reviewerIds, proj?.reviewPolicy, proj?.primaryManagerId), proj)
             .catch((e) => this.log(`review: redispatch (empty verdict) failed ${task.id}: ${e instanceof Error ? e.message : String(e)}`));
         } else {
           this.deps.blockInfra(task.id, 'empty_verdict');
@@ -1121,7 +1205,7 @@ export class ReviewGateController {
           // HEAD drifted ⇒ the tree changed (repair commit): re-run the FULL gate so
           // the deterministic verification re-runs against the NEW head before the
           // reviewer. openReview drops the stale (old-head) verification cache.
-          const p = effectivePolicy(proj?.reviewerIds, proj?.reviewPolicy);
+          const p = effectivePolicy(proj?.reviewerIds, proj?.reviewPolicy, proj?.primaryManagerId);
           void this.runGate(task, p, proj, this.verifyEnabled(proj))
             .catch((e) => this.log(`review: re-gate (stale PASS) failed ${task.id}: ${e instanceof Error ? e.message : String(e)}`));
           return;

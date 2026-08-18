@@ -79,6 +79,9 @@ test('an expired lease is reaped back to todo and becomes claimable again', asyn
   const after = hive.tasks().tasks[0];
   assert.equal(after.status, 'todo');
   assert.equal(after.lease, null);
+  // The stale assignee MUST be cleared too — otherwise the auto-dispatcher's
+  // already-assigned guard would reject the reaped card forever (never auto-recover).
+  assert.equal(after.assignee, undefined, 'reap clears the crashed worker assignee');
   assert.equal(hive.claimTask('T1', 'oscar-1').ok, true, 'reclaimable after reap');
 });
 
@@ -228,4 +231,75 @@ test('a duplicate-id ledger is rejected by the strict read (torn-write guard)', 
   const { home, hive } = await floor(t);
   fs.writeFileSync(path.join(home, 'hive', 'tasks.json'), JSON.stringify({ tasks: [card('X'), card('X')] }), 'utf8');
   assert.throws(() => hive.moveTask('X', 'done'), /duplicate id/i, 'strict read rejects duplicate ids');
+});
+
+// ─── #23 dispatch primitives (releaseClaim + foreign-write on claim/renew) ──────
+
+test('releaseClaim: undoes our EXACT pristine claim (todo/unassigned/unleased)', async (t) => {
+  const { hive } = await floor(t);
+  hive.writeTasks([card('T1', { rev: 0 })]);
+  const claim = hive.claimTask('T1', 'kevin-1', { expectRev: 0 });
+  assert.equal(claim.ok, true);
+  const rel = hive.releaseClaim('T1', 'kevin-1', { expectRev: claim.task.rev });
+  assert.equal(rel.ok, true, 'exact claim rolled back');
+  const t1 = hive.tasks().tasks[0];
+  assert.equal(t1.status, 'todo');
+  assert.equal(t1.assignee, undefined);
+  assert.equal(t1.lease, null);
+});
+
+test('releaseClaim: refuses when the card drifted (someone else already changed it)', async (t) => {
+  const { hive } = await floor(t);
+  hive.writeTasks([card('T1', { rev: 0 })]);
+  const claim = hive.claimTask('T1', 'kevin-1', { expectRev: 0 });
+  // A concurrent legitimate mutation bumps rev after our claim.
+  hive.patchTask('T1', { title: 'renamed' }, { expectRev: claim.task.rev });
+  const rel = hive.releaseClaim('T1', 'kevin-1', { expectRev: claim.task.rev });
+  assert.equal(rel.ok, false);
+  assert.equal(rel.reason, 'drifted', 'never clobbers a later legitimate change');
+  // The card is untouched by the failed rollback.
+  assert.equal(hive.tasks().tasks[0].title, 'renamed');
+});
+
+test('releaseClaim: refuses another agent trying to release our claim', async (t) => {
+  const { hive } = await floor(t);
+  hive.writeTasks([card('T1', { rev: 0 })]);
+  const claim = hive.claimTask('T1', 'kevin-1', { expectRev: 0 });
+  const rel = hive.releaseClaim('T1', 'oscar-1', { expectRev: claim.task.rev });
+  assert.equal(rel.ok, false);
+  assert.equal(rel.reason, 'drifted');
+});
+
+test('claimTask: stands down (foreign-write) when the tripwire latches mid-flight', async (t) => {
+  const { home, hive } = await floor(t);
+  hive.writeTasks([card('T1', { rev: 0 })]);
+  // Simulate an out-of-band edit to the ledger (an agent Edit tool clobbering it).
+  const p = path.join(home, 'hive', 'tasks.json');
+  const raw = JSON.parse(fs.readFileSync(p, 'utf8'));
+  raw.tasks[0].title = 'TAMPERED';
+  fs.writeFileSync(p, JSON.stringify(raw));
+  const r = hive.claimTask('T1', 'kevin-1', { expectRev: 0 });
+  assert.equal(r.ok, false);
+  assert.equal(r.reason, 'foreign-write', 'claim refuses to act on a foreign-written ledger');
+});
+
+test('renewLease: stands down (foreign-write) when the tripwire latches', async (t) => {
+  const { home, hive } = await floor(t);
+  hive.writeTasks([card('T1', { status: 'doing', assignee: 'kevin-1', lease: { agentId: 'kevin-1', at: 0, until: Date.now() + 60000 }, rev: 0 })]);
+  const p = path.join(home, 'hive', 'tasks.json');
+  const raw = JSON.parse(fs.readFileSync(p, 'utf8'));
+  raw.tasks[0].title = 'TAMPERED';
+  fs.writeFileSync(p, JSON.stringify(raw));
+  const r = hive.renewLease('T1', 'kevin-1');
+  assert.equal(r.ok, false);
+  assert.equal(r.reason, 'foreign-write');
+});
+
+test('claimTask: refuses a card already assigned to a DIFFERENT live worker', async (t) => {
+  const { hive } = await floor(t);
+  // Kevin holds a live lease on T1.
+  hive.writeTasks([card('T1', { status: 'doing', assignee: 'kevin-1', lease: { agentId: 'kevin-1', at: 0, until: Date.now() + 60000 }, rev: 0 })]);
+  const r = hive.claimTask('T1', 'oscar-1', { expectRev: 0 });
+  assert.equal(r.ok, false);
+  assert.equal(r.reason, 'not-claimable', 'never yanks a card from a live owner');
 });

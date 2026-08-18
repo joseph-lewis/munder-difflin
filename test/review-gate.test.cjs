@@ -203,6 +203,135 @@ test('pickReviewer: returns null when only the assignee is a reviewer', () => {
   assert.equal(chosen, null);
 });
 
+// ─── #24 manager-review: hierarchy preference + PM-implicit-when-active ────────
+
+test('pickReviewer: the primary manager is preferred over other eligible reviewers', () => {
+  const chosen = rg.pickReviewer({
+    reviewerIds: ['dwight', 'jim'],
+    assigneeId: 'kevin',
+    liveIds: new Set(['dwight', 'jim']),
+    agents: agents({
+      kevin: { id: 'kevin', provider: 'claude' },
+      dwight: { id: 'dwight', provider: 'claude', orgRole: 'worker' },
+      jim: { id: 'jim', provider: 'claude', orgRole: 'manager' }
+    }),
+    receivable: () => true,
+    primaryManagerId: 'jim'
+  });
+  assert.equal(chosen, 'jim', 'PM ranked first even though dwight is listed first');
+});
+
+test('pickReviewer: a manager (orgRole) beats a plain reviewer when no PM is eligible', () => {
+  const chosen = rg.pickReviewer({
+    reviewerIds: ['plain', 'boss'],
+    assigneeId: 'kevin',
+    liveIds: new Set(['plain', 'boss']),
+    agents: agents({
+      kevin: { id: 'kevin', provider: 'claude' },
+      plain: { id: 'plain', provider: 'claude', orgRole: 'worker' },
+      boss: { id: 'boss', provider: 'claude', orgRole: 'manager' }
+    }),
+    receivable: () => true,
+    primaryManagerId: null
+  });
+  assert.equal(chosen, 'boss', 'manager tier beats worker tier');
+});
+
+test('pickReviewer: within a tier, a different provider family still wins', () => {
+  const chosen = rg.pickReviewer({
+    reviewerIds: ['mgrSame', 'mgrDiff'],
+    assigneeId: 'kevin',
+    liveIds: new Set(['mgrSame', 'mgrDiff']),
+    agents: agents({
+      kevin: { id: 'kevin', provider: 'claude' },
+      mgrSame: { id: 'mgrSame', provider: 'claude', orgRole: 'manager' },
+      mgrDiff: { id: 'mgrDiff', provider: 'codex', orgRole: 'manager' }
+    }),
+    receivable: () => true
+  });
+  assert.equal(chosen, 'mgrDiff', 'different-family manager preferred within the manager tier');
+});
+
+test('pickReviewer: the PM is skipped if it is the assignee (no self-review), falls to next tier', () => {
+  const chosen = rg.pickReviewer({
+    reviewerIds: ['jim', 'dwight'],
+    assigneeId: 'jim',                 // the PM wrote the card
+    liveIds: new Set(['jim', 'dwight']),
+    agents: agents({
+      jim: { id: 'jim', provider: 'claude', orgRole: 'manager' },
+      dwight: { id: 'dwight', provider: 'claude', orgRole: 'worker' }
+    }),
+    receivable: () => true,
+    primaryManagerId: 'jim'
+  });
+  assert.equal(chosen, 'dwight', 'PM-as-assignee excluded; next eligible chosen');
+});
+
+test('pickReviewer: an IMPLICIT PM (not an explicit reviewer) must hold manager rank', () => {
+  // The PM points at a plain WORKER and is added only implicitly (policy-active, no
+  // explicit reviewers). It must NOT gain review authority — no eligible reviewer.
+  const chosen = rg.pickReviewer({
+    reviewerIds: ['pmWorker'],           // candidate list (PM merged in by reviewerCandidates)
+    explicitReviewerIds: [],             // ← PM is implicit, not explicitly listed
+    assigneeId: 'dev',
+    liveIds: new Set(['pmWorker', 'dev']),
+    agents: agents({
+      pmWorker: { id: 'pmWorker', provider: 'claude', orgRole: 'worker' },
+      dev: { id: 'dev', provider: 'claude', orgRole: 'worker' }
+    }),
+    receivable: () => true,
+    primaryManagerId: 'pmWorker'
+  });
+  assert.equal(chosen, null, 'a plain-worker implicit PM never reviews a peer');
+});
+
+test('pickReviewer: an EXPLICIT reviewer is trusted at any role (worker allowed if listed)', () => {
+  const chosen = rg.pickReviewer({
+    reviewerIds: ['peer'],
+    explicitReviewerIds: ['peer'],       // ← explicitly configured → trusted regardless of role
+    assigneeId: 'dev',
+    liveIds: new Set(['peer', 'dev']),
+    agents: agents({
+      peer: { id: 'peer', provider: 'claude', orgRole: 'worker' },
+      dev: { id: 'dev', provider: 'claude', orgRole: 'worker' }
+    }),
+    receivable: () => true,
+    primaryManagerId: null
+  });
+  assert.equal(chosen, 'peer', 'an explicitly-listed worker reviewer is honoured');
+});
+
+test('reviewerCandidates: PM is an implicit candidate ONLY when the gate is active', () => {
+  // Active via explicit reviewers → PM added.
+  assert.deepEqual(
+    rg.reviewerCandidates({ reviewerIds: ['dwight'], primaryManagerId: 'jim' }).sort(),
+    ['dwight', 'jim']
+  );
+  // Active via explicit non-off policy (no reviewers) → PM alone becomes a candidate.
+  assert.deepEqual(
+    rg.reviewerCandidates({ reviewerIds: [], reviewPolicy: 'every', primaryManagerId: 'jim' }),
+    ['jim']
+  );
+  // INACTIVE: a PM alone with no reviewers and no explicit policy → NOT gated.
+  assert.deepEqual(
+    rg.reviewerCandidates({ reviewerIds: [], primaryManagerId: 'jim' }),
+    []
+  );
+  // Explicit 'off' never activates even with a PM.
+  assert.deepEqual(
+    rg.reviewerCandidates({ reviewerIds: [], reviewPolicy: 'off', primaryManagerId: 'jim' }),
+    []
+  );
+});
+
+test('effectivePolicy: a PM + explicit policy activates even with no reviewerIds; PM alone does not', () => {
+  assert.equal(rg.effectivePolicy([], 'every', 'jim'), 'every', 'PM + every → active');
+  assert.equal(rg.effectivePolicy([], 'smart', 'jim'), 'smart', 'PM + smart → active');
+  assert.equal(rg.effectivePolicy([], undefined, 'jim'), 'off', 'PM alone (no policy) → off (no auto-gate)');
+  assert.equal(rg.effectivePolicy([], 'off', 'jim'), 'off', 'explicit off wins');
+  assert.equal(rg.effectivePolicy(['r1'], undefined, null), 'smart', 'reviewers alone still smart');
+});
+
 test('isVerdictReply: matches only the reviewer replying to the exact request', () => {
   const review = { reviewerId: 'oscar', requestMessageId: 'req-1' };
   assert.equal(rg.isVerdictReply({ from: 'oscar', in_reply_to: 'req-1' }, review), true);
