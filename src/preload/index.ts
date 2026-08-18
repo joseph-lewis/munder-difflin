@@ -309,6 +309,10 @@ export interface HarnessConfig {
   freeflowEnabled?: boolean;
   groqApiKey?: string;
   freeflowModel?: string;
+  /** Where Free Flow transcription runs: 'groq' (cloud, default) or 'local' (on-device whisper). */
+  freeflowProvider?: 'groq' | 'local';
+  /** On-device whisper model for local Free Flow dictation (default 'tiny.en'). */
+  freeflowWhisperModel?: 'tiny.en' | 'base.en' | 'small.en' | 'medium.en' | 'large-v3';
   /** Realtime Michael voice loop — true ONLY while a session holds the mic
    *  (renderer session sets it at start()/stop()); the main mic permission gate
    *  reads it. Default off. */
@@ -1283,13 +1287,25 @@ const api = {
    *  in main config; entry point B (hold-Option) is renderer-side, no hotkey here. */
   freeflowSetConfig: (patch: {
     enabled?: boolean; apiKey?: string; model?: string;
+    provider?: 'groq' | 'local';
+    whisperModel?: 'tiny.en' | 'base.en' | 'small.en' | 'medium.en' | 'large-v3';
   }): Promise<{ ok: boolean }> =>
     ipcRenderer.invoke('freeflow:setConfig', patch),
-  /** Transcribe one captured audio clip via Groq (the key stays in main; only the
-   *  audio bytes go in and the transcript comes back). Gated on the flag + a key. */
+  /** Free Flow readiness for the mic-button/hold-Option gates: the active provider
+   *  and whether it can transcribe right now (Groq key present, or local whisper+
+   *  ffmpeg on PATH). No secret ever crosses — booleans only. */
+  freeflowStatus: (arg?: { probeLocal?: boolean }): Promise<{
+    enabled: boolean; provider: 'groq' | 'local'; available: boolean;
+    hasGroqKey: boolean; localAvailable: boolean; localModel: string;
+  }> =>
+    ipcRenderer.invoke('freeflow:status', arg),
+  /** Transcribe one captured audio clip. With provider 'groq' the key stays in
+   *  main and the clip is uploaded; with 'local' the clip is transcribed
+   *  on-device (nothing leaves the machine). Only the audio bytes go in and the
+   *  transcript comes back. Gated on the flag + provider readiness. */
   freeflowTranscribe: (arg: {
     audio: ArrayBuffer | Uint8Array; mimeType?: string; filename?: string; language?: string;
-  }): Promise<{ ok: boolean; text?: string; error?: string }> =>
+  }): Promise<{ ok: boolean; text?: string; error?: string; busy?: boolean }> =>
     ipcRenderer.invoke('freeflow:transcribe', arg),
 
   // ─── Integrations registry (Phase 2 — labeled REST endpoints via the secret broker) ──

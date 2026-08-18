@@ -460,6 +460,16 @@ export interface HarnessConfig {
   groqApiKey?: string;
   /** Groq Whisper model id. Default 'whisper-large-v3-turbo' (fast, multilingual). */
   freeflowModel?: string;
+  /** Where Free Flow transcription runs. 'groq' (default) uploads the clip to
+   *  Groq's cloud Whisper; 'local' transcribes ENTIRELY on-device using the same
+   *  local whisper + ffmpeg CLIs the meeting recorder uses (no key, no network
+   *  for the audio — the first local run may download the model, though). Default
+   *  'groq' so existing installs are unchanged. */
+  freeflowProvider?: 'groq' | 'local';
+  /** Local (on-device) whisper model for Free Flow dictation. Defaults to the
+   *  fastest 'tiny.en' because dictation is short interactive speech where latency
+   *  matters more than meeting-grade accuracy. Validated against WhisperModel. */
+  freeflowWhisperModel?: 'tiny.en' | 'base.en' | 'small.en' | 'medium.en' | 'large-v3';
 
   // ─── Realtime Michael (premium speech-to-speech voice orchestrator) ─────────
   /** True ONLY while a Realtime Michael voice session is live: the renderer
@@ -567,6 +577,8 @@ const DEFAULTS: HarnessConfig = {
   freeflowEnabled: true,
   groqApiKey: undefined,
   freeflowModel: 'whisper-large-v3-turbo',
+  freeflowProvider: 'groq',
+  freeflowWhisperModel: 'tiny.en',
   realtimeVoiceEnabled: false,
   realtimeIdleDisconnectMs: 180_000,
   webhookEnabled: false,

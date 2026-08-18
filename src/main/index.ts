@@ -60,6 +60,7 @@ import {
   appendTriggerHistory, clearTriggerHistory, listTriggerHistory, updateTriggerHistory
 } from './triggerHistory';
 import { transcribeWithGroq, DEFAULT_GROQ_MODEL } from './freeflow';
+import { Transcriber, type WhisperModel } from './meeting/transcribe';
 import { registerRealtimeIpc } from './realtime';
 import { registerRealtimeActionIpc } from './realtimeActions';
 import { initCompletionWatcher } from './realtimeCompletionWatcher';
@@ -5019,28 +5020,111 @@ function upsertLegacyWebhookTrigger(patch: { secret?: string; enabled?: boolean 
 // the Fn key to Electron (electron#16714) and a faithful native Fn helper
 // (CGEventTap) is deferred; hold-Option is the human-chosen v1 activation.
 
+/** Valid on-device whisper models for Free Flow (mirrors WhisperModel). Anything
+ *  else is rejected so a bad config value can't reach the whisper CLI. */
+const FREEFLOW_WHISPER_MODELS: readonly WhisperModel[] = ['tiny.en', 'base.en', 'small.en', 'medium.en', 'large-v3'];
+
+/** Dedicated Free Flow local transcriber — its OWN instance (never the meeting
+ *  manager's), reading the Free Flow whisper model from config. Both instances
+ *  share the process-wide whisper slot inside transcribe.ts, so a meeting and a
+ *  dictation can't run whisper at the same time even though they're separate
+ *  objects. Lazily created; cache reset when the model/config changes on save. */
+let freeflowTranscriber: Transcriber | null = null;
+function getFreeflowTranscriber(): Transcriber {
+  if (!freeflowTranscriber) {
+    freeflowTranscriber = new Transcriber(() => {
+      const m = readConfig().freeflowWhisperModel;
+      return { model: (m && FREEFLOW_WHISPER_MODELS.includes(m) ? m : 'tiny.en') as WhisperModel };
+    });
+  }
+  return freeflowTranscriber;
+}
+
 ipcMain.handle('freeflow:setConfig', (_evt, patch: unknown) => {
-  const p = (patch ?? {}) as { enabled?: unknown; apiKey?: unknown; model?: unknown };
+  const p = (patch ?? {}) as { enabled?: unknown; apiKey?: unknown; model?: unknown; provider?: unknown; whisperModel?: unknown };
   const next: Partial<HarnessConfig> = {};
   if (typeof p.enabled === 'boolean') next.freeflowEnabled = p.enabled;
   // Trim string fields; an emptied key clears back to undefined.
   if (typeof p.apiKey === 'string') next.groqApiKey = p.apiKey.trim() || undefined;
   if (typeof p.model === 'string') next.freeflowModel = p.model.trim() || DEFAULT_GROQ_MODEL;
+  if (p.provider === 'groq' || p.provider === 'local') next.freeflowProvider = p.provider;
+  if (typeof p.whisperModel === 'string' && FREEFLOW_WHISPER_MODELS.includes(p.whisperModel as WhisperModel)) {
+    next.freeflowWhisperModel = p.whisperModel as HarnessConfig['freeflowWhisperModel'];
+  }
   writeConfig(next);
+  // The model may have changed; drop the transcriber's cached bin resolution so a
+  // freshly-installed whisper/ffmpeg is re-detected without an app restart.
+  try { freeflowTranscriber?.resetCache(); } catch { /* best-effort */ }
   return { ok: true };
 });
 
-/** Transcribe one captured audio clip via Groq. Gated on the flag + a key being
- *  present, so a disabled feature can NEVER reach the network. The Groq key stays
- *  in main — only the audio bytes cross IPC inbound and the transcript outbound. */
+/** Report Free Flow readiness for the renderer's mic-button/hold-Option gates:
+ *  the active provider, and whether it can actually transcribe right now (a Groq
+ *  key is present for 'groq', or local whisper+ffmpeg are on PATH for 'local').
+ *
+ *  IMPORTANT (perf): resolving the local whisper/ffmpeg CLIs runs a login-shell
+ *  `which`/`where` (a synchronous spawn with a 3s timeout each) whose result is
+ *  cached. We therefore only probe locally when we actually need to:
+ *    - provider === 'local' (the answer depends on it), OR
+ *    - the caller explicitly asks (`probeLocal: true` — the Settings picker),
+ *      which also FORCES a re-resolution so a whisper/ffmpeg installed after
+ *      first launch is picked up without an app restart.
+ *  For a default Groq user this makes startup status a pure key-presence read —
+ *  no shell spawn, no multi-second stall. */
+ipcMain.handle('freeflow:status', (_evt, arg?: unknown) => {
+  const cfg = readConfig();
+  const provider: 'groq' | 'local' = cfg.freeflowProvider === 'local' ? 'local' : 'groq';
+  const probeLocal = provider === 'local' || (arg as { probeLocal?: boolean } | undefined)?.probeLocal === true;
+
+  let localAvailable = false;
+  let localModel = cfg.freeflowWhisperModel ?? 'tiny.en';
+  if (probeLocal) {
+    const tr = getFreeflowTranscriber();
+    // An explicit probe (Settings) re-resolves so a freshly-installed CLI is seen;
+    // the provider==='local' gate path also benefits from a fresh answer.
+    tr.resetCache();
+    const st = tr.status();
+    localAvailable = st.available;
+    localModel = st.model;
+  }
+
+  const available = provider === 'local' ? localAvailable : !!cfg.groqApiKey;
+  return {
+    enabled: !!cfg.freeflowEnabled,
+    provider,
+    available,
+    hasGroqKey: !!cfg.groqApiKey,
+    localAvailable,
+    localModel
+  };
+});
+
+/** Transcribe one captured audio clip. Gated on the flag; for the 'groq' provider
+ *  a key must be present (so a keyless/disabled feature can NEVER reach the
+ *  network), for 'local' whisper+ffmpeg must be on PATH. The Groq key stays in
+ *  main; for local, the audio never leaves the machine — only the audio bytes
+ *  cross IPC inbound and the transcript outbound either way. */
 ipcMain.handle('freeflow:transcribe', async (_evt, arg: unknown) => {
   const cfg = readConfig();
   if (!cfg.freeflowEnabled) return { ok: false, error: 'Free Flow is disabled' };
-  if (!cfg.groqApiKey) return { ok: false, error: 'no Groq API key set' };
   const a = (arg ?? {}) as { audio?: unknown; mimeType?: unknown; filename?: unknown; language?: unknown };
   if (!(a.audio instanceof ArrayBuffer) && !(a.audio instanceof Uint8Array)) {
     return { ok: false, error: 'no audio' };
   }
+  const provider: 'groq' | 'local' = cfg.freeflowProvider === 'local' ? 'local' : 'groq';
+
+  if (provider === 'local') {
+    const bytes = a.audio instanceof ArrayBuffer ? new Uint8Array(a.audio) : a.audio;
+    const out = await getFreeflowTranscriber().transcribeClip(
+      bytes,
+      typeof a.mimeType === 'string' ? a.mimeType : undefined
+    );
+    if (out.ok) analytics.trackFeature('voice_dictation');
+    return out;
+  }
+
+  // provider === 'groq'
+  if (!cfg.groqApiKey) return { ok: false, error: 'no Groq API key set' };
   const out = await transcribeWithGroq({
     apiKey: cfg.groqApiKey,
     audio: a.audio,
@@ -5794,6 +5878,12 @@ app.whenReady().then(() => {
   // live session. Force it closed at startup (a real session re-opens it via
   // setMicGate(true)); macOS TCC stays a second gate regardless.
   if (readConfig().realtimeVoiceEnabled) writeConfig({ realtimeVoiceEnabled: false });
+
+  // Free Flow local-transcription crash recovery: a dictation that died mid-run
+  // (hard crash before its `finally` swept the temp dir) can leave a md-freeflow-*
+  // dir in the OS temp. Sweep any orphans at startup. Best-effort; only touches
+  // our own prefix.
+  void Transcriber.sweepStaleClipDirs();
 
   // Anonymous product analytics (PostHog) — the full contract lives in
   // TELEMETRY.md. No-op unless a build-time key was injected (official releases

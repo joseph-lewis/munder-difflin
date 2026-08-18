@@ -394,6 +394,7 @@ export function SettingsModal({ config, onClose, initialSection }: SettingsModal
   // --- Free Flow (voice dictation → message queue) ---
   const setFreeflowEnabledStore = useStore((s) => s.setFreeflowEnabled);
   const setHasGroqKeyStore = useStore((s) => s.setHasGroqKey);
+  const setFreeflowAvailableStore = useStore((s) => s.setFreeflowAvailable);
   // Talk (Realtime Michael) is gated on the OpenAI key — read the live presence
   // boolean so the Realtime Michael section can show its enabled/disabled status.
   const hasOpenAiKey = useStore((s) => s.hasOpenAiKey);
@@ -425,6 +426,11 @@ export function SettingsModal({ config, onClose, initialSection }: SettingsModal
   const [showGroqKey, setShowGroqKey] = useState(false);
   const [freeflowBusy, setFreeflowBusy] = useState(false);
   const [freeflowNote, setFreeflowNote] = useState('');
+  // Transcription provider: 'groq' (cloud, default) or 'local' (on-device whisper).
+  const [freeflowProvider, setFreeflowProvider] = useState<'groq' | 'local'>(config.freeflowProvider === 'local' ? 'local' : 'groq');
+  const [freeflowWhisperModel, setFreeflowWhisperModel] = useState<'tiny.en' | 'base.en' | 'small.en' | 'medium.en' | 'large-v3'>(config.freeflowWhisperModel ?? 'tiny.en');
+  // Whether on-device whisper+ffmpeg are actually installed (probed in main).
+  const [freeflowLocalAvailable, setFreeflowLocalAvailable] = useState<boolean | null>(null);
   // rt-9 idle-tunable: realtime voice idle auto-disconnect window (ms); 0 = never.
   const [idleDisconnectMs, setIdleDisconnectMs] = useState<number>(
     (config as HarnessConfig).realtimeIdleDisconnectMs ?? 180_000
@@ -452,8 +458,15 @@ export function SettingsModal({ config, onClose, initialSection }: SettingsModal
       setFreeflowEnabled(cc.freeflowEnabled !== false);
       setGroqKey(cc.groqApiKey ?? '');
       setFreeflowModel(cc.freeflowModel ?? 'whisper-large-v3-turbo');
+      setFreeflowProvider(cc.freeflowProvider === 'local' ? 'local' : 'groq');
+      setFreeflowWhisperModel(cc.freeflowWhisperModel ?? 'tiny.en');
       setIdleDisconnectMs((c as HarnessConfig).realtimeIdleDisconnectMs ?? 180_000);
     }).catch(() => { /* keep prop-seeded values */ });
+    // Probe whether on-device whisper+ffmpeg are installed (main resolves PATH).
+    // probeLocal forces a fresh resolution so a CLI installed after first launch
+    // is picked up on reopening Settings (the status cache is otherwise sticky).
+    window.cth.freeflowStatus({ probeLocal: true }).then((s) => { if (alive) setFreeflowLocalAvailable(!!s.localAvailable); })
+      .catch(() => { /* leave unknown */ });
     window.cth.kgStatus().then((s) => { if (alive) setKgDocCount(s.docCount); })
       .catch(() => { /* status unavailable */ });
     // Hydrate live connection state + the persisted Request URL: the
@@ -643,12 +656,21 @@ export function SettingsModal({ config, onClose, initialSection }: SettingsModal
       await window.cth.freeflowSetConfig({
         enabled,
         apiKey: groqKey,
-        model: freeflowModel.trim() || 'whisper-large-v3-turbo'
+        model: freeflowModel.trim() || 'whisper-large-v3-turbo',
+        provider: freeflowProvider,
+        whisperModel: freeflowWhisperModel
       });
       setFreeflowEnabledStore(enabled);
       // Mirror boolean key-presence so the voice button enables/disables live
       // without an app restart (presence only — never the key value).
       setHasGroqKeyStore(!!groqKey.trim());
+      // Re-probe provider-agnostic readiness (Groq key OR local whisper) so the
+      // composer mic button + hold-Option gate flip live without a restart.
+      try {
+        const st = await window.cth.freeflowStatus({ probeLocal: true });
+        setFreeflowAvailableStore(!!st.available);
+        setFreeflowLocalAvailable(!!st.localAvailable);
+      } catch { /* leave prior readiness */ }
       setFreeflowNote('saved');
     } catch (e) {
       setFreeflowNote(e instanceof Error ? e.message : String(e));
@@ -1777,7 +1799,7 @@ export function SettingsModal({ config, onClose, initialSection }: SettingsModal
                               Free Flow (voice dictation)
                             </span>
                             <span style={{ fontSize: 12, lineHeight: '16px', color: 'var(--cth-ink-500)' }}>
-                              Push-to-talk dictation: speak, and Groq Whisper drops the text into the queue composer.
+                              Push-to-talk dictation: speak, and Whisper drops the text into the queue composer — via Groq cloud or fully on-device.
                             </span>
                           </div>
                           <PixelButton
@@ -1792,35 +1814,75 @@ export function SettingsModal({ config, onClose, initialSection }: SettingsModal
 
                         {freeflowEnabled && (
                           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                            {/* Groq API key — stored in main config, used only there. */}
-                            <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                              <span style={slackLabelStyle}>Groq API key</span>
-                              <div style={{ display: 'flex', gap: 6 }}>
-                                <input
-                                  type={showGroqKey ? 'text' : 'password'}
-                                  value={groqKey}
-                                  onChange={(e) => setGroqKey(e.target.value)}
-                                  placeholder="gsk_... (get a free key at console.groq.com)"
-                                  style={{ ...slackInputStyle, fontFamily: 'var(--cth-font-mono)' }}
-                                />
-                                <PixelButton variant="secondary" size="sm" onClick={() => setShowGroqKey((v) => !v)} disabled={!groqKey}>
-                                  {showGroqKey ? 'hide' : 'show'}
-                                </PixelButton>
-                              </div>
-                            </label>
-
-                            {/* Model picker */}
+                            {/* Transcription provider: cloud (Groq) vs on-device (local whisper). */}
                             <label style={{ display: 'flex', flexDirection: 'column', gap: 4, width: 280 }}>
-                              <span style={slackLabelStyle}>Model</span>
+                              <span style={slackLabelStyle}>Transcription</span>
                               <select
-                                value={freeflowModel}
-                                onChange={(e) => setFreeflowModel(e.target.value)}
+                                value={freeflowProvider}
+                                onChange={(e) => setFreeflowProvider(e.target.value === 'local' ? 'local' : 'groq')}
                                 style={{ ...slackInputStyle, fontFamily: 'var(--cth-font-mono)' }}
                               >
-                                <option value="whisper-large-v3-turbo">whisper-large-v3-turbo (fast)</option>
-                                <option value="whisper-large-v3">whisper-large-v3 (accurate)</option>
+                                <option value="groq">Groq cloud (fast, needs a key)</option>
+                                <option value="local">On-device Whisper (private, no key)</option>
                               </select>
                             </label>
+
+                            {freeflowProvider === 'groq' ? (
+                              <>
+                                {/* Groq API key — stored in main config, used only there. */}
+                                <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                                  <span style={slackLabelStyle}>Groq API key</span>
+                                  <div style={{ display: 'flex', gap: 6 }}>
+                                    <input
+                                      type={showGroqKey ? 'text' : 'password'}
+                                      value={groqKey}
+                                      onChange={(e) => setGroqKey(e.target.value)}
+                                      placeholder="gsk_... (get a free key at console.groq.com)"
+                                      style={{ ...slackInputStyle, fontFamily: 'var(--cth-font-mono)' }}
+                                    />
+                                    <PixelButton variant="secondary" size="sm" onClick={() => setShowGroqKey((v) => !v)} disabled={!groqKey}>
+                                      {showGroqKey ? 'hide' : 'show'}
+                                    </PixelButton>
+                                  </div>
+                                </label>
+
+                                {/* Model picker */}
+                                <label style={{ display: 'flex', flexDirection: 'column', gap: 4, width: 280 }}>
+                                  <span style={slackLabelStyle}>Model</span>
+                                  <select
+                                    value={freeflowModel}
+                                    onChange={(e) => setFreeflowModel(e.target.value)}
+                                    style={{ ...slackInputStyle, fontFamily: 'var(--cth-font-mono)' }}
+                                  >
+                                    <option value="whisper-large-v3-turbo">whisper-large-v3-turbo (fast)</option>
+                                    <option value="whisper-large-v3">whisper-large-v3 (accurate)</option>
+                                  </select>
+                                </label>
+                              </>
+                            ) : (
+                              <>
+                                {/* On-device whisper model. tiny.en is fastest for short dictation. */}
+                                <label style={{ display: 'flex', flexDirection: 'column', gap: 4, width: 280 }}>
+                                  <span style={slackLabelStyle}>On-device model</span>
+                                  <select
+                                    value={freeflowWhisperModel}
+                                    onChange={(e) => setFreeflowWhisperModel(e.target.value as typeof freeflowWhisperModel)}
+                                    style={{ ...slackInputStyle, fontFamily: 'var(--cth-font-mono)' }}
+                                  >
+                                    <option value="tiny.en">tiny.en (fastest)</option>
+                                    <option value="base.en">base.en (balanced)</option>
+                                    <option value="small.en">small.en (accurate)</option>
+                                  </select>
+                                </label>
+                                <span style={{ fontSize: 12, lineHeight: '16px', color: freeflowLocalAvailable === false ? 'var(--cth-danger-600, #b3261e)' : 'var(--cth-ink-500)' }}>
+                                  {freeflowLocalAvailable === null
+                                    ? 'Checking for on-device Whisper…'
+                                    : freeflowLocalAvailable
+                                    ? 'On-device Whisper ready — audio never leaves this Mac (the first run may download the model).'
+                                    : 'On-device Whisper needs the `whisper` (openai-whisper) and `ffmpeg` CLIs on your PATH. Install them, then reopen Settings.'}
+                                </span>
+                              </>
+                            )}
 
                             <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
                               <PixelButton variant="ghost" size="sm" onClick={() => saveFreeflow()} disabled={freeflowBusy}>

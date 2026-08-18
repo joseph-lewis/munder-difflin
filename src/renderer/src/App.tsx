@@ -100,6 +100,12 @@ export function App() {
       // show the voice button disabled-with-tooltip when Free Flow is on but no
       // Groq key is set (Settings keeps this in sync on save).
       useStore.getState().setHasGroqKey(!!c.groqApiKey);
+      // Provider-agnostic Free Flow readiness (Groq key present, OR local
+      // whisper+ffmpeg on PATH) so the mic button + hold-Option gate consistently.
+      // A separate cheap IPC because local availability needs a PATH probe in main.
+      window.cth.freeflowStatus().then((s) => {
+        if (!cancelled) useStore.getState().setFreeflowAvailable(!!s.available);
+      }).catch(() => { /* leave default false */ });
       // Mirror the active office theme so OfficeFloor renders it (gated on the
       // tvShowOffices flag; off = always the office). Settings keeps this synced.
       useStore.getState().setOfficeTheme(c.tvShowOffices ? (c.officeTheme ?? 'office') : 'office');
