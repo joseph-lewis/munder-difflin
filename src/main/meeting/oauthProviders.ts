@@ -17,7 +17,9 @@
  *
  * OVERRIDE ORDER (first non-empty wins):
  *   1. env  MD_GOOGLE_OAUTH_CLIENT_ID / MD_MS_OAUTH_CLIENT_ID
- *   2. built-in placeholder below (empty by default → the flow reports "not configured"
+ *   2. config  oauthClientIds.{google,microsoft} (persisted; survives a Finder/Dock
+ *      launch that does NOT inherit ~/.zshrc env exports on macOS).
+ *   3. built-in placeholder below (empty by default → the flow reports "not configured"
  *      with a link to the setup doc, rather than launching a broken browser round-trip).
  */
 import type { OAuthProviderId } from '../../shared/integrations';
@@ -76,6 +78,25 @@ function envId(key: string): string {
   return typeof v === 'string' ? v.trim() : '';
 }
 
+/** Client id for a provider: env first, then the persisted config fallback.
+ *  The config path matters because a Finder/Dock launch on macOS does NOT inherit
+ *  interactive-shell (~/.zshrc) env exports, so an env-only lookup silently greys out
+ *  the sign-in buttons. `readConfig` is imported lazily to avoid any import cycle and
+ *  to tolerate a config read that isn't ready yet (returns '' → "not configured"). */
+function resolveClientId(provider: OAuthProviderId, envKey: string): string {
+  const fromEnv = envId(envKey);
+  if (fromEnv) return fromEnv;
+  try {
+    // Lazy require so this leaf module never forms a static cycle with config.ts.
+    // eslint-disable-next-line @typescript-eslint/no-var-requires, @typescript-eslint/no-require-imports
+    const { readConfig } = require('../config') as typeof import('../config');
+    const v = readConfig().oauthClientIds?.[provider];
+    return typeof v === 'string' ? v.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
 export function providerSpec(id: OAuthProviderId): OAuthProviderSpec {
   if (id === 'google') {
     return {
@@ -84,7 +105,7 @@ export function providerSpec(id: OAuthProviderId): OAuthProviderSpec {
       authUrl: 'https://accounts.google.com/o/oauth2/v2/auth',
       tokenUrl: 'https://oauth2.googleapis.com/token',
       tokenHost: 'oauth2.googleapis.com',
-      clientId: envId('MD_GOOGLE_OAUTH_CLIENT_ID'),
+      clientId: resolveClientId('google', 'MD_GOOGLE_OAUTH_CLIENT_ID'),
       scopes: GOOGLE_SCOPES,
       loopbackHost: '127.0.0.1',
       callbackPath: 'random',
@@ -102,7 +123,7 @@ export function providerSpec(id: OAuthProviderId): OAuthProviderSpec {
     authUrl: 'https://login.microsoftonline.com/common/oauth2/v2.0/authorize',
     tokenUrl: 'https://login.microsoftonline.com/common/oauth2/v2.0/token',
     tokenHost: 'login.microsoftonline.com',
-    clientId: envId('MD_MS_OAUTH_CLIENT_ID'),
+    clientId: resolveClientId('microsoft', 'MD_MS_OAUTH_CLIENT_ID'),
     scopes: MS_SCOPES,
     // MS ignores the port but matches the PATH for localhost redirects, so we use the
     // ROOT path and register exactly `http://localhost` in the Entra app (see

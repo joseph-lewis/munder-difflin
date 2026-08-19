@@ -454,6 +454,13 @@ export interface HarnessConfig {
    *  tokens live encrypted under `oauth:<id>` in the safeStorage secret file, never
    *  here. Default []. */
   connectedAccounts?: ConnectedAccount[];
+  /** Public OAuth client IDs for the "Sign in with Google / Microsoft" buttons.
+   *  A CONFIG-FILE fallback for the `MD_GOOGLE_OAUTH_CLIENT_ID` /
+   *  `MD_MS_OAUTH_CLIENT_ID` env vars, so sign-in works even when MD is launched
+   *  from Finder/Dock (a GUI launch does NOT inherit ~/.zshrc exports on macOS).
+   *  Env wins when set; this is used only when the matching env var is empty.
+   *  These are PUBLIC client ids (no secret) — safe to persist. Default {}. */
+  oauthClientIds?: { google?: string; microsoft?: string };
   /** Default per-worker TOTAL-token cap (input+output+cache) applied to every
    *  god-triggered ephemeral worker; a worker's own spawn-request `tokenCap`
    *  overrides it. When the effective cap is exceeded the worker is reaped (its
