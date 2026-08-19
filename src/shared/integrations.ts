@@ -80,6 +80,45 @@ export interface IntegrationRecord {
   updatedAt: number;
 }
 
+/** OAuth providers we run an interactive "Sign in with …" flow for. Distinct from
+ *  IntegrationProvider (which tags REST records): an account can back multiple
+ *  resources (Gmail + Google Calendar; Outlook mail + calendar). */
+export type OAuthProviderId = 'google' | 'microsoft';
+
+/** A connected OAuth ACCOUNT — the durable result of a "Sign in with Google/Microsoft"
+ *  flow. METADATA ONLY: this crosses IPC and lives in config.json, so it carries NO
+ *  tokens. The access/refresh tokens live encrypted in the separate safeStorage secret
+ *  file under the handle `oauth:<id>` (see src/main/oauthStore.ts). Codex plan review:
+ *  keep account lifecycle SEPARATE from the broker's header-injection vocabulary. */
+export interface ConnectedAccount {
+  /** Stable slug, unique (INTEGRATION_SLUG_RE). Seeds the secret handle `oauth:<id>`. */
+  id: string;
+  /** Which interactive flow minted it. */
+  provider: OAuthProviderId;
+  /** The signed-in identity for display (email/UPN). Best-effort, may be '' until first
+   *  userinfo/me call. Never a token. */
+  label: string;
+  /** Granted scopes (space-joined at mint time), so the UI can show what this account
+   *  can read and detect when a scope upgrade (relink) is needed. */
+  scopes: string[];
+  /** Redacted connection state, surfaced to the renderer. Never a token/error body. */
+  status: 'connected' | 'refreshing' | 'needs_relink' | 'error';
+  /** Whether office WORKER agents (not just the main process) may use this account's
+   *  resources through the broker. Default FALSE — durable whole-mailbox/calendar
+   *  access is main-only until explicitly shared (Codex plan review). */
+  exposeToWorkers?: boolean;
+  /** epoch ms. */
+  createdAt: number;
+  /** epoch ms. */
+  updatedAt: number;
+}
+
+/** The encrypted-secret handle for a connected account (1:1). Distinct namespace from
+ *  integration secrets (`int:<id>`) so the two never collide. */
+export function oauthRefFor(id: string): string {
+  return `oauth:${id}`;
+}
+
 /** A preset that seeds an IntegrationRecord. Dwight extends the catalog by appending
  *  to INTEGRATION_TEMPLATES — no broker or registry changes needed. */
 export interface IntegrationTemplate {

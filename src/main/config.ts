@@ -11,7 +11,7 @@ import {
 } from '../shared/agentProvider';
 import { defaultMcpDefaults } from '../shared/mcpCatalog';
 import { expandTilde } from './fs';
-import type { IntegrationRecord } from '../shared/integrations';
+import type { IntegrationRecord, ConnectedAccount } from '../shared/integrations';
 import {
   DEFAULT_CONTEXT_TRIGGER,
   DEFAULT_ORG_TRIGGER,
@@ -231,6 +231,46 @@ export interface MeetingConfig {
   jiraIntegrationId?: string;
   gmailIntegrationId?: string;
   outlookIntegrationId?: string;
+  // ── Auto-ARM (Phase J) ──
+  // "Auto-arm" is NEVER silent recording. When a meeting/call is detected (live
+  // window) or a calendar event with a join link is in progress, the app pops a
+  // pre-focused "Record now" prompt (OS notification + in-app banner) with a
+  // countdown. The user still confirms with one click (or lets the countdown elapse
+  // if they opted into countdown-auto-accept). Default OFF. This is the safest
+  // interpretation of "auto-record without asking me": it surfaces + pre-focuses the
+  // action, and (optionally) auto-accepts after a visible countdown you can cancel.
+  /** Master auto-arm switch. When on, a detected meeting/live-calendar-event raises a
+   *  pre-focused Record prompt instead of a passive suggestion. Default false. */
+  autoArm?: boolean;
+  /** When auto-armed, also auto-ACCEPT the prompt after `autoArmCountdownMs` unless
+   *  the user cancels. false = the prompt is raised + focused but still needs a click
+   *  (pure auto-arm). true = closest to "records without asking" but still cancellable
+   *  during the visible countdown. Default false. */
+  autoArmCountdownAccept?: boolean;
+  /** Visible countdown (ms) before an auto-accept fires. Min 3000, default 5000. */
+  autoArmCountdownMs?: number;
+  /** Absolute safety ceiling (ms) for any AUTO-started recording, so a call that
+   *  leaves its window open can't record forever. Default 4h. Manual recordings are
+   *  unaffected. */
+  autoRecordMaxMs?: number;
+  // ── Calendar (Phase J) ──
+  /** Enable calendar reading (upcoming events + calendar-correlated auto-arm).
+   *  Independent of the recorder master switch so "what's on tomorrow" works even
+   *  with recording off. Default false. */
+  calendarEnabled?: boolean;
+  /** Also auto-arm from calendar: when an event with a recognised online-meeting
+   *  join link is live (now within [start-leadMs, end]) AND its app window is on
+   *  screen, raise the Record prompt. Default false. */
+  autoArmFromCalendar?: boolean;
+  /** Lead time (ms) before an event's start to consider it "live" for arming.
+   *  Default 60000 (1 min). */
+  autoArmLeadMs?: number;
+  /** OAuth account ids (see ConnectedAccount) whose calendars are polled. Empty =
+   *  none. Multiple accounts/providers supported simultaneously. */
+  calendarAccountIds?: string[];
+  /** One-time consent version the user accepted when enabling automation. Main-owned;
+   *  bumped if the consent copy materially changes. Undefined = never consented. */
+  autoArmConsentVersion?: number;
 }
 
 /** A first-class project the office works on. Projects are the unit of ownership
@@ -409,6 +449,11 @@ export interface HarnessConfig {
    *  handle, never the secret value (secrets live encrypted in a separate file via
    *  Electron safeStorage — see src/main/integrations.ts). Default []. */
   integrations?: IntegrationRecord[];
+  /** Connected OAuth accounts (Phase J) — durable "Sign in with Google/Microsoft"
+   *  results backing Gmail/Outlook mail + Google/Graph calendar. METADATA ONLY:
+   *  tokens live encrypted under `oauth:<id>` in the safeStorage secret file, never
+   *  here. Default []. */
+  connectedAccounts?: ConnectedAccount[];
   /** Default per-worker TOTAL-token cap (input+output+cache) applied to every
    *  god-triggered ephemeral worker; a worker's own spawn-request `tokenCap`
    *  overrides it. When the effective cap is exceeded the worker is reaped (its
@@ -685,8 +730,18 @@ const DEFAULTS: HarnessConfig = {
     obsidianFolder: 'Meetings',
     meLabel: 'Me',
     processingAgentIds: [],
-    crossRefRepoPaths: []
-  }
+    crossRefRepoPaths: [],
+    // Auto-arm + calendar — ALL OFF by default (never silent, never surprising).
+    autoArm: false,
+    autoArmCountdownAccept: false,
+    autoArmCountdownMs: 5000,
+    autoRecordMaxMs: 4 * 60 * 60_000,
+    calendarEnabled: false,
+    autoArmFromCalendar: false,
+    autoArmLeadMs: 60_000,
+    calendarAccountIds: []
+  },
+  connectedAccounts: []
 };
 
 function configPath(): string {

@@ -17,7 +17,7 @@
  * Contract: hive/docs/integrations-spec.md.
  */
 import { app, safeStorage } from 'electron';
-import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync, openSync, closeSync, fsyncSync, renameSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import {
   type IntegrationRecord,
@@ -99,7 +99,24 @@ function readSecretBlob(): Record<string, string> {
 function writeSecretBlob(blob: Record<string, string>): void {
   const p = secretsPath();
   mkdirSync(dirname(p), { recursive: true });
-  writeFileSync(p, JSON.stringify(blob, null, 2), { encoding: 'utf8', mode: 0o600 });
+  // ATOMIC write: a crash mid-write on the live file would corrupt EVERY stored
+  // secret (Codex plan review). Write to a temp sibling, fsync, then rename — rename
+  // is atomic on the same filesystem, so a reader ever sees the whole old or whole
+  // new blob, never a torn half.
+  const tmp = `${p}.tmp-${process.pid}-${Date.now()}`;
+  try {
+    const fd = openSync(tmp, 'w', 0o600);
+    try {
+      writeFileSync(fd, JSON.stringify(blob, null, 2), { encoding: 'utf8' });
+      try { fsyncSync(fd); } catch { /* fsync best-effort */ }
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(tmp, p);
+  } catch (e) {
+    try { rmSync(tmp, { force: true }); } catch { /* best-effort cleanup */ }
+    throw e;
+  }
 }
 
 /** Store a secret ENCRYPTED. Fail closed if OS encryption is unavailable (never
@@ -139,6 +156,65 @@ export function getSecret(secretRef: string | undefined): string | undefined {
 export function hasSecret(secretRef: string | undefined): boolean {
   if (!secretRef) return false;
   return !!readSecretBlob()[secretRef];
+}
+
+// ─── OAuth token bundles (Phase J) ───────────────────────────────────────────
+// OAuth accounts reuse the SAME encrypted-at-rest store, under the distinct
+// `oauth:<id>` handle namespace, but store a JSON TOKEN BUNDLE rather than a raw
+// string. Schema-validated + length-bounded before acceptance (Codex plan review:
+// never trust decrypted JSON blindly).
+
+/** The persisted token bundle for a connected OAuth account. Tokens ONLY — the
+ *  displayable account metadata lives in config's ConnectedAccount. */
+export interface OAuthTokenBundle {
+  /** Schema version for forward migration. */
+  v: 1;
+  provider: 'google' | 'microsoft';
+  accessToken: string;
+  /** Long-lived; may be rotated by the provider on refresh (Microsoft) or preserved
+   *  across refreshes even when omitted from a refresh response (Google). */
+  refreshToken: string;
+  /** epoch ms when the access token expires. */
+  expiresAt: number;
+  /** Space-joined granted scopes at mint/refresh. */
+  scope: string;
+  /** Token type, normally 'Bearer'. */
+  tokenType: string;
+}
+
+const MAX_TOKEN_LEN = 8192; // a sane ceiling; real tokens are < 4KB
+
+function isValidBundle(x: unknown): x is OAuthTokenBundle {
+  if (!x || typeof x !== 'object') return false;
+  const b = x as Record<string, unknown>;
+  if (b.v !== 1) return false;
+  if (b.provider !== 'google' && b.provider !== 'microsoft') return false;
+  if (typeof b.accessToken !== 'string' || !b.accessToken || b.accessToken.length > MAX_TOKEN_LEN) return false;
+  if (typeof b.refreshToken !== 'string' || b.refreshToken.length > MAX_TOKEN_LEN) return false;
+  if (typeof b.expiresAt !== 'number' || !Number.isFinite(b.expiresAt)) return false;
+  if (typeof b.scope !== 'string' || b.scope.length > MAX_TOKEN_LEN) return false;
+  if (typeof b.tokenType !== 'string' || b.tokenType.length > 64) return false;
+  return true;
+}
+
+/** Persist a token bundle for an OAuth account (encrypted). Fail-closed like setSecret. */
+export function setOAuthTokens(ref: string, bundle: OAuthTokenBundle): { ok: boolean; error?: string } {
+  if (!ref) return { ok: false, error: 'ref required' };
+  if (!isValidBundle(bundle)) return { ok: false, error: 'invalid token bundle' };
+  return setSecret(ref, JSON.stringify(bundle));
+}
+
+/** Read + validate a token bundle. MAIN-INTERNAL ONLY. Returns undefined if absent,
+ *  undecryptable, or schema-invalid. */
+export function getOAuthTokens(ref: string | undefined): OAuthTokenBundle | undefined {
+  const raw = getSecret(ref);
+  if (!raw) return undefined;
+  try {
+    const parsed = JSON.parse(raw);
+    return isValidBundle(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Delete a stored secret. Idempotent. */
