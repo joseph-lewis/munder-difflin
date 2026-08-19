@@ -29,11 +29,16 @@ const selStyle: React.CSSProperties = { fontFamily: 'var(--cth-font-mono)', font
 
 /** The org fields we read from the live registry (source of truth) so the panel
  *  reflects persisted values even before the store VM catches up on respawn. */
-interface OrgLive { orgRole?: 'orchestrator' | 'manager' | 'worker'; model?: string; projects?: string[]; canWorkAnyProject?: boolean }
+interface OrgLive { orgRole?: 'orchestrator' | 'manager' | 'worker'; model?: string; projects?: string[]; canWorkAnyProject?: boolean; reportsTo?: string | null }
+
+/** A candidate superior for the "Reports to" chain: id + display name + whether
+ *  it's the boss. Built from the live registry, minus self + archived agents. */
+interface Superior { id: string; name: string; isGod?: boolean }
 
 export function OrgRolePanel({ agent }: { agent: Agent }) {
   const [projects, setProjects] = useState<Project[]>([]);
   const [live, setLive] = useState<OrgLive | null>(null);
+  const [superiors, setSuperiors] = useState<Superior[]>([]);
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState('');
   const isGod = !!agent.isGod;
@@ -41,8 +46,19 @@ export function OrgRolePanel({ agent }: { agent: Agent }) {
   const refreshLive = useCallback(async () => {
     try {
       const reg = await window.cth.hiveRegistry();
-      const rec = (reg?.agents as Record<string, OrgLive> | undefined)?.[agent.id];
-      if (rec) setLive({ orgRole: rec.orgRole, model: rec.model, projects: rec.projects, canWorkAnyProject: rec.canWorkAnyProject });
+      const agents = (reg?.agents as Record<string, OrgLive & { name?: string; archived?: boolean; isGod?: boolean; id?: string }> | undefined) ?? {};
+      const rec = agents[agent.id];
+      if (rec) setLive({ orgRole: rec.orgRole, model: rec.model, projects: rec.projects, canWorkAnyProject: rec.canWorkAnyProject, reportsTo: rec.reportsTo });
+      // Candidate superiors: any OTHER non-archived agent (the boss/god always
+      // eligible as the terminal target). The main process rejects cycles, so a
+      // deep grunt→lead→PM→…→god chain is safe to assemble here.
+      const list: Superior[] = Object.entries(agents)
+        .filter(([id, a]) => id !== agent.id && !a.archived)
+        .map(([id, a]) => ({ id, name: a.name ?? id, isGod: a.isGod }));
+      // Ensure 'god' is always offered even if the registry key differs.
+      if (!list.some((s) => s.isGod)) list.unshift({ id: 'god', name: 'Michael (boss)', isGod: true });
+      list.sort((a, b) => (a.isGod ? -1 : b.isGod ? 1 : a.name.localeCompare(b.name)));
+      setSuperiors(list);
     } catch { /* registry not ready */ }
   }, [agent.id]);
 
@@ -56,6 +72,7 @@ export function OrgRolePanel({ agent }: { agent: Agent }) {
   const model = live?.model ?? agent.model ?? '';
   const memberProjects = live?.projects ?? agent.projects ?? [];
   const floater = live?.canWorkAnyProject ?? agent.canWorkAnyProject ?? false;
+  const reportsTo = live?.reportsTo ?? agent.reportsTo ?? '';
 
   const save = useCallback(async (patch: Parameters<typeof window.cth.hiveUpdateAgentMeta>[1]) => {
     setBusy(true); setNote('');
@@ -89,6 +106,23 @@ export function OrgRolePanel({ agent }: { agent: Agent }) {
           </select>
         )}
       </div>
+
+      {/* Reports to — the escalation chain. A worker/manager escalates ONE hop up
+          this chain; the recipient re-escalates, so grunt→lead→PM→…→boss can be any
+          depth. Empty ⇒ auto (project PM if any, else the boss). Cycles are rejected
+          by the main process. */}
+      {!isGod && (
+        <div style={rowStyle}>
+          <span style={labelStyle}>Reports to</span>
+          <select value={reportsTo || ''} disabled={busy} style={selStyle}
+            onChange={(e) => void save({ reportsTo: e.target.value || null })}>
+            <option value="">Auto (project PM → boss)</option>
+            {superiors.map((s) => (
+              <option key={s.id} value={s.id}>{s.isGod ? `${s.name} — boss` : s.name}</option>
+            ))}
+          </select>
+        </div>
+      )}
 
       {/* Per-agent model override */}
       {!isGod && (
