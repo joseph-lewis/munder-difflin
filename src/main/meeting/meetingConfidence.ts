@@ -82,6 +82,18 @@ export function soleArmableWindow(windows: CaptureWindow[]): CaptureWindow | nul
  *  Google-Meet calendar event never auto-records an unrelated Zoom/Teams window
  *  (Codex review P1-6). Teams/Zoom/Webex apps map to their provider; a browser can host
  *  Meet/Teams/Zoom/Webex web calls so it matches any. Unknown provider matches nothing. */
+/** All conferencing providers a BROWSER window title unambiguously names. Returns 0, 1, or
+ *  many. A single-element result is the only trustworthy correlation signal for a browser. */
+export function browserTitleProviders(title: string | undefined): Array<'teams' | 'meet' | 'zoom' | 'webex'> {
+  const t = (title || '').toLowerCase();
+  const out: Array<'teams' | 'meet' | 'zoom' | 'webex'> = [];
+  if (/\bmeet\b|meet\.google/.test(t)) out.push('meet');
+  if (/\bteams\b/.test(t)) out.push('teams');
+  if (/\bzoom\b/.test(t)) out.push('zoom');
+  if (/\bwebex\b/.test(t)) out.push('webex');
+  return out;
+}
+
 export function windowProviderCompatible(
   w: CaptureWindow,
   provider: 'teams' | 'meet' | 'zoom' | 'webex' | 'unknown'
@@ -89,14 +101,12 @@ export function windowProviderCompatible(
   if (provider === 'unknown') return false; // never correlate on an unknown provider
   const b = w.bundleId;
   if (BROWSER_APPS.has(b)) {
-    // A browser window can host any web call, but only if its title actually names one
-    // matching the event's provider (avoids arming a random browser tab).
-    const t = (w.title || '').toLowerCase();
-    if (provider === 'meet') return /\bmeet\b|meet\.google/.test(t);
-    if (provider === 'teams') return /\bteams\b/.test(t);
-    if (provider === 'zoom') return /\bzoom\b/.test(t);
-    if (provider === 'webex') return /\bwebex\b/.test(t);
-    return false;
+    // A browser window can host any web call. Classify the title ONCE and require EXACTLY
+    // ONE provider marker — a title like "Meet agenda - Zoom Meeting" is ambiguous and must
+    // NOT correlate to either (Codex review round-2 #6). Only an unambiguous single-provider
+    // browser title matching the event's provider is trusted.
+    const markers = browserTitleProviders(w.title);
+    return markers.length === 1 && markers[0] === provider;
   }
   if (provider === 'zoom') return b === 'us.zoom.xos';
   if (provider === 'webex') return b === 'com.webex.meetingmanager' || b === 'com.cisco.webexmeetingsapp';

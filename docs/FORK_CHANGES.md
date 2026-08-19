@@ -166,6 +166,34 @@ Accepted with rationale (low-risk): calendar/OAuth setup lives behind the record
 (auto-arm needs the recorder on anyway); Google all-day date TZ is display-only; 50-event
 page cap is ample for the 12 h window; the `index.ts` wiring size is a future refactor.
 
+**Round-2 verification (Codex re-reviewed the fixes; 6 more blocking issues fixed):**
+
+- **Consent STILL forgeable** — the first fix stripped consent only on `config:update`, but
+  `sanitizeMeetingSettings` still accepted `autoArmConsentVersion` (so `meeting:setSettings`
+  could grant it). Now removed from the sanitizer entirely; consent is grantable ONLY via
+  `meeting:consentAutoArm`.
+- **Silent countdown (round-2)** — a merely-visible app window is NOT the meeting banner, so
+  countdown-eligibility is now strictly "an OS notification was posted"; the countdown text
+  is baked into the notification body before it's shown.
+- **Stale notification action** — a retained OS notification for an old prompt could accept a
+  newer one; every accept/dismiss callback is now bound to the prompt generation and no-ops
+  on mismatch.
+- **Non-exclusive browser match** — a browser title naming two products (e.g.
+  "Meet … Zoom …") is now classified once and correlates only on a SINGLE unambiguous marker.
+- **Detector title leak** — join-URL scrubbing moved CENTRAL into `raise()`, so detector
+  prompts (not just calendar) are scrubbed before renderer/notification/log.
+- **Duration-ceiling gaps** — `capture-error` no longer clears the ceiling (recording stays
+  capped); a failed change-home now restarts the poller.
+- **Teardown on every quit path** — the calendar poller / auto-arm / ceiling are now also
+  stopped at the start of `will-quit` (the universal quit path), not just `teardownAndQuit`.
+
+Accepted (P2, self-healing): a rapid unlink→relink of the SAME identity while a refresh is
+mid-flight could let the older token overwrite the newer one; it self-corrects on the next
+refresh, and the common pure-unlink resurrection is already blocked by the tombstone. A
+`connected`/`refreshing` OAuth email account with a transiently-unreadable bundle can suppress
+the pasted-token cross-ref source for that cycle (dedup quality only — never affects recording
+correctness — and recovers when status flips to `needs_relink`).
+
 ## What's LEFT (open TODOs) — and *why* each is deferred, not forgotten
 
 These are tracked deliberately. None is a silent gap.

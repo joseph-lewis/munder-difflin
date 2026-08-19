@@ -496,11 +496,12 @@ function sanitizeMeetingSettings(
     if (!Number.isFinite(n) || n < 600_000 || n > 12 * 60 * 60_000) return { ok: false, error: 'invalid autoRecordMaxMs' };
     out.autoRecordMaxMs = Math.floor(n);
   }
-  if ('autoArmConsentVersion' in patch) {
-    const n = Number(patch.autoArmConsentVersion);
-    if (!Number.isFinite(n) || n < 0 || n > 1000) return { ok: false, error: 'invalid autoArmConsentVersion' };
-    out.autoArmConsentVersion = Math.floor(n);
-  }
+  // autoArmConsentVersion is INTENTIONALLY NOT accepted here. Consent is main-owned and
+  // may ONLY be granted through the dedicated meeting:consentAutoArm handler (which shows a
+  // native confirmation). Accepting it on this generic setter — used by meeting:setSettings
+  // AND config:update — would let a renderer grant consent + enable autoArm + countdown in
+  // one call, bypassing the confirmation (Codex review round-2 #4). Any inbound value is
+  // silently dropped.
   if ('calendarAccountIds' in patch) {
     if (!Array.isArray(patch.calendarAccountIds)) return { ok: false, error: 'invalid calendarAccountIds' };
     out.calendarAccountIds = patch.calendarAccountIds.filter((x): x is string => typeof x === 'string' && /^[a-z0-9][a-z0-9-]{0,39}$/.test(x)).slice(0, 20);
@@ -4237,6 +4238,10 @@ ipcMain.handle('config:changeHome', async (_evt, payload: unknown) => {
       const cfg = readConfig();
       if (cfg.slackEnabled && cfg.slackSigningSecret) void startSlackServer();
       reconcileWebhookServer();
+      // Restore the calendar poller we stopped above (this path does NOT relaunch), so a
+      // read-only calendar isn't left permanently dead after an aborted home switch
+      // (Codex review round-2 #16).
+      try { syncCalendarPoller(); } catch { /* best-effort */ }
       return { ok: false, error: `Could not copy data: ${e instanceof Error ? e.message : String(e)}` };
     }
   }
@@ -4685,37 +4690,29 @@ const autoArm = new AutoArmController({
     return !!r.ok;
   },
   notify: (prompt, onRecord, onDismiss): boolean => {
-    // A countdown auto-accept must only run when the user CAN see the prompt. We confirm a
-    // visible surface two ways and require at least one: (a) an on-screen, non-minimized
-    // app window (which hosts the in-app banner), and/or (b) a posted OS notification.
-    // If NEITHER is available we return false → the controller stays prompt-only and will
-    // NOT silently record (Codex review P1-3).
-    let surface = false;
-    // (a) visible app window?
+    // A countdown auto-accept must only run when the user CAN actually SEE the prompt. The
+    // ONLY surface we can positively confirm from main is a posted OS notification (a merely
+    // "visible" Tasks/Floor window does NOT show the meeting banner — that lives on the
+    // Meetings tab only). So countdown-eligibility == "an OS notification was posted"
+    // (Codex review round-2 #3). If notifications are unsupported/unavailable we return
+    // false → the controller stays prompt-only and never silently records.
     try {
-      for (const w of allWindows) {
-        try { if (!w.isDestroyed() && w.isVisible() && !w.isMinimized()) { surface = true; break; } } catch { /* window gone */ }
-      }
-    } catch { /* ignore */ }
-    // (b) OS notification (best-effort; also the primary surface when the app is hidden).
-    try {
-      if (Notification.isSupported()) {
-        const n = new Notification({
-          title: 'Meeting detected — record it?',
-          body: prompt.title ? `“${prompt.title}”${prompt.countdownMs ? ` · auto-records in ${Math.round(prompt.countdownMs / 1000)}s` : ''}` : 'A meeting/call is on screen.',
-          actions: [{ type: 'button', text: 'Record' }, { type: 'button', text: 'Dismiss' }],
-          closeButtonText: 'Dismiss'
-        });
-        // action index 0 = "Record", index 1 = "Dismiss". Never treat Dismiss as Record.
-        n.on('action', (_e, index) => { if (index === 0) onRecord(); else onDismiss(); });
-        // Clicking the notification BODY is ambiguous — do NOT auto-record from it; just
-        // dismiss the OS toast (the in-app banner still lets the user click Record).
-        n.on('close', () => onDismiss());
-        n.show();
-        surface = true;
-      }
-    } catch { /* best-effort */ }
-    return surface;
+      if (!Notification.isSupported()) return false;
+      const cd = prompt.countdownMs ? ` · auto-records in ${Math.round(prompt.countdownMs / 1000)}s` : '';
+      const n = new Notification({
+        title: 'Meeting detected — record it?',
+        body: prompt.title ? `“${prompt.title}”${cd}` : `A meeting/call is on screen.${cd}`,
+        actions: [{ type: 'button', text: 'Record' }, { type: 'button', text: 'Dismiss' }],
+        closeButtonText: 'Dismiss'
+      });
+      // action index 0 = "Record", index 1 = "Dismiss". Never treat Dismiss as Record.
+      n.on('action', (_e, index) => { if (index === 0) onRecord(); else onDismiss(); });
+      // Clicking the notification BODY is ambiguous — do NOT auto-record from it; just
+      // dismiss the OS toast (the in-app banner still lets the user click Record).
+      n.on('close', () => onDismiss());
+      n.show();
+      return true;
+    } catch { return false; }
   }
 });
 // Surface auto-arm lifecycle to every window (the in-app banner).
@@ -4770,7 +4767,9 @@ meeting.on('recording-started', (p: unknown) => {
 meeting.on('recording-stopped', () => clearAutoRecordCeiling());
 meeting.on('cancelled', () => clearAutoRecordCeiling());
 meeting.on('failed', () => clearAutoRecordCeiling());
-meeting.on('capture-error', () => clearAutoRecordCeiling());
+// NOTE: 'capture-error' does NOT clear the ceiling — the manager leaves activeId live on a
+// capture error (it may be non-fatal), so we KEEP the cap armed to guarantee the recording
+// is still stopped at the ceiling rather than running uncapped (Codex review round-2 #7).
 
 // Calendar poller — reads upcoming events, emits the redacted list + armable signal.
 const calendarPoller = new CalendarPoller({
@@ -7148,6 +7147,14 @@ app.on('will-quit', (e) => {
   // meeting capture sidecar is finalized/stopped before the process dies, no
   // matter how quit was triggered. Bounded so a stuck sidecar can't wedge quit.
   try { setMeetingKeepAwake(false); } catch { /* noop */ }
+  // Phase J: will-quit is the ONE universal quit path (Cmd-Q, dock-quit, teardownAndQuit).
+  // Stop the calendar poller + pending auto-arm + auto-record ceiling HERE too, so nothing
+  // can start a new recording during the up-to-9s shutdown window after meeting.shutdown()
+  // has already observed no active recording (Codex review round-2 #16). Idempotent — safe
+  // even when teardownAndQuit() already stopped them.
+  try { calendarPoller.stop(); } catch { /* noop */ }
+  try { autoArm.reset(); } catch { /* noop */ }
+  try { clearAutoRecordCeiling(); } catch { /* noop */ }
   Promise.race([
     Promise.allSettled([analytics.endSession(), meeting.shutdown()]).then(() => undefined),
     new Promise<void>((r) => setTimeout(r, 9000))

@@ -139,10 +139,9 @@ export class AutoArmController extends EventEmitter {
     const w = matches.length === 1 ? matches[0] : undefined;
     if (!w) return; // no unambiguous provider-matched window yet — the detector arms later
     this.armedKeys.add(key);
-    // Scrub any join link out of the event title before it becomes a renderer/notification
-    // /log-bound prompt title (the title is UNTRUSTED text; Codex review P2-13).
+    // Title is scrubbed centrally in raise() (Codex review round-2 #12).
     this.raise({
-      source: 'calendar', windowId: w.windowId, title: scrubUrls(ev.title) || w.title, app: w.app,
+      source: 'calendar', windowId: w.windowId, title: ev.title || w.title, app: w.app,
       meetingProvider: ev.meetingProvider
     });
   }
@@ -154,27 +153,42 @@ export class AutoArmController extends EventEmitter {
     // any in-flight accept for the previous prompt aborts.
     this.clearCountdown();
     this.armGen++;
+    const gen = this.armGen;
+    // CENTRAL scrub: EVERY prompt title (detector OR calendar) is untrusted window/event
+    // text that could embed a join-link secret; scrub here so no source can leak it to the
+    // renderer / OS notification / meeting log (Codex review round-2 #12).
+    prompt.title = scrubUrls(prompt.title) || prompt.app || 'Meeting';
     this.pending = prompt;
 
-    const record = (): void => { void this.acceptNow('user'); };
-    const dismiss = (): void => { this.cancel('dismissed'); };
+    // Gen-BOUND actions: a retained OS notification for an OLD prompt must not accept/cancel
+    // a NEWER one. Each callback checks it's still the current generation (Codex round-2 #5).
+    const record = (): void => { if (gen === this.armGen) void this.acceptNow('user'); };
+    const dismiss = (): void => { if (gen === this.armGen) this.cancel('dismissed'); };
 
-    // Always show the in-app banner + OS notification first. The countdown auto-accept is
-    // ONLY started if a VISIBLE surface (OS notification) was actually shown — otherwise a
-    // suppressed/denied notification with the Meetings tab closed could start a recording
-    // with NOTHING on screen (Codex review P1-3). No visible surface ⇒ prompt-only.
-    try { this.emit('arm', prompt); } catch { /* best-effort */ }
-    let shown = false;
-    try { shown = this.deps.notify(prompt, record, dismiss) === true; } catch { shown = false; }
-
-    if (c.autoArmCountdownAccept && shown) {
+    // Decide the countdown BEFORE presenting either surface, so a delivered notification can
+    // actually disclose the countdown (Codex round-2 #3). The countdown is only *committed*
+    // (timer started) once a visible surface is confirmed by notify().
+    const runCountdown = c.autoArmCountdownAccept;
+    if (runCountdown) {
       const ms = Math.max(3000, c.autoArmCountdownMs || 5000);
       prompt.countdownMs = ms;
       prompt.deadline = this.now() + ms;
-      this.countdownTimer = setTimeout(() => { void this.acceptNow('countdown'); }, ms);
+    }
+    // In-app banner first (with countdown metadata already populated).
+    try { this.emit('arm', prompt); } catch { /* best-effort */ }
+    // OS notification. notify() returns TRUE only if a VISIBLE surface was actually shown.
+    let shown = false;
+    try { shown = this.deps.notify(prompt, record, dismiss) === true; } catch { shown = false; }
+
+    // Only ARM the auto-accept timer when a visible surface is confirmed — otherwise strip
+    // the countdown metadata back off and stay prompt-only (never a silent recording).
+    if (runCountdown && shown) {
+      this.countdownTimer = setTimeout(() => { if (gen === this.armGen) void this.acceptNow('countdown'); }, prompt.countdownMs!);
       this.countdownTimer.unref?.();
-      // Re-emit so the banner shows the live countdown now that it's confirmed running.
-      try { this.emit('arm', prompt); } catch { /* best-effort */ }
+    } else if (runCountdown && !shown) {
+      prompt.countdownMs = undefined;
+      prompt.deadline = undefined;
+      try { this.emit('arm', prompt); } catch { /* best-effort */ } // re-emit corrected (no countdown)
     }
   }
 

@@ -140,6 +140,12 @@ test('windowProviderCompatible: Teams event matches a Teams app window', () => {
   assert.equal(windowProviderCompatible(win({ bundleId: 'com.microsoft.teams2', title: 'Meeting | Microsoft Teams' }), 'teams'), true);
   assert.equal(windowProviderCompatible(win({ bundleId: 'us.zoom.xos' }), 'teams'), false);
 });
+test('windowProviderCompatible: AMBIGUOUS browser title (two providers) matches NEITHER', () => {
+  // "Meet agenda - Zoom Meeting" names both Meet and Zoom → must not correlate to either.
+  const amb = win({ bundleId: 'com.google.Chrome', title: 'Meet agenda - Zoom Meeting call' });
+  assert.equal(windowProviderCompatible(amb, 'meet'), false);
+  assert.equal(windowProviderCompatible(amb, 'zoom'), false);
+});
 
 // ─── TokenManager ──────────────────────────────────────────────────────────
 
@@ -278,6 +284,30 @@ test('autoArm: candidate window gone by accept time refuses start', async () => 
   const r = await ctrl.acceptNow('user');
   assert.equal(r.ok, false);
   assert.equal(state.started.length, 0);
+});
+
+test('autoArm: detector prompt TITLE is scrubbed of any join URL (round2-12)', async () => {
+  const { ctrl } = armHarness({ windows: [win({ windowId: 7, bundleId: 'us.zoom.xos', title: 'Zoom Meeting https://zoom.us/j/1?pwd=secret', width: 1200, height: 800 })] });
+  let armed = null; ctrl.on('arm', (p) => { armed = p; });
+  await ctrl.onDetectorSuggest({ windowId: 7, title: 'Zoom Meeting https://zoom.us/j/1?pwd=secret', app: 'zoom', bundleId: 'us.zoom.xos' });
+  assert.ok(armed, 'armed');
+  assert.ok(!/zoom\.us\/j/.test(armed.title), 'join URL must be scrubbed from the prompt title');
+});
+
+test('autoArm: a STALE notification action cannot accept a NEWER prompt (round2-5)', async () => {
+  const { ctrl, state } = armHarness();
+  // Capture the record callback handed to notify for the FIRST arm.
+  let firstRecord = null;
+  const ctrl2 = ctrl; // same instance
+  ctrl2['deps'].notify = (p, onRecord) => { if (!firstRecord) firstRecord = onRecord; return true; };
+  await ctrl.onDetectorSuggest({ windowId: 7, title: 'Zoom Meeting', app: 'zoom', bundleId: 'us.zoom.xos' });
+  // A NEW arm supersedes the first (bumps the generation).
+  state.windows = [win({ windowId: 8, bundleId: 'us.zoom.xos', title: 'Zoom Meeting' })];
+  await ctrl.onDetectorSuggest({ windowId: 8, title: 'Zoom Meeting', app: 'zoom', bundleId: 'us.zoom.xos' });
+  // Firing the STALE first notification's Record must be a no-op (gen mismatch).
+  firstRecord();
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(state.started.length, 0, 'stale action must not start any recording');
 });
 
 test('autoArm: countdown auto-accept does NOT run when no visible surface (P1-3)', async () => {
