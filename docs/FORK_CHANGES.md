@@ -82,6 +82,47 @@ Legend: ✅ done + committed · 🟡 partial/needs follow-up · 🔜 designed, n
 | 22 | **`md-task` god sole-writer broker** | ✅ | `src/main/taskBroker.ts`, `src/main/hive.ts` (this session) |
 | 23 | **Auto-dispatch** (idle workers pull project work) | ✅ | `src/main/dispatchController.ts`, `src/main/availability.ts`; ships **OFF** (observe/on via Settings → Connections) |
 | 24 | **Manager review controller** (org-model reviewers) | ✅ | `src/main/reviewGate.ts` (PM-preferred reviewer ranking); `ProjectsSettings` reviewer UI |
+| 25 | **OAuth email/calendar + calendar-driven auto-arm** (Phase J) | ✅ | `src/main/meeting/oauth.ts`, `oauthProviders.ts`, `oauthAccounts.ts`, `tokenManager.ts`, `calendar.ts`, `calendarPoller.ts`, `meetingConfidence.ts`, `autoArm.ts`; `docs/meeting-recorder/OAUTH_SETUP.md` |
+
+## Phase J — persistent OAuth mail/calendar + auto-arm (this session)
+
+The email integration existed but forced you to paste a 1-hour access token; there was
+**no calendar reading** and **no auto-record**. Phase J closes all three, with a Codex
+(gpt-5.6) plan review that pushed us from a "silent auto-record" footgun to a safer
+**auto-ARM** model.
+
+- **Real "Sign in with Google / Microsoft"** — system-browser **PKCE loopback** OAuth
+  (no client secret), tokens stored **encrypted** (Electron `safeStorage`, now written
+  **atomically**). A shared **TokenManager** single-flights refreshes, preserves Google's
+  omitted refresh token, accepts Microsoft rotation, and surfaces `connected /
+  refreshing / needs_relink`. Free per-provider app setup is documented step-by-step in
+  `docs/meeting-recorder/OAUTH_SETUP.md` (client IDs via `MD_GOOGLE_OAUTH_CLIENT_ID` /
+  `MD_MS_OAUTH_CLIENT_ID`). Email cross-ref now **prefers a connected account** over a
+  pasted token. OAuth accounts are **main-process only by default** (workers don't get
+  your mailbox unless you flip an explicit per-account toggle).
+- **Calendar read** — host-pinned, redirect-refusing readers for **Graph
+  `/me/calendarView`** and **Google `events.list` (`singleEvents=true`)**, normalized
+  (recurring/all-day/DST/declined/cancelled/free) into a unified shape. **Join URLs are
+  treated as secrets** — extracted only from validated meeting hosts and **stripped from
+  the renderer DTO**. A `CalendarPoller` polls a rolling 12h window (jitter + exact arm
+  timers + wake/unlock refresh) and drives an **"Upcoming meetings" panel**.
+- **Auto-ARM (never silent)** — a `meetingConfidence` scorer gates detection at a **much
+  higher bar** than the suggest path (fails closed on generic Chrome, the Teams
+  chat/main window, off-screen/small windows, and ambiguous multi-call screens). On a
+  confident sole candidate — or a live calendar event with a join link — an
+  `AutoArmController` raises an **OS notification + a pre-focused "Record now" banner**
+  with an optional **cancellable countdown**. It re-validates the full safety envelope at
+  start (recorder enabled + auto-arm on + **recorded consent version** + candidate still
+  on-screen + capture available + **Screen+Mic TCC granted** + not already recording +
+  single-flight lock); any failed gate **downgrades to prompt-only**. Recordings are
+  audited with `startOrigin: manual|detector|calendar`. **All defaults OFF**; enabling
+  requires a native consent confirmation.
+- **Normal Teams calls**: already detected (bundle-id based) — Phase J's confidence gate
+  makes auto-arm on them trustworthy (an idle Teams window won't arm; an active call
+  will).
+- **Tests**: `test/meeting-automation.test.cjs` (24) — confidence fail-closed cases,
+  calendar redaction/arm gating, token refresh/rotation/needs_relink, auto-arm gating.
+  Full suite green (49/49 files).
 
 ## What's LEFT (open TODOs) — and *why* each is deferred, not forgotten
 
