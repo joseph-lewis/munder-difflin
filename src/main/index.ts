@@ -14,6 +14,7 @@ import { applyAgentCredGuard } from './agentEnvGuard';
 import { GitContextRegistry, agentBranchName } from './gitContext';
 import { GitBroker } from './gitBroker';
 import { TaskBroker } from './taskBroker';
+import { MailBroker, type MailAccountLite } from './mailBroker';
 import { resolveCommand as resolveCliCommand, userShellPath } from './shellEnv';
 import { initAutoUpdater } from './updater';
 import { RealtimeFloorWatcher } from './realtimeFloorWatcher';
@@ -39,7 +40,7 @@ import type { MeetingSettings } from './meeting/types';
 import { analyzeMeeting, ALL_ANGLES, type AngleAssignment } from './meeting/analyze';
 import { crossReference, codebaseSource, mempalaceSource } from './meeting/crossref';
 import { jiraSource, type JiraRecordLite } from './meeting/jira';
-import { gmailSource, outlookSource, gmailOAuthSource, outlookOAuthSource, type EmailRecordLite } from './meeting/email';
+import { gmailSource, outlookSource, gmailOAuthSource, outlookOAuthSource, gmailSearch, outlookSearch, oauthDepsFor, type EmailRecordLite } from './meeting/email';
 import { appleNotesSource } from './meeting/appleNotes';
 import { fileMemoryAngles } from './meeting/memory';
 import { resolveOwner, resolveMeetingProject, type ResolvableAgent, type ResolvableProject } from './meeting/resolve';
@@ -970,6 +971,83 @@ function isAuthorizedGodSession(sessionId: string, agentId: string): boolean {
   } catch { return false; }
 }
 
+// ── MAIL broker (agent-facing read-only mailbox search) ─────────────────────
+let mailBroker: MailBroker | null = null;
+
+/** Durable audit log of every mail-broker op (content-free — no query text or
+ *  subjects/snippets; just op/provider/counts/outcome). */
+function appendMailBrokerAudit(e: import('./mailBroker').MailBrokerAuditEvent): void {
+  try {
+    const home = readConfig().harnessHome;
+    if (!home) return;
+    const dir = join(home, 'mail-broker');
+    mkdirSync(dir, { recursive: true });
+    appendFileSync(join(dir, 'audit.jsonl'), JSON.stringify(e) + '\n', 'utf8');
+  } catch (err) {
+    console.error('[mailBroker] audit append failed:', err);
+  }
+}
+
+/** A connected account is searchable by AGENTS only when the human explicitly
+ *  marked it `exposeToWorkers` AND it is healthy (connected|refreshing). A broken
+ *  (needs_relink|error) account is never offered — the token would just fail. */
+function isMailAccountShareable(a: { exposeToWorkers?: boolean; status?: string }): boolean {
+  return a.exposeToWorkers === true && (a.status === 'connected' || a.status === 'refreshing');
+}
+
+/** The mailboxes an agent may search RIGHT NOW (re-read per op so a consent toggle
+ *  or unlink takes effect immediately). Token-free MailAccountLite only. */
+function listConsentedMailAccounts(): MailAccountLite[] {
+  return oauthAccounts.listAccounts()
+    .filter(isMailAccountShareable)
+    .map((a) => ({ accountId: a.id, provider: a.provider, label: a.label, status: a.status }));
+}
+
+/** Is the office currently sharing ANY mailbox with workers? Gate for whether a
+ *  spawning session is granted a mail token at all. */
+function mailConsentEnabled(): boolean {
+  return oauthAccounts.listAccounts().some(isMailAccountShareable);
+}
+
+/** Dynamic per-op authorization for the mail broker: the session's agent must be a
+ *  LIVE, non-archived agent AND the office must STILL share ≥1 mailbox with workers.
+ *  A token whose consent was revoked (toggle off / unlink) or whose agent was
+ *  archived fails here even if the token itself is unexpired. Unlike the task broker
+ *  this is NOT god-only — any live worker the human enabled email for may search. */
+function isAuthorizedMailSession(sessionId: string, agentId: string): boolean {
+  try {
+    if (ptyToAgent.get(sessionId) !== agentId) return false;
+    if (!ptyManager.list().some((p) => p.id === sessionId)) return false;
+    const meta = hive.registry().agents[agentId];
+    if (!meta || meta.archived) return false;
+    return mailConsentEnabled();
+  } catch { return false; }
+}
+
+/** Run ONE read-only mailbox search for the broker: resolve a fresh access token
+ *  (main-only, never returned) and call the hardened gmail/outlook search. Re-checks
+ *  that the account is STILL shareable at call time (defence in depth). */
+async function mailSearchAccount(
+  accountId: string,
+  provider: import('../shared/integrations').OAuthProviderId,
+  query: string,
+  maxResults: number
+): Promise<{ ok: boolean; hits: import('./meeting/email').EmailHit[]; error?: string }> {
+  const acc = oauthAccounts.getAccount(accountId);
+  if (!acc || !isMailAccountShareable(acc)) return { ok: false, hits: [], error: 'account not shared' };
+  const token = await oauthAccounts.accessTokenFor(accountId).catch(() => null);
+  if (!token) return { ok: false, hits: [], error: 'could not obtain access token (re-link the account)' };
+  // RE-CHECK consent AFTER the (possibly network-refreshing) token await: the human
+  // may have toggled off exposeToWorkers or unlinked the account while we awaited the
+  // refresh. Without this, a token minted mid-revocation would still be used to read
+  // mail — violating the immediate-revocation guarantee. Re-read fresh config state.
+  const acc2 = oauthAccounts.getAccount(accountId);
+  if (!acc2 || !isMailAccountShareable(acc2)) return { ok: false, hits: [], error: 'account not shared' };
+  const deps = oauthDepsFor(provider === 'google' ? 'gmail' : 'outlook', token);
+  if (provider === 'google') return gmailSearch(deps, query, maxResults);
+  return outlookSearch(deps, query, maxResults);
+}
+
 /** Env vars the git broker must NEVER inherit into its git/gh child (they are the
  *  AGENT deny env, or would misroute config). We build the broker env from the
  *  main process's REAL environment (which carries the user's gh/git auth) minus
@@ -1085,6 +1163,7 @@ function teardownPty(id: string): void {
   try { integrationBroker.revoke(id); } catch { /* best-effort */ }
   try { gitBroker?.revoke(id); } catch { /* best-effort */ }
   try { taskBroker?.revoke(id); } catch { /* best-effort */ }
+  try { mailBroker?.revoke(id); } catch { /* best-effort */ }
   // 1) Archive the agent — retained + flagged; only live-PTY agents are active.
   const agentId = ptyToAgent.get(id);
   if (agentId) {
@@ -3484,7 +3563,11 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
           // Gate the read-only Apple Notes agent tool on the same opt-in as the
           // meeting cross-referencer (default OFF). Prompt + launcher both refuse
           // unless this is true, so a stale TCC grant can't leak private Notes.
-          notesToolEnabled: (readConfig().meeting ?? {}).crossRefNotes === true
+          notesToolEnabled: (readConfig().meeting ?? {}).crossRefNotes === true,
+          // Advertise the read-only md-mail tool only when the office currently shares
+          // ≥1 connected Gmail/Outlook account with workers. The token is granted
+          // separately below and the broker re-checks consent per op.
+          mailToolEnabled: mailConsentEnabled()
         }
       );
       opts.args = [...(opts.args ?? []), ...inj.args];
@@ -3521,6 +3604,30 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
             opts.env = { ...(opts.env ?? {}), MD_TASK_BROKER_URL: taskBroker.url(), MD_TASK_BROKER_TOKEN: ttToken };
           } else {
             console.error('[taskBroker] not ready at spawn — god', agentIdForTask, 'has NO md-task access this session');
+          }
+        }
+      }
+
+      // MAIL broker grant — inject MD_MAIL_BROKER_* so this agent's `md-mail` CLI can
+      // reach the loopback MailBroker, but ONLY when the office currently shares ≥1
+      // mailbox with workers (exposeToWorkers). The broker also re-checks consent per
+      // op, so this is defence-in-depth: a session spawned while consent was off gets
+      // no token; one spawned while on loses access the moment consent is revoked. A
+      // duplicate live pty must not rotate an existing token (mirrors the god guard).
+      if (mailConsentEnabled()) {
+        const dupLiveMail = ptyManager.list().some((p) => p.id === opts.id);
+        if (dupLiveMail) {
+          console.warn('[mailBroker] spawn id', opts.id, 'already live — not rotating md-mail token');
+        } else {
+          if (mailBroker && !mailBroker.running()) {
+            const deadline = Date.now() + 5000;
+            while (!mailBroker.running() && Date.now() < deadline) { await new Promise((r) => setTimeout(r, 100)); }
+          }
+          if (mailBroker?.running()) {
+            const mToken = mailBroker.grant(opts.id, opts.hive.id);
+            opts.env = { ...(opts.env ?? {}), MD_MAIL_BROKER_URL: mailBroker.url(), MD_MAIL_BROKER_TOKEN: mToken };
+          } else {
+            console.error('[mailBroker] not ready at spawn — agent', opts.hive.id, 'has NO md-mail access this session');
           }
         }
       }
@@ -3696,6 +3803,7 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
       try { integrationBroker.revoke(opts.id); } catch { /* best-effort */ }
       try { gitBroker?.revoke(opts.id); } catch { /* best-effort */ }
       try { taskBroker?.revoke(opts.id); } catch { /* best-effort */ }
+      try { mailBroker?.revoke(opts.id); } catch { /* best-effort */ }
       const wt = worktreePaths.get(opts.id);
       if (wt) {
         const origCwd = worktreeOrigins.get(opts.id) ?? opts.cwd;
@@ -4224,6 +4332,7 @@ ipcMain.handle('config:changeHome', async (_evt, payload: unknown) => {
   try { integrationBroker.stop(); } catch (e) { console.error('[changeHome] broker.stop:', e); }
   try { gitBroker?.stop(); gitBroker = null; } catch (e) { console.error('[changeHome] gitBroker.stop:', e); }
   try { taskBroker?.stop(); taskBroker = null; } catch (e) { console.error('[changeHome] taskBroker.stop:', e); }
+  try { mailBroker?.stop(); mailBroker = null; } catch (e) { console.error('[changeHome] mailBroker.stop:', e); }
   try { hive.stopRouter(); } catch (e) { console.error('[changeHome] stopRouter:', e); }
   try { hookServer.stop(); } catch (e) { console.error('[changeHome] hookServer.stop:', e); }
   try { stopSlackServer(); } catch (e) { console.error('[changeHome] slack.stop:', e); }
@@ -5015,6 +5124,7 @@ function teardownAndQuit(): void {
   try { integrationBroker.stop(); } catch (e) { console.error('[quit] broker.stop:', e); }
   try { gitBroker?.stop(); } catch (e) { console.error('[quit] gitBroker.stop:', e); }
   try { taskBroker?.stop(); } catch (e) { console.error('[quit] taskBroker.stop:', e); }
+  try { mailBroker?.stop(); } catch (e) { console.error('[quit] mailBroker.stop:', e); }
   try { hive.stopRouter(); } catch (e) { console.error('[quit] stopRouter:', e); }
   try { hookServer.stop(); } catch (e) { console.error('[quit] hookServer.stop:', e); }
   try { telemetry.stop(); } catch (e) { console.error('[quit] telemetry.stop:', e); }
@@ -5455,6 +5565,7 @@ ipcMain.handle('app:resetAll', () => {
   try { integrationBroker.stop(); } catch (e) { console.error('[reset] broker.stop:', e); }
   try { gitBroker?.stop(); gitBroker = null; } catch (e) { console.error('[reset] gitBroker.stop:', e); }
   try { taskBroker?.stop(); taskBroker = null; } catch (e) { console.error('[reset] taskBroker.stop:', e); }
+  try { mailBroker?.stop(); mailBroker = null; } catch (e) { console.error('[reset] mailBroker.stop:', e); }
   try { hive.stopRouter(); } catch (e) { console.error('[reset] stopRouter:', e); }
   try { hookServer.stop(); } catch (e) { console.error('[reset] hookServer.stop:', e); }
   try { telemetry.stop(); } catch (e) { console.error('[reset] telemetry.stop:', e); }
@@ -6934,6 +7045,23 @@ function bootstrapHiveServices(): void {
   void taskBroker.start().then((r) => {
     if (r.ok) console.log('[taskBroker] listening on', taskBroker?.url());
     else console.error('[taskBroker] failed to start:', r.error);
+  });
+  // The MAIL broker — lets office agents SEARCH the user's connected Gmail/Outlook
+  // (read-only, subject/from/snippet) on demand, so a worker can reference relevant
+  // email itself. Access is consent-gated: a token is granted only to sessions when
+  // ≥1 account is marked "share with workers", and the broker re-checks consent per
+  // op. Bound before workers spawn so a consented session can be granted MD_MAIL_* env.
+  if (!mailBroker) {
+    mailBroker = new MailBroker({
+      isAuthorizedMailSession,
+      listConsentedAccounts: listConsentedMailAccounts,
+      searchAccount: mailSearchAccount,
+      audit: appendMailBrokerAudit
+    });
+  }
+  void mailBroker.start().then((r) => {
+    if (r.ok) console.log('[mailBroker] listening on', mailBroker?.url());
+    else console.error('[mailBroker] failed to start:', r.error);
   });
   ensureDefaultMissions(); // one-time: seed the built-in hourly ops standup
   syncMissions(); // arm recurring auto-dispatch missions now the router is live

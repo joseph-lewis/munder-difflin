@@ -83,6 +83,42 @@ Legend: ✅ done + committed · 🟡 partial/needs follow-up · 🔜 designed, n
 | 23 | **Auto-dispatch** (idle workers pull project work) | ✅ | `src/main/dispatchController.ts`, `src/main/availability.ts`; ships **OFF** (observe/on via Settings → Connections) |
 | 24 | **Manager review controller** (org-model reviewers) | ✅ | `src/main/reviewGate.ts` (PM-preferred reviewer ranking); `ProjectsSettings` reviewer UI |
 | 25 | **OAuth email/calendar + calendar-driven auto-arm** (Phase J) | ✅ | `src/main/meeting/oauth.ts`, `oauthProviders.ts`, `oauthAccounts.ts`, `tokenManager.ts`, `calendar.ts`, `calendarPoller.ts`, `meetingConfidence.ts`, `autoArm.ts`; `docs/meeting-recorder/OAUTH_SETUP.md` |
+| 26 | **Agent-callable email search** (`md-mail`, consent-gated) | ✅ | `src/main/mailBroker.ts`, `src/main/hive.ts` (shim+prompt), `src/main/index.ts` (grant+deps); `test/mail-broker.test.cjs` |
+| 27 | **Grunt worker seeding** (2/project + 2 Ryan, Sonnet) | ✅ | `scripts/seed-workers.mjs` (registry+roster restorable; auto-restore on hive open) |
+
+## Phase K — agents can SEARCH your email on demand (this session)
+
+Before this, email was wired for **meetings only** — a passive, main-process
+cross-reference that dedups action items against Gmail/Outlook so an already-emailed
+task doesn't become a duplicate TODO. The office **agents themselves** had no way to
+search your mail while handling an issue, task, or notification.
+
+Phase K adds a first-party, **read-only, consent-gated** email tool the agents can call:
+
+- **`src/main/mailBroker.ts`** — a loopback (127.0.0.1) capability broker modelled on
+  `taskBroker.ts`/`gitBroker.ts`: per-session random tokens (TTL, timing-safe compare),
+  a concurrency cap (awaited so it actually holds across the async search), and a
+  dynamic **consent re-check on every op**. Ops: `accounts` (which mailboxes are shared)
+  and `search` (Gmail/Outlook, subject/from/snippet/date only — never bodies, never
+  send/modify/delete). Audit is content-free (no query text, subjects or snippets).
+- **`md-mail` CLI shim** (`src/main/hive.ts`) — written to `<hive>/bin/`, PATH-visible
+  like `md-git`/`md-task`. Untrusted email fields are stripped of control/ANSI/bidi
+  characters before printing to the agent terminal (no escape-sequence injection).
+- **Consent gate** — a session is granted `MD_MAIL_BROKER_*` env only when ≥1 connected
+  account is marked **“share with workers”** (`ConnectedAccount.exposeToWorkers`), and the
+  broker re-verifies consent both before AND after the (possibly token-refreshing)
+  provider call, so toggling sharing off / unlinking kills access immediately — even for
+  hits captured mid-search.
+- **Prompt** — the tool is described to an agent only when consent is on; the OAuth path
+  (`Mail.Read` / `gmail.readonly`) supplies the token via the shared `TokenManager`.
+
+So email is now good for **both**: meetings (dedup) **and** on-demand agent reference.
+
+### Grunt workers seeded
+10 Sonnet (`claude-sonnet-4-6`) grunt workers: 2 per project (ZuTapp/MVRAssist/alerc8/
+BusMinder) + 2 for Ryan's `projects-misc` catch-all, each `orgRole:'worker'` reporting to
+its project's PM. Seeded into `registry.json` + `roster.json` (restorable) via
+`scripts/seed-workers.mjs`; they spawn live via the app's auto-restore when the hive opens.
 
 ## Phase J — persistent OAuth mail/calendar + auto-arm (this session)
 

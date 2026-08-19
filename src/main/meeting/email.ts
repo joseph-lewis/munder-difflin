@@ -255,7 +255,7 @@ export function outlookSource(deps: EmailDeps, enabled: boolean): CrossRefSource
 // token, so the hardened fetch path (host pinning, redirect refusal, caps) is reused
 // unchanged. Base URLs are the pinned provider hosts.
 
-function oauthDepsFor(provider: 'gmail' | 'outlook', token: string): EmailDeps {
+export function oauthDepsFor(provider: 'gmail' | 'outlook', token: string): EmailDeps {
   const rec: EmailRecordLite = {
     id: `oauth-${provider}`,
     baseUrl: provider === 'gmail' ? 'https://gmail.googleapis.com/gmail/v1' : 'https://graph.microsoft.com/v1.0',
