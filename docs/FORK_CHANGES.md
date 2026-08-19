@@ -120,9 +120,51 @@ The email integration existed but forced you to paste a 1-hour access token; the
 - **Normal Teams calls**: already detected (bundle-id based) — Phase J's confidence gate
   makes auto-arm on them trustworthy (an idle Teams window won't arm; an active call
   will).
-- **Tests**: `test/meeting-automation.test.cjs` (24) — confidence fail-closed cases,
-  calendar redaction/arm gating, token refresh/rotation/needs_relink, auto-arm gating.
-  Full suite green (49/49 files).
+- **Tests**: `test/meeting-automation.test.cjs` (35) — confidence fail-closed cases,
+  calendar redaction/arm gating + URL scrub + host-boundary, token refresh/rotation/
+  needs_relink, provider↔window correlation, auto-arm gating + silent-countdown gate +
+  accept-time supersede. Full suite green (49/49 files).
+
+### Codex review hardening (this session — 7 P1 + 8 P2 fixed)
+
+A full `xhigh` Codex diff review blocked the first cut on 7 P1s; all fixed + re-tested:
+
+- **P1 MS redirect** — the redirect path must MATCH the Entra registration; the random
+  `/cb/<rand>` path only worked for Google's loopback flow. Microsoft now uses the fixed
+  **root path** (`http://localhost:<port>/`, register `http://localhost`); the auth-request
+  and token-exchange `redirect_uri` are computed once and byte-match. Bind = advertised
+  loopback literal (Google `127.0.0.1`, MS `localhost`) to avoid the dual-stack `::1` hang.
+- **P1 notification "Dismiss" recorded** — the OS-notification `action` handler now branches
+  on the button index (0 = Record, 1 = Dismiss); a body click no longer auto-records.
+- **P1 silent countdown** — the countdown auto-accept only starts when a **visible surface**
+  is confirmed (an on-screen app window and/or a posted OS notification). No surface ⇒
+  prompt-only, never a recording with nothing on screen.
+- **P1 forgeable consent** — `config:update` (generic bulk setter) now routes any `meeting`
+  patch through the same validator as `meeting:setSettings` **and strips
+  `autoArmConsentVersion`**; consent is main-owned and grantable ONLY via the dedicated
+  `meeting:consentAutoArm` handler.
+- **P1 accept-time race** — `acceptNow` claims the prompt with a generation token + takes the
+  single-flight lock BEFORE the window lookup; a dismiss/reset/supersede during the lookup
+  aborts the start instead of recording a stale prompt.
+- **P1 wrong-window** — a calendar event only arms a window that is **provider-compatible**
+  (a Meet event never arms a Zoom/Teams window), re-verified at accept time.
+- **P1 no duration ceiling** — an auto-origin (detector/calendar) recording now gets a
+  main-owned `autoRecordMaxMs` timer that stops it at the ceiling; cleared on
+  stop/cancel/fail/quit/changeHome.
+
+P2s fixed: crash-durable secret write (fsync file + parent dir, no swallowed failure);
+`MeetingManager` synchronous start mutex; conference-host **label-boundary** matching
+(`notzoom.us`/`evilteams.microsoft.com` now rejected); **unaccepted-invite** events no longer
+arm (require accepted/tentative/organizer); join-URL **scrub from titles** before any
+renderer/log/notification; **streamed body caps** on OAuth + calendar fetches; **401 →
+force-refresh + retry once** in the poller; unlink **tombstone** so an in-flight refresh can't
+resurrect tokens; broken OAuth account no longer shadows a working pasted-token email source;
+`CalendarPoller` **run-generation** guard so a late refresh can't repopulate after stop;
+poller/auto-arm stopped in quit + changeHome teardown.
+
+Accepted with rationale (low-risk): calendar/OAuth setup lives behind the recorder toggle
+(auto-arm needs the recorder on anyway); Google all-day date TZ is display-only; 50-event
+page cap is ample for the 12 h window; the `index.ts` wiring size is a future refactor.
 
 ## What's LEFT (open TODOs) — and *why* each is deferred, not forgotten
 

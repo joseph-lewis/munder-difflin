@@ -23,8 +23,8 @@ require.cache[electron] = {
   exports: { shell: { openExternal: async () => {} } }
 };
 
-const { meetingConfidence, soleArmableWindow, ARM_THRESHOLD } = loadTs('src/main/meeting/meetingConfidence.ts');
-const { redactEvent, isArmableNow } = loadTs('src/main/meeting/calendar.ts');
+const { meetingConfidence, soleArmableWindow, windowProviderCompatible, ARM_THRESHOLD } = loadTs('src/main/meeting/meetingConfidence.ts');
+const { redactEvent, isArmableNow, scrubUrls } = loadTs('src/main/meeting/calendar.ts');
 const { TokenManager } = loadTs('src/main/meeting/tokenManager.ts');
 const { AutoArmController } = loadTs('src/main/meeting/autoArm.ts');
 
@@ -96,6 +96,14 @@ test('isArmableNow: live joinable meeting arms', () => {
 test('isArmableNow: declined does NOT arm', () => {
   assert.equal(isArmableNow(ev({ response: 'declined' }), 1500, 0), false);
 });
+test('isArmableNow: an UNaccepted invite (response none) does NOT arm', () => {
+  // A bare invitation the user hasn't accepted must not become an automation signal.
+  assert.equal(isArmableNow(ev({ response: 'none' }), 1500, 0), false);
+});
+test('isArmableNow: tentative + organizer DO arm', () => {
+  assert.equal(isArmableNow(ev({ response: 'tentative', startsAt: 500, endsAt: 5000 }), 1000, 0), true);
+  assert.equal(isArmableNow(ev({ response: 'organizer', startsAt: 500, endsAt: 5000 }), 1000, 0), true);
+});
 test('isArmableNow: cancelled/all-day/free/joinless do NOT arm', () => {
   assert.equal(isArmableNow(ev({ cancelled: true }), 1500, 0), false);
   assert.equal(isArmableNow(ev({ allDay: true }), 1500, 0), false);
@@ -105,6 +113,32 @@ test('isArmableNow: cancelled/all-day/free/joinless do NOT arm', () => {
 test('isArmableNow: before the lead window does NOT arm', () => {
   // now=1000, start=10000, lead=1000 → armStart=9000; 1000 < 9000 ⇒ not yet armable.
   assert.equal(isArmableNow(ev({ startsAt: 10_000, endsAt: 20_000 }), 1000, 1000), false);
+});
+
+test('scrubUrls removes join links from user-facing text', () => {
+  assert.equal(scrubUrls('Join https://zoom.us/j/123?pwd=secret now'), 'Join [link] now');
+  assert.equal(scrubUrls(undefined), '');
+});
+
+test('redactEvent scrubs a join URL embedded in the TITLE', () => {
+  const dto = redactEvent(ev({ title: 'Sync https://zoom.us/j/999 pwd=abc' }));
+  assert.ok(!/zoom\.us/.test(dto.title), 'title must not leak the join URL');
+  assert.ok(dto.title.includes('[link]'));
+});
+
+// ─── windowProviderCompatible (calendar↔window correlation) ─────────────────
+test('windowProviderCompatible: Meet event matches only a Meet/Chrome-Meet window', () => {
+  const chromeMeet = win({ bundleId: 'com.google.Chrome', title: 'Meet - Standup' });
+  const zoom = win({ bundleId: 'us.zoom.xos', title: 'Zoom Meeting' });
+  assert.equal(windowProviderCompatible(chromeMeet, 'meet'), true);
+  assert.equal(windowProviderCompatible(zoom, 'meet'), false);
+});
+test('windowProviderCompatible: unknown provider matches nothing', () => {
+  assert.equal(windowProviderCompatible(win({ bundleId: 'us.zoom.xos' }), 'unknown'), false);
+});
+test('windowProviderCompatible: Teams event matches a Teams app window', () => {
+  assert.equal(windowProviderCompatible(win({ bundleId: 'com.microsoft.teams2', title: 'Meeting | Microsoft Teams' }), 'teams'), true);
+  assert.equal(windowProviderCompatible(win({ bundleId: 'us.zoom.xos' }), 'teams'), false);
 });
 
 // ─── TokenManager ──────────────────────────────────────────────────────────
@@ -188,7 +222,8 @@ function armHarness(overrides) {
     permissionsOk: () => state.permissions,
     listWindows: async () => state.windows,
     startRecording: async (a) => { state.started.push(a); return true; },
-    notify: () => {}
+    // notify returns whether a VISIBLE surface was shown; default true (a surface exists).
+    notify: () => state.surfaceShown !== false
   });
   return { ctrl, state };
 }
@@ -243,4 +278,62 @@ test('autoArm: candidate window gone by accept time refuses start', async () => 
   const r = await ctrl.acceptNow('user');
   assert.equal(r.ok, false);
   assert.equal(state.started.length, 0);
+});
+
+test('autoArm: countdown auto-accept does NOT run when no visible surface (P1-3)', async () => {
+  const { ctrl, state } = armHarness({
+    cfg: { enabled: true, autoArm: true, autoArmCountdownAccept: true, autoArmCountdownMs: 3000, consented: true },
+    surfaceShown: false // notification suppressed AND no visible app window
+  });
+  await ctrl.onDetectorSuggest({ windowId: 7, title: 'Zoom Meeting', app: 'zoom', bundleId: 'us.zoom.xos' });
+  const armed = ctrl.armedPrompt();
+  assert.ok(armed, 'still arms (banner emitted)');
+  assert.equal(armed.countdownMs, undefined, 'no countdown scheduled without a visible surface');
+});
+
+test('autoArm: a dismiss during the accept window aborts the start (P1-5)', async () => {
+  const { ctrl, state } = armHarness();
+  state.windows = [win({ windowId: 7, bundleId: 'us.zoom.xos', title: 'Zoom Meeting' })];
+  // Arm with the FAST listWindows first.
+  await ctrl.onDetectorSuggest({ windowId: 7, title: 'Zoom Meeting', app: 'zoom', bundleId: 'us.zoom.xos' });
+  assert.ok(ctrl.armedPrompt(), 'armed');
+  // Now make the accept-time window lookup slow so we can cancel mid-accept.
+  let release;
+  const slow = new Promise((r) => { release = r; });
+  const origList = ctrl['deps'].listWindows;
+  ctrl['deps'].listWindows = async () => { await slow; return state.windows; };
+  const acceptP = ctrl.acceptNow('user');
+  ctrl.cancel('dismissed');      // user dismissed while window lookup was in flight
+  release();
+  const r = await acceptP;
+  assert.equal(r.ok, false, 'accept aborts because the prompt was superseded');
+  assert.equal(state.started.length, 0);
+  ctrl['deps'].listWindows = origList;
+});
+
+// ─── calendar → window correlation (never record the wrong call) ────────────
+test('autoArm: calendar Meet event does NOT arm an unrelated Zoom window (P1-6)', async () => {
+  const { ctrl } = armHarness({ windows: [win({ windowId: 9, bundleId: 'us.zoom.xos', title: 'Zoom Meeting' })] });
+  let armed = false; ctrl.on('arm', () => { armed = true; });
+  await ctrl.onCalendarArmable({
+    accountId: 'g1', provider: 'google', id: 'e1', title: 'Standup',
+    startsAt: 500, endsAt: 5000, allDay: false, response: 'accepted', busy: true,
+    cancelled: false, meetingProvider: 'meet', joinUrl: 'https://meet.google.com/x'
+  });
+  assert.equal(armed, false, 'a Meet event must not arm a Zoom window');
+});
+
+test('autoArm: calendar Meet event arms a matching Chrome-Meet window', async () => {
+  const { ctrl, state } = armHarness({ windows: [win({ windowId: 9, bundleId: 'com.google.Chrome', title: 'Meet - Standup call', width: 1200, height: 800, active: true })] });
+  let armed = null; ctrl.on('arm', (p) => { armed = p; });
+  await ctrl.onCalendarArmable({
+    accountId: 'g1', provider: 'google', id: 'e1', title: 'Standup',
+    startsAt: 500, endsAt: 5000, allDay: false, response: 'accepted', busy: true,
+    cancelled: false, meetingProvider: 'meet', joinUrl: 'https://meet.google.com/x'
+  });
+  assert.ok(armed, 'arms on the provider-matched window');
+  assert.equal(armed.source, 'calendar');
+  const r = await ctrl.acceptNow('user');
+  assert.equal(r.ok, true);
+  assert.equal(state.started[0].origin, 'calendar');
 });

@@ -105,8 +105,28 @@ async function postToken(
     if (resp.type === 'opaqueredirect' || (resp.status >= 300 && resp.status < 400)) {
       return { ok: false, error: 'token endpoint redirect refused' };
     }
-    // Read a size-capped body.
-    const text = (await resp.text()).slice(0, 100_000);
+    // Read a size-capped body by STREAMING (don't buffer an unbounded body first).
+    const MAX_TOKEN_BODY = 100_000;
+    const declared = Number(resp.headers.get('content-length') || '0');
+    if (declared && declared > MAX_TOKEN_BODY) return { ok: false, error: 'token response too large' };
+    const reader = resp.body?.getReader();
+    let text: string;
+    if (!reader) {
+      text = (await resp.text()).slice(0, MAX_TOKEN_BODY);
+    } else {
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          total += value.byteLength;
+          if (total > MAX_TOKEN_BODY) { try { await reader.cancel(); } catch { /* noop */ } return { ok: false, error: 'token response too large' }; }
+          chunks.push(value);
+        }
+      }
+      text = Buffer.concat(chunks.map((c) => Buffer.from(c))).toString('utf8');
+    }
     let data: TokenResponse;
     try { data = JSON.parse(text) as TokenResponse; } catch { return { ok: false, error: 'bad token JSON' }; }
     if (!resp.ok || data.error || !data.access_token) {
@@ -189,10 +209,22 @@ export async function runOAuthFlow(provider: OAuthProviderId): Promise<OAuthOutc
   flowInFlight = true;
 
   const state = b64url(randomBytes(32));
-  const callbackPath = `/cb/${b64url(randomBytes(16))}`;
+  // Google's loopback flow accepts any path → use a high-entropy random one for extra
+  // local isolation. Microsoft matches the path, so it dictates a FIXED registered path.
+  const callbackPath = spec.callbackPath === 'random' ? `/cb/${b64url(randomBytes(16))}` : spec.callbackPath;
   const { verifier, challenge } = makePkce();
 
   let server: Server | undefined;
+  // The port is captured ONCE at listen() time and reused for BOTH the auth request
+  // and the token exchange (a drifting port would fail the redirect_uri match).
+  let boundPort = 0;
+  // The exact redirect_uri sent in the auth request; the token exchange MUST reuse it
+  // byte-for-byte, so we compute it once at listen() time.
+  let authRedirectUri = '';
+  // Claimed the moment the FIRST valid-state callback arrives, so a second concurrent
+  // valid-state request (or a stray hit during the exchange) can't race a second
+  // exchange or cancel the in-flight one.
+  let claimed = false;
   const cleanup = (): void => {
     try { server?.close(); } catch { /* best-effort */ }
     server = undefined;
@@ -223,29 +255,31 @@ export async function runOAuthFlow(provider: OAuthProviderId): Promise<OAuthOutc
       const gotState = parsed.searchParams.get('state') || '';
       const code = parsed.searchParams.get('code') || '';
       const err = parsed.searchParams.get('error') || '';
-      // Constant-ish comparison; state mismatch = reject (CSRF / stray).
-      if (!gotState || gotState !== state) {
-        res.writeHead(400, { 'Content-Type': 'text/html' }); res.end(DONE_HTML(false));
-        finish({ ok: false, error: 'state mismatch' });
-        return;
-      }
+      // A missing/wrong state is a stray or CSRF probe — REFUSE it WITHOUT settling the
+      // flow (a local process hitting the path with a bad state must not cancel the
+      // user's legitimate consent that may still be in progress).
+      if (!gotState || gotState !== state) { res.writeHead(400); res.end(); return; }
+      // First valid-state callback wins and CLAIMS the flow; ignore any later ones so
+      // two valid codes can't both be exchanged.
+      if (claimed) { res.writeHead(409); res.end(); return; }
+      claimed = true;
       if (err || !code) {
         res.writeHead(400, { 'Content-Type': 'text/html' }); res.end(DONE_HTML(false));
         finish({ ok: false, error: 'authorization denied' });
         return;
       }
-      // Respond to the browser immediately, THEN exchange the code server-side.
+      // Respond to the browser immediately, then STOP LISTENING before the exchange so
+      // no further request can touch this flow, then exchange the code server-side.
       res.writeHead(200, { 'Content-Type': 'text/html' }); res.end(DONE_HTML(true));
+      try { server?.close(); } catch { /* best-effort */ }
 
-      const addr = server?.address() as AddressInfo | null;
-      const port = addr && typeof addr === 'object' ? addr.port : 0;
-      const redirectUri = `http://${spec.loopbackHost}:${port}${callbackPath}`;
+      // MUST byte-match the redirect_uri sent in the authorization request.
       void postToken(spec, {
         client_id: spec.clientId,
         grant_type: 'authorization_code',
         code,
         code_verifier: verifier,
-        redirect_uri: redirectUri
+        redirect_uri: authRedirectUri
       }).then((tok) => {
         if (!tok.ok) { finish({ ok: false, error: tok.error }); return; }
         const bundle = bundleFromResponse(provider, tok.data, undefined);
@@ -267,15 +301,24 @@ export async function runOAuthFlow(provider: OAuthProviderId): Promise<OAuthOutc
     server.on('error', () => finish({ ok: false, error: 'could not start local sign-in listener' }));
 
     // Bind BEFORE opening the browser so the redirect can't beat us to the socket.
-    server.listen(0, '127.0.0.1', () => {
+    // Bind the SAME loopback literal we advertise so the browser's callback reaches the
+    // exact socket we're listening on (Google → 127.0.0.1 IPv4 literal, avoiding the
+    // dual-stack ::1 hang; Microsoft → localhost, matching its registered redirect).
+    server.listen(0, spec.loopbackHost, () => {
       const addr = server?.address() as AddressInfo | null;
       const port = addr && typeof addr === 'object' ? addr.port : 0;
       if (!port) { finish({ ok: false, error: 'could not bind local sign-in listener' }); return; }
-      const redirectUri = `http://${spec.loopbackHost}:${port}${callbackPath}`;
+      boundPort = port;
+      // For the root path advertise `http://host:port` (no trailing component) — MS
+      // registers `http://localhost` and matches path exactly. For a random Google path
+      // advertise it verbatim.
+      authRedirectUri = callbackPath === '/'
+        ? `http://${spec.loopbackHost}:${port}/`
+        : `http://${spec.loopbackHost}:${port}${callbackPath}`;
       const authUrl = new URL(spec.authUrl);
       authUrl.searchParams.set('client_id', spec.clientId);
       authUrl.searchParams.set('response_type', 'code');
-      authUrl.searchParams.set('redirect_uri', redirectUri);
+      authUrl.searchParams.set('redirect_uri', authRedirectUri);
       authUrl.searchParams.set('scope', spec.scopes.join(' '));
       authUrl.searchParams.set('state', state);
       authUrl.searchParams.set('code_challenge', challenge);

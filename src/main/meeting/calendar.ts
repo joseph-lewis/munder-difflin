@@ -61,19 +61,27 @@ export interface UpcomingEventDTO {
   organizer?: string;
 }
 
+/** Strip any http(s) URL from a user-facing string. Titles/organizer strings can embed a
+ *  join link (e.g. "Join https://zoom.us/j/123 pwd=..."), which is a SECRET; it must
+ *  never reach the renderer, an OS notification, or a log line (Codex review P2-13). */
+export function scrubUrls(text: string | undefined): string {
+  if (!text) return '';
+  return text.replace(/https?:\/\/[^\s"'<>)\]]+/gi, '[link]').slice(0, 200);
+}
+
 export function redactEvent(e: NormalizedEvent): UpcomingEventDTO {
   return {
     accountId: e.accountId,
     provider: e.provider,
     id: e.id,
-    title: e.title.slice(0, 200),
+    title: scrubUrls(e.title),
     startsAt: e.startsAt,
     endsAt: e.endsAt,
     allDay: e.allDay,
     response: e.response,
     meetingProvider: e.meetingProvider,
     hasJoin: !!e.joinUrl,
-    organizer: e.organizer ? e.organizer.slice(0, 200) : undefined
+    organizer: e.organizer ? scrubUrls(e.organizer) : undefined
   };
 }
 
@@ -84,13 +92,20 @@ const MAX_JSON_BYTES = 4_000_000;
 
 /** Recognised conferencing hosts → provider. A join link is only trusted if its host
  *  matches one of these (Codex plan review — don't treat arbitrary body URLs as joins). */
+/** True iff `host` is exactly `domain` or a subdomain of it (label-boundary safe). Raw
+ *  endsWith() would accept `notzoom.us` for `zoom.us` and `evilteams.microsoft.com` for
+ *  `teams.microsoft.com` (Codex review P2-11), letting an attacker-controlled body URL
+ *  masquerade as a trusted meeting host and drive auto-arm. */
+function hostMatches(host: string, domain: string): boolean {
+  return host === domain || host.endsWith(`.${domain}`);
+}
 function classifyJoinUrl(url: string): MeetingProvider | null {
   let host: string;
-  try { host = new URL(url).hostname.toLowerCase(); } catch { return null; }
-  if (host.endsWith('teams.microsoft.com') || host.endsWith('teams.live.com')) return 'teams';
+  try { host = new URL(url).hostname.toLowerCase().replace(/\.$/, ''); } catch { return null; }
+  if (hostMatches(host, 'teams.microsoft.com') || hostMatches(host, 'teams.live.com')) return 'teams';
   if (host === 'meet.google.com') return 'meet';
-  if (host.endsWith('zoom.us')) return 'zoom';
-  if (host.endsWith('webex.com')) return 'webex';
+  if (hostMatches(host, 'zoom.us')) return 'zoom';
+  if (hostMatches(host, 'webex.com')) return 'webex';
   return null;
 }
 
@@ -129,7 +144,28 @@ async function fetchJson(
     if (resp.type === 'opaqueredirect' || (resp.status >= 300 && resp.status < 400)) return { ok: false, error: 'redirect refused' };
     if (resp.status === 401) return { ok: false, error: 'unauthorized' };
     if (!resp.ok) return { ok: false, error: `HTTP ${resp.status}` };
-    const text = (await resp.text()).slice(0, MAX_JSON_BYTES);
+    // STREAM with a hard byte cap rather than buffering the whole body first — a huge or
+    // endless body must not OOM before the nominal cap applies (Codex review P2-14).
+    const declared = Number(resp.headers.get('content-length') || '0');
+    if (declared && declared > MAX_JSON_BYTES) return { ok: false, error: 'response too large' };
+    const reader = resp.body?.getReader();
+    let text: string;
+    if (!reader) {
+      text = (await resp.text()).slice(0, MAX_JSON_BYTES);
+    } else {
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          total += value.byteLength;
+          if (total > MAX_JSON_BYTES) { try { await reader.cancel(); } catch { /* noop */ } return { ok: false, error: 'response too large' }; }
+          chunks.push(value);
+        }
+      }
+      text = Buffer.concat(chunks.map((c) => Buffer.from(c))).toString('utf8');
+    }
     try { return { ok: true, json: JSON.parse(text) }; } catch { return { ok: false, error: 'bad JSON' }; }
   } catch (e) {
     const timedOut = e instanceof Error && e.name === 'AbortError';
@@ -176,7 +212,7 @@ function parseGraphUtc(dt: string | undefined): number {
   return Date.parse(iso);
 }
 
-async function fetchGraph(accountId: string, token: string, startMs: number, endMs: number): Promise<NormalizedEvent[]> {
+async function fetchGraph(accountId: string, token: string, startMs: number, endMs: number): Promise<{ events: NormalizedEvent[]; unauthorized?: boolean }> {
   const url = new URL(`https://${GRAPH_HOST}/v1.0/me/calendarView`);
   url.searchParams.set('startDateTime', new Date(startMs).toISOString());
   url.searchParams.set('endDateTime', new Date(endMs).toISOString());
@@ -184,7 +220,7 @@ async function fetchGraph(accountId: string, token: string, startMs: number, end
   url.searchParams.set('$orderby', 'start/dateTime');
   url.searchParams.set('$top', '50');
   const res = await fetchJson(url.toString(), token, GRAPH_HOST, { Prefer: 'outlook.timezone="UTC"' });
-  if (!res.ok) return [];
+  if (!res.ok) return { events: [], unauthorized: res.error === 'unauthorized' };
   const data = (res.json ?? {}) as { value?: GraphEvent[] };
   const out: NormalizedEvent[] = [];
   for (const ev of data.value ?? []) {
@@ -209,7 +245,7 @@ async function fetchGraph(accountId: string, token: string, startMs: number, end
       organizer: ev.organizer?.emailAddress?.address || ev.organizer?.emailAddress?.name || undefined
     });
   }
-  return out;
+  return { events: out };
 }
 
 // ─── Google Calendar ──────────────────────────────────────────────────────────
@@ -240,7 +276,7 @@ function googleResponse(ev: GoogleEvent): NormalizedEvent['response'] {
   }
 }
 
-async function fetchGoogle(accountId: string, token: string, startMs: number, endMs: number): Promise<NormalizedEvent[]> {
+async function fetchGoogle(accountId: string, token: string, startMs: number, endMs: number): Promise<{ events: NormalizedEvent[]; unauthorized?: boolean }> {
   const url = new URL(`https://${GOOGLE_CAL_HOST}/calendar/v3/calendars/primary/events`);
   url.searchParams.set('timeMin', new Date(startMs).toISOString());
   url.searchParams.set('timeMax', new Date(endMs).toISOString());
@@ -248,7 +284,7 @@ async function fetchGoogle(accountId: string, token: string, startMs: number, en
   url.searchParams.set('orderBy', 'startTime');
   url.searchParams.set('maxResults', '50');
   const res = await fetchJson(url.toString(), token, GOOGLE_CAL_HOST);
-  if (!res.ok) return [];
+  if (!res.ok) return { events: [], unauthorized: res.error === 'unauthorized' };
   const data = (res.json ?? {}) as { items?: GoogleEvent[] };
   const out: NormalizedEvent[] = [];
   for (const ev of data.items ?? []) {
@@ -277,24 +313,26 @@ async function fetchGoogle(accountId: string, token: string, startMs: number, en
       organizer: ev.organizer?.email || ev.organizer?.displayName || undefined
     });
   }
-  return out;
+  return { events: out };
 }
 
 /** Fetch + normalize upcoming events for one account within [startMs, endMs]. Returns
- *  [] on any failure (source treated as unavailable, never throws). */
+ *  `{ events, unauthorized }` — never throws. `unauthorized` is set when the provider
+ *  returned 401 so the caller can force a token refresh and retry once (Codex review
+ *  P2-18). */
 export async function fetchUpcoming(
   provider: OAuthProviderId,
   accountId: string,
   token: string,
   startMs: number,
   endMs: number
-): Promise<NormalizedEvent[]> {
+): Promise<{ events: NormalizedEvent[]; unauthorized?: boolean }> {
   try {
     return provider === 'microsoft'
       ? await fetchGraph(accountId, token, startMs, endMs)
       : await fetchGoogle(accountId, token, startMs, endMs);
   } catch {
-    return [];
+    return { events: [] };
   }
 }
 
@@ -303,7 +341,10 @@ export async function fetchUpcoming(
 export function isArmableNow(e: NormalizedEvent, now: number, leadMs: number): boolean {
   if (e.cancelled || e.allDay) return false;
   if (!e.joinUrl || e.meetingProvider === 'unknown') return false;
-  if (e.response === 'declined') return false;
+  // Only an event the user is actually ATTENDING may drive auto-arm. A bare invitation
+  // the user hasn't accepted (Graph 'notResponded'/Google no-response → 'none', or
+  // 'declined') must NOT become an automation signal (Codex review P2-12).
+  if (e.response !== 'accepted' && e.response !== 'tentative' && e.response !== 'organizer') return false;
   if (!e.busy) return false;
   const armStart = e.startsAt - Math.max(0, leadMs);
   return now >= armStart && now < e.endsAt;

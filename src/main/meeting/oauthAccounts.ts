@@ -45,10 +45,20 @@ export function setAccountStatus(id: string, status: AccountStatus): void {
   upsertAccount({ ...acc, status, updatedAt: Date.now() });
 }
 
+/** Ids that have been unlinked — a refresh already in flight when unlink() ran must NOT
+ *  resurrect the account's tokens by writing a fresh bundle afterwards (Codex review
+ *  P2-10). We consult this set before every saveBundle. */
+const unlinked = new Set<string>();
+
 /** The shared TokenManager — the ONE place email/calendar get a fresh access token. */
 export const tokenManager = new TokenManager({
   loadBundle: (accountId) => getOAuthTokens(oauthRefFor(accountId)),
-  saveBundle: (accountId, bundle) => setOAuthTokens(oauthRefFor(accountId), bundle).ok,
+  // Refuse to persist tokens for an account that no longer exists / was just unlinked,
+  // so an in-flight refresh can't recreate its encrypted secret after removal.
+  saveBundle: (accountId, bundle) => {
+    if (unlinked.has(accountId) || !getAccount(accountId)) return false;
+    return setOAuthTokens(oauthRefFor(accountId), bundle).ok;
+  },
   providerOf: (accountId) => getAccount(accountId)?.provider,
   setStatus: (accountId, status) => setAccountStatus(accountId, status)
 });
@@ -78,6 +88,7 @@ export async function linkAccount(provider: OAuthProviderId):
   // this label+provider, reuse its id.
   const existing = listAccounts().find((a) => a.provider === provider && a.label === label);
   const id = existing?.id ?? uniqueId(accountIdFor(provider, label));
+  unlinked.delete(id); // a fresh link clears any prior unlink tombstone for this id
   const saved = setOAuthTokens(oauthRefFor(id), res.bundle);
   if (!saved.ok) return { ok: false, error: saved.error || 'could not store tokens' };
   const now = Date.now();
@@ -103,6 +114,9 @@ function uniqueId(base: string): string {
 
 /** Remove an account + its stored tokens. */
 export function unlinkAccount(id: string): { ok: boolean } {
+  // Tombstone the id FIRST so any refresh currently in flight for it can't re-save its
+  // bundle after we delete the secret below (Codex review P2-10).
+  unlinked.add(id);
   const next = listAccounts().filter((a) => a.id !== id);
   writeConfig({ connectedAccounts: next });
   deleteSecret(oauthRefFor(id));
@@ -117,6 +131,12 @@ export function unlinkAccount(id: string): { ok: boolean } {
 /** Get a fresh access token for an account (via the shared TokenManager). */
 export function accessTokenFor(accountId: string): Promise<string | null> {
   return tokenManager.getAccessToken(accountId);
+}
+
+/** Force a token refresh for an account (used on a 401 to recover a revoked-but-unexpired
+ *  access token before the expiry-skew window). */
+export function forceRefreshFor(accountId: string): Promise<string | null> {
+  return tokenManager.forceRefresh(accountId);
 }
 
 /** Accounts selected for calendar polling (id + provider), skipping needs_relink. */

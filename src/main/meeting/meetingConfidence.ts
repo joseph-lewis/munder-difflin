@@ -76,3 +76,31 @@ export function soleArmableWindow(windows: CaptureWindow[]): CaptureWindow | nul
   const armable = windows.filter((w) => meetingConfidence(w).armable);
   return armable.length === 1 ? armable[0] : null;
 }
+
+/** Which conferencing provider(s) a given window's app can plausibly host. Used to
+ *  CORRELATE a calendar event (which knows its provider) to the on-screen window, so a
+ *  Google-Meet calendar event never auto-records an unrelated Zoom/Teams window
+ *  (Codex review P1-6). Teams/Zoom/Webex apps map to their provider; a browser can host
+ *  Meet/Teams/Zoom/Webex web calls so it matches any. Unknown provider matches nothing. */
+export function windowProviderCompatible(
+  w: CaptureWindow,
+  provider: 'teams' | 'meet' | 'zoom' | 'webex' | 'unknown'
+): boolean {
+  if (provider === 'unknown') return false; // never correlate on an unknown provider
+  const b = w.bundleId;
+  if (BROWSER_APPS.has(b)) {
+    // A browser window can host any web call, but only if its title actually names one
+    // matching the event's provider (avoids arming a random browser tab).
+    const t = (w.title || '').toLowerCase();
+    if (provider === 'meet') return /\bmeet\b|meet\.google/.test(t);
+    if (provider === 'teams') return /\bteams\b/.test(t);
+    if (provider === 'zoom') return /\bzoom\b/.test(t);
+    if (provider === 'webex') return /\bwebex\b/.test(t);
+    return false;
+  }
+  if (provider === 'zoom') return b === 'us.zoom.xos';
+  if (provider === 'webex') return b === 'com.webex.meetingmanager' || b === 'com.cisco.webexmeetingsapp';
+  if (provider === 'teams') return b === 'com.microsoft.teams' || b === 'com.microsoft.teams2';
+  if (provider === 'meet') return b === 'com.google.meet';
+  return false;
+}

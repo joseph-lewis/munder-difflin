@@ -679,8 +679,15 @@ const meeting = new MeetingManager({
       // pasted bearer token when one exists for the provider. exposeToWorkers is NOT
       // consulted here — cross-ref runs in MAIN, not a worker, so a main-only account is
       // fine to use for the office's own dedup.
-      const googleAcct = oauthAccounts.listAccounts().find((a) => a.provider === 'google' && a.status !== 'needs_relink');
-      const msAcct = oauthAccounts.listAccounts().find((a) => a.provider === 'microsoft' && a.status !== 'needs_relink');
+      // Prefer OAuth ONLY when an account is actually HEALTHY (connected/refreshing) — a
+      // needs_relink/error account must not shadow a working pasted-token record (Codex
+      // review P2-15). Pick the first healthy account deterministically (createdAt order).
+      const healthy = (p: 'google' | 'microsoft'): { id: string } | undefined =>
+        oauthAccounts.listAccounts()
+          .filter((a) => a.provider === p && (a.status === 'connected' || a.status === 'refreshing'))
+          .sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0))[0];
+      const googleAcct = healthy('google');
+      const msAcct = healthy('microsoft');
       const gmailViaOAuth = mcfg.crossRefGmail === true && !!googleAcct;
       const outlookViaOAuth = mcfg.crossRefOutlook === true && !!msAcct;
       const sources = [
@@ -4125,6 +4132,32 @@ ipcMain.handle('config:update', (_evt, patch: Partial<HarnessConfig>) => {
   // any privileged keys that ride in on this generic bulk-config path so they can
   // never bypass those gates (an unvalidated blob would also skip the sanitizers).
   safePatch = projects.stripPrivilegedConfigFields(safePatch as Record<string, unknown>) as Partial<HarnessConfig>;
+  // MEETING firewall (Codex review P1-4): `meeting` carries the auto-arm consent version
+  // and the privileged auto-start toggles. Written raw here, a renderer could set
+  // autoArmConsentVersion + autoArm + autoArmCountdownAccept together and BYPASS the
+  // native consent confirmation (which only runs behind meeting:consentAutoArm). So on
+  // this GENERIC path we (a) sanitize the meeting patch through the same validator
+  // meeting:setSettings uses, and (b) STRIP the consent version entirely — consent is
+  // main-owned and may ONLY be granted via meeting:consentAutoArm. A malformed meeting
+  // blob drops silently rather than failing the whole config write.
+  if (safePatch && Object.prototype.hasOwnProperty.call(safePatch, 'meeting')) {
+    const rawMeeting = (safePatch as { meeting?: unknown }).meeting;
+    const rest: Record<string, unknown> = { ...(safePatch as Record<string, unknown>) };
+    delete rest.meeting;
+    safePatch = rest as Partial<HarnessConfig>;
+    if (rawMeeting && typeof rawMeeting === 'object') {
+      const stripped: Record<string, unknown> = { ...(rawMeeting as Record<string, unknown>) };
+      delete stripped.autoArmConsentVersion; // never grantable off the generic path
+      const san = sanitizeMeetingSettings(stripped);
+      if (san.ok) {
+        const cur = readConfig().meeting ?? {};
+        writeConfig({ meeting: { ...cur, ...san.value } });
+        // Keep the poller / arm state consistent with the applied changes.
+        try { syncCalendarPoller(); } catch { /* best-effort */ }
+        if (readConfig().meeting?.autoArm !== true) autoArm.reset();
+      }
+    }
+  }
   const next = writeConfig(safePatch);
   // Live opt-in/out from Settings → Privacy (TELEMETRY.md).
   if (typeof patch?.telemetryEnabled === 'boolean') analytics.setEnabled(patch.telemetryEnabled);
@@ -4176,6 +4209,12 @@ ipcMain.handle('config:changeHome', async (_evt, payload: unknown) => {
   try { stopWebhookServer(); } catch (e) { console.error('[changeHome] webhook.stop:', e); }
   try { memory.stop(); } catch (e) { console.error('[changeHome] memory.stop:', e); }
   try { reflector.stop(); } catch (e) { console.error('[changeHome] reflector.stop:', e); }
+  // Phase J: the calendar poller + auto-arm are home-independent, but a live poll writing
+  // an 'armable' during a home switch could start a recording against the old home. Stop
+  // them for the duration of the switch; syncCalendarPoller() restarts after relaunch.
+  try { calendarPoller.stop(); } catch (e) { console.error('[changeHome] calendarPoller.stop:', e); }
+  try { autoArm.reset(); } catch (e) { console.error('[changeHome] autoArm.reset:', e); }
+  try { clearAutoRecordCeiling(); } catch (e) { console.error('[changeHome] clearAutoRecordCeiling:', e); }
 
   if (mode === 'move' && oldHome) {
     try {
@@ -4645,20 +4684,38 @@ const autoArm = new AutoArmController({
     const r = await meeting.startRecording({ windowId, title, app, bundleId: '', mic: true, system: true, origin });
     return !!r.ok;
   },
-  notify: (prompt, onRecord, onDismiss) => {
+  notify: (prompt, onRecord, onDismiss): boolean => {
+    // A countdown auto-accept must only run when the user CAN see the prompt. We confirm a
+    // visible surface two ways and require at least one: (a) an on-screen, non-minimized
+    // app window (which hosts the in-app banner), and/or (b) a posted OS notification.
+    // If NEITHER is available we return false → the controller stays prompt-only and will
+    // NOT silently record (Codex review P1-3).
+    let surface = false;
+    // (a) visible app window?
     try {
-      if (!Notification.isSupported()) return;
-      const n = new Notification({
-        title: 'Meeting detected — record it?',
-        body: prompt.title ? `“${prompt.title}”${prompt.countdownMs ? ` · auto-records in ${Math.round(prompt.countdownMs / 1000)}s` : ''}` : 'A meeting/call is on screen.',
-        actions: [{ type: 'button', text: 'Record' }, { type: 'button', text: 'Dismiss' }],
-        closeButtonText: 'Dismiss'
-      });
-      n.on('action', () => onRecord());
-      n.on('click', () => onRecord());
-      n.on('close', () => onDismiss());
-      n.show();
+      for (const w of allWindows) {
+        try { if (!w.isDestroyed() && w.isVisible() && !w.isMinimized()) { surface = true; break; } } catch { /* window gone */ }
+      }
+    } catch { /* ignore */ }
+    // (b) OS notification (best-effort; also the primary surface when the app is hidden).
+    try {
+      if (Notification.isSupported()) {
+        const n = new Notification({
+          title: 'Meeting detected — record it?',
+          body: prompt.title ? `“${prompt.title}”${prompt.countdownMs ? ` · auto-records in ${Math.round(prompt.countdownMs / 1000)}s` : ''}` : 'A meeting/call is on screen.',
+          actions: [{ type: 'button', text: 'Record' }, { type: 'button', text: 'Dismiss' }],
+          closeButtonText: 'Dismiss'
+        });
+        // action index 0 = "Record", index 1 = "Dismiss". Never treat Dismiss as Record.
+        n.on('action', (_e, index) => { if (index === 0) onRecord(); else onDismiss(); });
+        // Clicking the notification BODY is ambiguous — do NOT auto-record from it; just
+        // dismiss the OS toast (the in-app banner still lets the user click Record).
+        n.on('close', () => onDismiss());
+        n.show();
+        surface = true;
+      }
     } catch { /* best-effort */ }
+    return surface;
   }
 });
 // Surface auto-arm lifecycle to every window (the in-app banner).
@@ -4679,10 +4736,47 @@ meeting.on('recording-started', () => autoArm.reset());
 meeting.on('recording-stopped', () => autoArm.reset());
 meeting.on('cancelled', () => autoArm.reset());
 
+// ── Auto-recording DURATION CEILING (Codex review P1-7) ─────────────────────
+// An AUTO-started recording (origin detector/calendar) must not run forever if the
+// meeting window stays open and no end-suggestion fires. When such a recording starts we
+// arm a single main-owned timer that stops it at meeting.autoRecordMaxMs; it is cleared on
+// any stop/cancel/failure and on quit/changeHome (see teardownAndQuit / changeHome).
+let autoRecordCeilingTimer: NodeJS.Timeout | null = null;
+function clearAutoRecordCeiling(): void {
+  if (autoRecordCeilingTimer) { clearTimeout(autoRecordCeilingTimer); autoRecordCeilingTimer = null; }
+}
+meeting.on('recording-started', (p: unknown) => {
+  clearAutoRecordCeiling();
+  const id = (p as { id?: unknown })?.id;
+  if (typeof id !== 'string') return;
+  // Only auto-origin recordings get a ceiling; a manual recording is the user's call.
+  let origin: string | undefined;
+  try { origin = meeting.store.read(id)?.startOrigin; } catch { origin = undefined; }
+  if (origin !== 'detector' && origin !== 'calendar') return;
+  const maxMs = readConfig().meeting?.autoRecordMaxMs;
+  const ceiling = typeof maxMs === 'number' && Number.isFinite(maxMs) && maxMs >= 600_000
+    ? Math.min(maxMs, 12 * 60 * 60_000) : 4 * 60 * 60_000;
+  autoRecordCeilingTimer = setTimeout(() => {
+    // Only stop if THIS auto recording is still the active one.
+    try {
+      if (meeting.status().recording === id) {
+        console.log(`[meeting] auto-record ceiling reached (${Math.round(ceiling / 60_000)}m) — stopping ${id}`);
+        void meeting.stopRecording().catch(() => undefined);
+      }
+    } catch { /* best-effort */ }
+  }, ceiling);
+  autoRecordCeilingTimer.unref?.();
+});
+meeting.on('recording-stopped', () => clearAutoRecordCeiling());
+meeting.on('cancelled', () => clearAutoRecordCeiling());
+meeting.on('failed', () => clearAutoRecordCeiling());
+meeting.on('capture-error', () => clearAutoRecordCeiling());
+
 // Calendar poller — reads upcoming events, emits the redacted list + armable signal.
 const calendarPoller = new CalendarPoller({
   accounts: () => oauthAccounts.calendarAccounts(),
   getToken: (accountId) => oauthAccounts.accessTokenFor(accountId),
+  forceToken: (accountId) => oauthAccounts.forceRefreshFor(accountId),
   leadMs: () => readConfig().meeting?.autoArmLeadMs ?? 60_000,
   enabled: () => readConfig().meeting?.calendarEnabled === true,
   autoArmFromCalendar: () => readConfig().meeting?.autoArmFromCalendar === true
@@ -4915,6 +5009,10 @@ function teardownAndQuit(): void {
   // gracefully in the will-quit handler (which app.quit() below triggers), so we
   // don't SIGKILL it here and corrupt in-flight media.
   try { meeting.detector.stop(); } catch (e) { console.error('[quit] meeting.detector.stop:', e); }
+  // Phase J: stop the calendar poller + any pending auto-arm + the auto-record ceiling.
+  try { calendarPoller.stop(); } catch (e) { console.error('[quit] calendarPoller.stop:', e); }
+  try { autoArm.reset(); } catch (e) { console.error('[quit] autoArm.reset:', e); }
+  try { clearAutoRecordCeiling(); } catch (e) { console.error('[quit] clearAutoRecordCeiling:', e); }
   try { ptyManager.killAll(); } catch (e) { console.error('[quit] killAll:', e); }
   app.quit();
 }

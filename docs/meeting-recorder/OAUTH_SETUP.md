@@ -97,8 +97,10 @@ This uses the free **Microsoft Entra (Azure AD) app registration** portal.
    **"Accounts in any organizational directory and personal Microsoft accounts"**
    (this is the `common` audience — works for both personal and work accounts).
 5. **Redirect URI**: platform **"Mobile and desktop applications"**, value
-   **`http://localhost`**. (Microsoft's desktop flow uses `localhost` with any port —
-   the app supplies the port at runtime.)
+   **`http://localhost`** (exactly this — the ROOT path, no trailing path segment).
+   Microsoft ignores the **port** for `localhost` redirects but MATCHES the **path**, so
+   the app supplies the port at runtime and always redirects to the root path (`/`) to
+   match this registration. Do **not** register `http://localhost/something`.
 6. **Register**.
 
 ### 2. Enable public-client flows

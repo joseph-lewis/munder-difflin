@@ -33,11 +33,20 @@ export interface OAuthProviderSpec {
   clientId: string;
   /** Scopes we request. Read-only mail + calendar + offline access for refresh. */
   scopes: string[];
-  /** How this provider wants the loopback redirect. Google accepts an ephemeral
-   *  127.0.0.1:<port>; Microsoft's desktop registration expects a fixed
-   *  http://localhost (any port) — so we bind an ephemeral port but present the URI
-   *  as http://localhost:<port> for MS and http://127.0.0.1:<port> for Google. */
+  /** How this provider wants the loopback redirect host advertised in redirect_uri.
+   *  Google's loopback flow accepts an ephemeral 127.0.0.1:<port> with ANY path.
+   *  Microsoft ignores the PORT for localhost redirects but MATCHES THE PATH, so it
+   *  must use a FIXED, registered path (see `callbackPath`). We always BIND on
+   *  127.0.0.1 (IPv4 literal — avoids the dual-stack ::1 hang) and advertise the same
+   *  literal so the browser's callback reaches the socket we're actually listening on. */
   loopbackHost: '127.0.0.1' | 'localhost';
+  /** The redirect callback path.
+   *   - Google (loopback IP): path is flexible, so we use a high-entropy random path
+   *     for extra local-process isolation → set `callbackPath: 'random'`.
+   *   - Microsoft: the registered redirect URI's PATH must match exactly, and the
+   *     random part can't be pre-registered, so a FIXED path is required. We register
+   *     and send `http://localhost:<port>/` (root) → set `callbackPath: '/'`. */
+  callbackPath: 'random' | string;
   /** The host the token endpoint must resolve to (pinning). */
   tokenHost: string;
   /** Extra static auth params (e.g. Google's access_type=offline & prompt=consent to
@@ -78,6 +87,7 @@ export function providerSpec(id: OAuthProviderId): OAuthProviderSpec {
       clientId: envId('MD_GOOGLE_OAUTH_CLIENT_ID'),
       scopes: GOOGLE_SCOPES,
       loopbackHost: '127.0.0.1',
+      callbackPath: 'random',
       // access_type=offline + prompt=consent → Google returns a refresh_token (it only
       // does so on the FIRST consent otherwise; prompt=consent forces it every time so
       // a relink always yields a fresh refresh token).
@@ -94,7 +104,12 @@ export function providerSpec(id: OAuthProviderId): OAuthProviderSpec {
     tokenHost: 'login.microsoftonline.com',
     clientId: envId('MD_MS_OAUTH_CLIENT_ID'),
     scopes: MS_SCOPES,
+    // MS ignores the port but matches the PATH for localhost redirects, so we use the
+    // ROOT path and register exactly `http://localhost` in the Entra app (see
+    // OAUTH_SETUP.md). We still bind 127.0.0.1; the browser hits localhost:<port>/ and
+    // Node's loopback serves it.
     loopbackHost: 'localhost',
+    callbackPath: '/',
     extraAuthParams: { prompt: 'select_account' }
   };
 }

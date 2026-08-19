@@ -30,6 +30,8 @@ export interface CalendarPollerDeps {
   accounts: () => Array<{ accountId: string; provider: OAuthProviderId }>;
   /** Get a fresh access token for an account (TokenManager.getAccessToken). */
   getToken: (accountId: string) => Promise<string | null>;
+  /** Force a token refresh (used once on a 401 before giving up for the cycle). */
+  forceToken?: (accountId: string) => Promise<string | null>;
   /** Lead time (ms) before start to consider an event armable. */
   leadMs: () => number;
   /** Whether calendar reading is enabled at all. */
@@ -48,6 +50,9 @@ export class CalendarPoller extends EventEmitter {
   private armedRecently = new Map<string, number>(); // occurrenceKey -> armedAt
   private running = false;
   private inFlight = false;
+  /** Bumped on every stop(); a refresh started before the bump must NOT commit its cache
+   *  or schedule arm timers after a teardown (Codex review P2-16). */
+  private runGen = 0;
 
   constructor(deps: CalendarPollerDeps) {
     super();
@@ -64,8 +69,10 @@ export class CalendarPoller extends EventEmitter {
 
   stop(): void {
     this.running = false;
+    this.runGen++; // invalidate any in-flight refresh so it can't repopulate after stop
     if (this.pollTimer) { clearTimeout(this.pollTimer); this.pollTimer = null; }
     this.clearArmTimers();
+    this.cache = [];
   }
 
   /** Current cache as a redacted DTO list, sorted by start. Available even when
@@ -90,6 +97,7 @@ export class CalendarPoller extends EventEmitter {
   async refreshNow(): Promise<void> {
     if (!this.running || this.inFlight) return;
     if (!this.deps.enabled()) { this.cache = []; this.emitUpcoming(); this.clearArmTimers(); return; }
+    const gen = this.runGen;
     this.inFlight = true;
     try {
       const start = this.now();
@@ -97,10 +105,23 @@ export class CalendarPoller extends EventEmitter {
       const all: NormalizedEvent[] = [];
       for (const { accountId, provider } of this.deps.accounts()) {
         const token = await this.deps.getToken(accountId).catch(() => null);
+        // Bail out of the whole cycle if we were stopped/disabled mid-fetch — do NOT
+        // commit a cache or arm timers after a teardown (Codex review P2-16).
+        if (gen !== this.runGen || !this.running || !this.deps.enabled()) return;
         if (!token) continue;
-        const evs = await fetchUpcoming(provider, accountId, token, start, end);
-        all.push(...evs);
+        let res = await fetchUpcoming(provider, accountId, token, start, end);
+        // On a 401 the access token was revoked before its nominal expiry — force ONE
+        // refresh and retry, rather than silently returning no events until the skew
+        // window elapses (Codex review P2-18).
+        if (res.unauthorized && this.deps.forceToken) {
+          const fresh = await this.deps.forceToken(accountId).catch(() => null);
+          if (gen !== this.runGen || !this.running || !this.deps.enabled()) return;
+          if (fresh) res = await fetchUpcoming(provider, accountId, fresh, start, end);
+        }
+        if (gen !== this.runGen || !this.running || !this.deps.enabled()) return;
+        all.push(...res.events);
       }
+      if (gen !== this.runGen || !this.running || !this.deps.enabled()) return;
       this.cache = all;
       this.emitUpcoming();
       this.scheduleArmTimers();

@@ -77,6 +77,12 @@ export class MeetingManager extends EventEmitter {
   readonly detector: MeetingDetector;
   /** The meeting currently recording (only one at a time in slice 1). */
   private activeId: string | null = null;
+  /** Synchronous single-flight START lock. `activeId` is only set AFTER the async
+   *  capture.start() resolves, so two concurrent starts (e.g. a manual click racing an
+   *  auto-arm accept) would both pass the activeId check and each persist a manifest
+   *  before the sidecar rejects the loser. This flag is taken synchronously at the top of
+   *  startRecording so the second caller is refused immediately (Codex review P2-17). */
+  private startInFlight = false;
 
   constructor(private deps: MeetingManagerDeps) {
     super();
@@ -224,8 +230,12 @@ export class MeetingManager extends EventEmitter {
     mlog.info('startRecording requested', { windowId: opts.windowId, app: opts.app, title: opts.title, mic: opts.mic, system: opts.system });
     if (!this.active()) { mlog.warn('start refused: recorder disabled'); return { ok: false, error: 'meeting recorder disabled' }; }
     if (this.activeId) { mlog.warn('start refused: already recording', { activeId: this.activeId }); return { ok: false, error: 'a meeting is already recording' }; }
+    if (this.startInFlight) { mlog.warn('start refused: another start already in progress'); return { ok: false, error: 'a meeting start is already in progress' }; }
     if (!this.capture.available()) { mlog.error('start refused: capture sidecar unavailable', { sidecar: this.capture.sidecar() }); return { ok: false, error: 'capture sidecar unavailable (macOS only / not built)' }; }
 
+    // Hold the synchronous start lock for the whole method (released in the finally).
+    this.startInFlight = true;
+    try {
     const id = randomUUID();
     const dir = this.store.ensureDir(id);
     if (!dir) return { ok: false, error: 'no harnessHome' };
@@ -286,6 +296,9 @@ export class MeetingManager extends EventEmitter {
     // renderer falls back to gathering available agents (legacy behaviour).
     this.emit('recording-started', { id, noteTakerIds: profile?.noteTakerIds ?? [], projectId: profile?.projectId ?? null });
     return { ok: true, meetingId: id };
+    } finally {
+      this.startInFlight = false;
+    }
   }
 
   /**

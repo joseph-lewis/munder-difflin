@@ -108,11 +108,21 @@ function writeSecretBlob(blob: Record<string, string>): void {
     const fd = openSync(tmp, 'w', 0o600);
     try {
       writeFileSync(fd, JSON.stringify(blob, null, 2), { encoding: 'utf8' });
-      try { fsyncSync(fd); } catch { /* fsync best-effort */ }
+      // A swallowed fsync failure means the rename below could publish a name pointing at
+      // unflushed (possibly empty/torn) data on power loss — treat it as a FAILED save
+      // (Codex review P2-9). The catch re-throws so the caller sees the failure.
+      fsyncSync(fd);
     } finally {
       closeSync(fd);
     }
     renameSync(tmp, p);
+    // fsync the CONTAINING DIRECTORY so the rename itself is durable across a crash
+    // (rename is atomic w.r.t. readers but not guaranteed persisted until the dir is
+    // synced). Best-effort: some filesystems reject O_RDONLY dir fsync.
+    try {
+      const dfd = openSync(dirname(p), 'r');
+      try { fsyncSync(dfd); } finally { closeSync(dfd); }
+    } catch { /* dir fsync best-effort */ }
   } catch (e) {
     try { rmSync(tmp, { force: true }); } catch { /* best-effort cleanup */ }
     throw e;
