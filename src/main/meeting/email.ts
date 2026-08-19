@@ -35,6 +35,14 @@ export interface EmailDeps {
   getSecret: (ref: string | undefined) => string | undefined;
 }
 
+/** OAuth-account-backed email deps (Phase J): instead of a pasted bearer token, resolve
+ *  a fresh access token from the TokenManager for a connected account. When present,
+ *  the search functions use this and ignore the record/secret path. */
+export interface EmailOAuthDeps {
+  /** Resolve a fresh access token for the bound account, or null if unusable. */
+  getToken: () => Promise<string | null>;
+}
+
 const EMAIL_TIMEOUT_MS = 12_000;
 const MAX_JSON_BYTES = 2_000_000; // cap response bodies so a stalled/huge body can't hang or OOM
 
@@ -235,6 +243,57 @@ export function outlookSource(deps: EmailDeps, enabled: boolean): CrossRefSource
       if (kws.length < 2) return [];
       const q = kws.slice(0, 4).join(' ');
       const res = await outlookSearch(deps, q, 5).catch(() => ({ ok: false, hits: [] as EmailHit[] }));
+      if (!res.ok) return [];
+      return emailEvidence('outlook', kws, res.hits);
+    }
+  };
+}
+
+// ─── OAuth-account-backed sources (Phase J) ─────────────────────────────────
+// Build a per-call EmailDeps whose "secret" is a FRESH access token from the
+// TokenManager. The search functions treat the token exactly like a pasted bearer
+// token, so the hardened fetch path (host pinning, redirect refusal, caps) is reused
+// unchanged. Base URLs are the pinned provider hosts.
+
+function oauthDepsFor(provider: 'gmail' | 'outlook', token: string): EmailDeps {
+  const rec: EmailRecordLite = {
+    id: `oauth-${provider}`,
+    baseUrl: provider === 'gmail' ? 'https://gmail.googleapis.com/gmail/v1' : 'https://graph.microsoft.com/v1.0',
+    authType: 'bearer',
+    secretRef: 'oauth-inline',
+    enabled: true
+  };
+  return { getRecord: () => rec, getSecret: (r) => (r === 'oauth-inline' ? token : undefined) };
+}
+
+export function gmailOAuthSource(deps: EmailOAuthDeps, enabled: boolean): CrossRefSource {
+  return {
+    name: 'email',
+    check: async (item): Promise<CrossRefEvidence[]> => {
+      if (!enabled) return [];
+      const kws = keywordsFor(item.text);
+      if (kws.length < 2) return [];
+      const token = await deps.getToken().catch(() => null);
+      if (!token) return [];
+      const q = kws.slice(0, 4).join(' ');
+      const res = await gmailSearch(oauthDepsFor('gmail', token), q, 5).catch(() => ({ ok: false, hits: [] as EmailHit[] }));
+      if (!res.ok) return [];
+      return emailEvidence('gmail', kws, res.hits);
+    }
+  };
+}
+
+export function outlookOAuthSource(deps: EmailOAuthDeps, enabled: boolean): CrossRefSource {
+  return {
+    name: 'email',
+    check: async (item): Promise<CrossRefEvidence[]> => {
+      if (!enabled) return [];
+      const kws = keywordsFor(item.text);
+      if (kws.length < 2) return [];
+      const token = await deps.getToken().catch(() => null);
+      if (!token) return [];
+      const q = kws.slice(0, 4).join(' ');
+      const res = await outlookSearch(oauthDepsFor('outlook', token), q, 5).catch(() => ({ ok: false, hits: [] as EmailHit[] }));
       if (!res.ok) return [];
       return emailEvidence('outlook', kws, res.hits);
     }

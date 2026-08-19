@@ -830,6 +830,31 @@ const api = {
     ipcRenderer.invoke('meeting:setSettings', patch),
   meetingPickVault: (): Promise<{ ok: true; path: string } | { ok: false; error: string }> =>
     ipcRenderer.invoke('meeting:pickVault'),
+  // ─── Phase J: OAuth accounts (Sign in with Google / Microsoft) ─────────────
+  oauthList: (): Promise<Array<{ id: string; provider: 'google' | 'microsoft'; label: string; scopes: string[]; status: string; exposeToWorkers?: boolean }>> =>
+    ipcRenderer.invoke('oauth:list'),
+  oauthProviders: (): Promise<{ google: boolean; microsoft: boolean }> =>
+    ipcRenderer.invoke('oauth:providers'),
+  oauthLink: (provider: 'google' | 'microsoft'): Promise<{ ok: boolean; account?: unknown; error?: string }> =>
+    ipcRenderer.invoke('oauth:link', provider),
+  oauthUnlink: (id: string): Promise<{ ok: boolean }> =>
+    ipcRenderer.invoke('oauth:unlink', id),
+  oauthSetExpose: (id: string, expose: boolean): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('oauth:setExpose', { id, expose }),
+  // ─── Phase J: calendar ─────────────────────────────────────────────────────
+  calendarUpcoming: (): Promise<Array<Record<string, unknown>>> =>
+    ipcRenderer.invoke('calendar:upcoming'),
+  calendarRefresh: (): Promise<{ ok: boolean }> =>
+    ipcRenderer.invoke('calendar:refresh'),
+  // ─── Phase J: auto-arm ─────────────────────────────────────────────────────
+  meetingConsentAutoArm: (accept: boolean): Promise<{ ok: boolean; version: number; required: number }> =>
+    ipcRenderer.invoke('meeting:consentAutoArm', accept),
+  meetingArmStatus: (): Promise<{ armed: unknown; consentVersion: number; requiredConsentVersion: number; permissionsOk: boolean }> =>
+    ipcRenderer.invoke('meeting:armStatus'),
+  meetingArmAccept: (): Promise<{ ok: boolean; reason?: string }> =>
+    ipcRenderer.invoke('meeting:armAccept'),
+  meetingArmDismiss: (): Promise<{ ok: boolean }> =>
+    ipcRenderer.invoke('meeting:armDismiss'),
   /** Subscribe to meeting lifecycle events (state progress, frame-health, etc). */
   onMeetingEvent: (cb: (evt: { event: string; payload: unknown }) => void): (() => void) => {
     const listener = (_e: unknown, data: { event: string; payload: unknown }): void => cb(data);

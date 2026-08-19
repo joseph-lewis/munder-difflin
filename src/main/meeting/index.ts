@@ -218,6 +218,8 @@ export class MeetingManager extends EventEmitter {
     bundleId: string;
     mic: boolean;
     system: boolean;
+    /** How the recording was initiated (audit + auto-stop policy). Default 'manual'. */
+    origin?: 'manual' | 'detector' | 'calendar';
   }): Promise<{ ok: boolean; meetingId?: string; error?: string }> {
     mlog.info('startRecording requested', { windowId: opts.windowId, app: opts.app, title: opts.title, mic: opts.mic, system: opts.system });
     if (!this.active()) { mlog.warn('start refused: recorder disabled'); return { ok: false, error: 'meeting recorder disabled' }; }
@@ -250,6 +252,7 @@ export class MeetingManager extends EventEmitter {
       createdAt: Date.now(),
       updatedAt: Date.now(),
       window: { windowId: opts.windowId, title: opts.title, app: opts.app, bundleId: opts.bundleId },
+      startOrigin: opts.origin ?? 'manual',
       captured: { screen: true, system: opts.system, mic: opts.mic },
       files: [],
       requiredSinks: settings.requiredSinks,

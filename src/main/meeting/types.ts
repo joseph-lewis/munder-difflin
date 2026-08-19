@@ -86,6 +86,10 @@ export interface MeetingManifest {
   updatedAt: number;
   /** Window we recorded (for the user's reference + re-detection). */
   window?: { windowId: number; title: string; app: string; bundleId: string };
+  /** How this recording was started (audit). 'manual' = user clicked Record; 'detector'
+   *  = auto-armed off a detected live window; 'calendar' = auto-armed off a live calendar
+   *  event. Auto-started recordings get an absolute max-duration safety ceiling. */
+  startOrigin?: 'manual' | 'detector' | 'calendar';
   /** Whether we captured each stream. */
   captured: { screen: boolean; system: boolean; mic: boolean };
   files: ManifestFile[];

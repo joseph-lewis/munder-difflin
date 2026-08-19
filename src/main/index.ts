@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, powerMonitor, powerSaveBlocker, screen, shell, Notification } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, powerMonitor, powerSaveBlocker, screen, shell, Notification, systemPreferences } from 'electron';
 import { spawn, spawnSync } from 'node:child_process';
 import {
   rmSync, existsSync, readFileSync, readdirSync, statSync, cpSync, writeFileSync,
@@ -39,10 +39,16 @@ import type { MeetingSettings } from './meeting/types';
 import { analyzeMeeting, ALL_ANGLES, type AngleAssignment } from './meeting/analyze';
 import { crossReference, codebaseSource, mempalaceSource } from './meeting/crossref';
 import { jiraSource, type JiraRecordLite } from './meeting/jira';
-import { gmailSource, outlookSource, type EmailRecordLite } from './meeting/email';
+import { gmailSource, outlookSource, gmailOAuthSource, outlookOAuthSource, type EmailRecordLite } from './meeting/email';
 import { appleNotesSource } from './meeting/appleNotes';
 import { fileMemoryAngles } from './meeting/memory';
 import { resolveOwner, resolveMeetingProject, type ResolvableAgent, type ResolvableProject } from './meeting/resolve';
+import * as oauthAccounts from './meeting/oauthAccounts';
+import { CalendarPoller } from './meeting/calendarPoller';
+import { AutoArmController, type ArmPrompt } from './meeting/autoArm';
+import { meetingConfidence } from './meeting/meetingConfidence';
+import type { OAuthProviderId } from '../shared/integrations';
+import { providerConfigured } from './meeting/oauthProviders';
 import { MemoryReflector, type ReflectSettings } from './reflect';
 import { PersistStore } from './db';
 import { readAgentUsage, readContextTokens, seedSessionTranscript, resolveSessionCwd } from './transcript';
@@ -468,8 +474,37 @@ function sanitizeMeetingSettings(
 ): { ok: true; value: Record<string, unknown> } | { ok: false; error: string } {
   const out: Record<string, unknown> = {};
   const bools = ['enabled', 'autoDetect', 'purgeAvAfterFiling',
-    'crossRefJira', 'crossRefGmail', 'crossRefOutlook', 'crossRefNotes'];
+    'crossRefJira', 'crossRefGmail', 'crossRefOutlook', 'crossRefNotes',
+    // Phase J — auto-arm + calendar. NOTE: turning autoArm/autoArmFromCalendar ON is
+    // ALSO gated by a recorded consent version (autoArmConsentVersion); the boolean
+    // alone never causes an auto-start (see AutoArmController.canArm()).
+    'autoArm', 'autoArmCountdownAccept', 'calendarEnabled', 'autoArmFromCalendar'];
   for (const k of bools) if (k in patch) out[k] = patch[k] === true;
+  // Phase J bounded numbers.
+  if ('autoArmCountdownMs' in patch) {
+    const n = Number(patch.autoArmCountdownMs);
+    if (!Number.isFinite(n) || n < 3000 || n > 60_000) return { ok: false, error: 'invalid autoArmCountdownMs' };
+    out.autoArmCountdownMs = Math.floor(n);
+  }
+  if ('autoArmLeadMs' in patch) {
+    const n = Number(patch.autoArmLeadMs);
+    if (!Number.isFinite(n) || n < 0 || n > 3_600_000) return { ok: false, error: 'invalid autoArmLeadMs' };
+    out.autoArmLeadMs = Math.floor(n);
+  }
+  if ('autoRecordMaxMs' in patch) {
+    const n = Number(patch.autoRecordMaxMs);
+    if (!Number.isFinite(n) || n < 600_000 || n > 12 * 60 * 60_000) return { ok: false, error: 'invalid autoRecordMaxMs' };
+    out.autoRecordMaxMs = Math.floor(n);
+  }
+  if ('autoArmConsentVersion' in patch) {
+    const n = Number(patch.autoArmConsentVersion);
+    if (!Number.isFinite(n) || n < 0 || n > 1000) return { ok: false, error: 'invalid autoArmConsentVersion' };
+    out.autoArmConsentVersion = Math.floor(n);
+  }
+  if ('calendarAccountIds' in patch) {
+    if (!Array.isArray(patch.calendarAccountIds)) return { ok: false, error: 'invalid calendarAccountIds' };
+    out.calendarAccountIds = patch.calendarAccountIds.filter((x): x is string => typeof x === 'string' && /^[a-z0-9][a-z0-9-]{0,39}$/.test(x)).slice(0, 20);
+  }
   // Integration-record id overrides — slug-shaped, bounded.
   for (const k of ['jiraIntegrationId', 'gmailIntegrationId', 'outlookIntegrationId']) {
     if (k in patch) {
@@ -640,12 +675,24 @@ const meeting = new MeetingManager({
       const jiraRec = resolveSource(mcfg.jiraIntegrationId || 'jira', 'jira');
       const gmailRec = resolveSource(mcfg.gmailIntegrationId || 'gmail', 'gmail');
       const outlookRec = resolveSource(mcfg.outlookIntegrationId || 'outlook', 'outlook');
+      // Phase J: prefer a connected OAuth account (persistent, auto-refreshed) over a
+      // pasted bearer token when one exists for the provider. exposeToWorkers is NOT
+      // consulted here — cross-ref runs in MAIN, not a worker, so a main-only account is
+      // fine to use for the office's own dedup.
+      const googleAcct = oauthAccounts.listAccounts().find((a) => a.provider === 'google' && a.status !== 'needs_relink');
+      const msAcct = oauthAccounts.listAccounts().find((a) => a.provider === 'microsoft' && a.status !== 'needs_relink');
+      const gmailViaOAuth = mcfg.crossRefGmail === true && !!googleAcct;
+      const outlookViaOAuth = mcfg.crossRefOutlook === true && !!msAcct;
       const sources = [
         codebaseSource(repoPaths),
         mempalaceSource((q) => memory.search(q).then((r) => ({ ok: r.ok, output: r.output }))),
         jiraSource({ getRecord: () => jiraRec, getSecret: integrations.getSecret }, mcfg.crossRefJira === true && !!jiraRec),
-        gmailSource({ getRecord: () => gmailRec, getSecret: integrations.getSecret }, mcfg.crossRefGmail === true && !!gmailRec),
-        outlookSource({ getRecord: () => outlookRec, getSecret: integrations.getSecret }, mcfg.crossRefOutlook === true && !!outlookRec),
+        // OAuth-account email sources (preferred); fall back to pasted-token records only
+        // when no OAuth account is connected for that provider.
+        gmailOAuthSource({ getToken: () => oauthAccounts.accessTokenFor(googleAcct?.id ?? '') }, gmailViaOAuth),
+        gmailSource({ getRecord: () => gmailRec, getSecret: integrations.getSecret }, mcfg.crossRefGmail === true && !gmailViaOAuth && !!gmailRec),
+        outlookOAuthSource({ getToken: () => oauthAccounts.accessTokenFor(msAcct?.id ?? '') }, outlookViaOAuth),
+        outlookSource({ getRecord: () => outlookRec, getSecret: integrations.getSecret }, mcfg.crossRefOutlook === true && !outlookViaOAuth && !!outlookRec),
         appleNotesSource(mcfg.crossRefNotes === true)
       ];
       // Bound the fan-out: a transcript could yield many action items, each hitting
@@ -4547,6 +4594,108 @@ for (const ev of ['recording-started', 'recording-stopped', 'cancelled', 'progre
     }
   });
 }
+
+// ─── Phase J: auto-arm + calendar wiring ────────────────────────────────────
+// Broadcast an arbitrary meeting:event to every live window (used by the auto-arm
+// banner + calendar upcoming list).
+function broadcastMeeting(event: string, payload: unknown): void {
+  for (const w of allWindows) {
+    if (w.isDestroyed() || w.webContents.isDestroyed()) continue;
+    try { w.webContents.send('meeting:event', { event, payload }); } catch { /* window gone */ }
+  }
+}
+
+/** Screen-Recording + Microphone both granted? macOS only; on other OSes the sidecar
+ *  is unavailable anyway so auto-arm never fires. Fail-closed: any not-'granted' = no. */
+function meetingPermissionsOk(): boolean {
+  try {
+    if (process.platform !== 'darwin') return false;
+    const mic = systemPreferences.getMediaAccessStatus('microphone');
+    const screenPerm = systemPreferences.getMediaAccessStatus('screen');
+    return mic === 'granted' && screenPerm === 'granted';
+  } catch {
+    return false;
+  }
+}
+
+// The consent version the current auto-arm copy corresponds to. Bumped if the consent
+// explainer materially changes so a stale acceptance no longer auto-arms.
+const AUTO_ARM_CONSENT_VERSION = 1;
+
+const autoArm = new AutoArmController({
+  cfg: () => {
+    const m = readConfig().meeting ?? {};
+    return {
+      enabled: m.enabled === true,
+      autoArm: m.autoArm === true,
+      autoArmCountdownAccept: m.autoArmCountdownAccept === true,
+      autoArmCountdownMs: typeof m.autoArmCountdownMs === 'number' ? m.autoArmCountdownMs : 5000,
+      // Consent is only satisfied when the recorded version matches the CURRENT copy.
+      consented: (m.autoArmConsentVersion ?? 0) >= AUTO_ARM_CONSENT_VERSION
+    };
+  },
+  isRecording: () => !!meeting.status().recording,
+  captureAvailable: () => meeting.status().captureAvailable === true,
+  permissionsOk: meetingPermissionsOk,
+  listWindows: async () => {
+    const res = await meeting.listWindows().catch(() => ({ ok: false, windows: [] as unknown[] }));
+    return (res.ok ? res.windows : []) as import('./meeting/capture').CaptureWindow[];
+  },
+  startRecording: async ({ windowId, title, app, origin }) => {
+    const r = await meeting.startRecording({ windowId, title, app, bundleId: '', mic: true, system: true, origin });
+    return !!r.ok;
+  },
+  notify: (prompt, onRecord, onDismiss) => {
+    try {
+      if (!Notification.isSupported()) return;
+      const n = new Notification({
+        title: 'Meeting detected — record it?',
+        body: prompt.title ? `“${prompt.title}”${prompt.countdownMs ? ` · auto-records in ${Math.round(prompt.countdownMs / 1000)}s` : ''}` : 'A meeting/call is on screen.',
+        actions: [{ type: 'button', text: 'Record' }, { type: 'button', text: 'Dismiss' }],
+        closeButtonText: 'Dismiss'
+      });
+      n.on('action', () => onRecord());
+      n.on('click', () => onRecord());
+      n.on('close', () => onDismiss());
+      n.show();
+    } catch { /* best-effort */ }
+  }
+});
+// Surface auto-arm lifecycle to every window (the in-app banner).
+autoArm.on('arm', (p: ArmPrompt) => broadcastMeeting('auto-arm', p));
+autoArm.on('disarm', (p) => broadcastMeeting('auto-disarm', p));
+autoArm.on('armed-started', (p) => broadcastMeeting('auto-armed-started', p));
+autoArm.on('needs-permission', (p) => broadcastMeeting('auto-arm-needs-permission', p));
+// Feed the detector's suggest-start into the confidence-gated auto-arm path (the
+// passive suggestion still fires for the confirm-first banner independently).
+meeting.on('suggest-start', (p: unknown) => {
+  const w = (p ?? {}) as { windowId?: number; title?: string; app?: string; bundleId?: string };
+  if (typeof w.windowId === 'number') {
+    void autoArm.onDetectorSuggest({ windowId: w.windowId, title: w.title ?? '', app: w.app ?? '', bundleId: w.bundleId ?? '' });
+  }
+});
+// Reset transient arm state when a recording starts/stops (so a fresh call re-arms).
+meeting.on('recording-started', () => autoArm.reset());
+meeting.on('recording-stopped', () => autoArm.reset());
+meeting.on('cancelled', () => autoArm.reset());
+
+// Calendar poller — reads upcoming events, emits the redacted list + armable signal.
+const calendarPoller = new CalendarPoller({
+  accounts: () => oauthAccounts.calendarAccounts(),
+  getToken: (accountId) => oauthAccounts.accessTokenFor(accountId),
+  leadMs: () => readConfig().meeting?.autoArmLeadMs ?? 60_000,
+  enabled: () => readConfig().meeting?.calendarEnabled === true,
+  autoArmFromCalendar: () => readConfig().meeting?.autoArmFromCalendar === true
+});
+calendarPoller.on('upcoming', (events) => broadcastMeeting('calendar-upcoming', events));
+calendarPoller.on('armable', (ev) => { void autoArm.onCalendarArmable(ev); });
+// Start polling when calendar is enabled; refresh on power resume / unlock.
+if (readConfig().meeting?.calendarEnabled === true) calendarPoller.start();
+try {
+  powerMonitor.on('resume', () => { void calendarPoller.refreshNow(); });
+  powerMonitor.on('unlock-screen', () => { void calendarPoller.refreshNow(); });
+} catch { /* powerMonitor events best-effort */ }
+
 ipcMain.handle('meeting:status', () => {
   const base = meeting.status();
   // Suggestions expire (TTL) and are meaningless once recording, so only surface
@@ -4584,7 +4733,8 @@ ipcMain.handle('meeting:start', (_evt, opts: unknown) => {
     app: typeof o.app === 'string' ? o.app : '',
     bundleId: typeof o.bundleId === 'string' ? o.bundleId : '',
     mic: o.mic !== false,
-    system: o.system !== false
+    system: o.system !== false,
+    origin: 'manual'
   });
 });
 ipcMain.handle('meeting:stop', () => meeting.stopRecording());
@@ -4602,8 +4752,74 @@ ipcMain.handle('meeting:setSettings', (_evt, patch: unknown) => {
   writeConfig({ meeting: { ...cur, ...v.value } });
   meeting.transcriber.resetCache();
   meeting.syncDetector(); // enable/disable the auto-detect poll loop on the fly
+  // Phase J: start/stop + refresh the calendar poller to match the new settings.
+  syncCalendarPoller();
+  // If auto-arm was turned off, drop any pending arm immediately.
+  if (readConfig().meeting?.autoArm !== true) autoArm.reset();
   return { ok: true, meeting: readConfig().meeting };
 });
+
+/** Bring the calendar poller in line with current config (enabled + selected accounts). */
+function syncCalendarPoller(): void {
+  const on = readConfig().meeting?.calendarEnabled === true;
+  if (on) { calendarPoller.start(); void calendarPoller.refreshNow(); }
+  else calendarPoller.stop();
+}
+
+// ─── IPC: OAuth accounts (Sign in with Google / Microsoft) ──────────────────
+ipcMain.handle('oauth:list', () => oauthAccounts.listAccountsRedacted());
+ipcMain.handle('oauth:providers', () => ({
+  google: providerConfigured('google'),
+  microsoft: providerConfigured('microsoft')
+}));
+ipcMain.handle('oauth:link', async (_evt, provider: unknown) => {
+  if (provider !== 'google' && provider !== 'microsoft') return { ok: false, error: 'unknown provider' };
+  const res = await oauthAccounts.linkAccount(provider as OAuthProviderId);
+  if (res.ok) { syncCalendarPoller(); void calendarPoller.refreshNow(); }
+  return res.ok ? { ok: true, account: res.account } : { ok: false, error: res.error };
+});
+ipcMain.handle('oauth:unlink', (_evt, id: unknown) => {
+  if (typeof id !== 'string' || !id) return { ok: false, error: 'id required' };
+  const r = oauthAccounts.unlinkAccount(id);
+  syncCalendarPoller();
+  return r;
+});
+// Toggle whether office worker agents may use this account's mail/calendar (default off).
+ipcMain.handle('oauth:setExpose', (_evt, args: unknown) => {
+  const a = (args ?? {}) as { id?: unknown; expose?: unknown };
+  if (typeof a.id !== 'string' || !a.id) return { ok: false, error: 'id required' };
+  const acc = oauthAccounts.getAccount(a.id);
+  if (!acc) return { ok: false, error: 'no such account' };
+  const next = oauthAccounts.listAccounts().map((x) => x.id === a.id ? { ...x, exposeToWorkers: a.expose === true, updatedAt: Date.now() } : x);
+  writeConfig({ connectedAccounts: next });
+  return { ok: true };
+});
+
+// ─── IPC: calendar ───────────────────────────────────────────────────────────
+ipcMain.handle('calendar:upcoming', () => calendarPoller.upcoming());
+ipcMain.handle('calendar:refresh', async () => { await calendarPoller.refreshNow(); return { ok: true }; });
+
+// ─── IPC: auto-arm control ─────────────────────────────────────────────────
+// Record automation consent (native confirmation happens in the renderer flow which
+// calls this only after the user accepts the explainer). Sets the consent version so
+// canArm() is satisfied.
+ipcMain.handle('meeting:consentAutoArm', (_evt, accept: unknown) => {
+  const cur = readConfig().meeting ?? {};
+  writeConfig({ meeting: { ...cur, autoArmConsentVersion: accept === true ? AUTO_ARM_CONSENT_VERSION : 0 } });
+  if (accept !== true) autoArm.reset();
+  return { ok: true, version: accept === true ? AUTO_ARM_CONSENT_VERSION : 0, required: AUTO_ARM_CONSENT_VERSION };
+});
+ipcMain.handle('meeting:armStatus', () => ({
+  armed: autoArm.armedPrompt(),
+  consentVersion: readConfig().meeting?.autoArmConsentVersion ?? 0,
+  requiredConsentVersion: AUTO_ARM_CONSENT_VERSION,
+  permissionsOk: meetingPermissionsOk()
+}));
+// The user pressed Record on the in-app arm banner.
+ipcMain.handle('meeting:armAccept', async () => autoArm.acceptNow('user'));
+// The user dismissed the in-app arm banner.
+ipcMain.handle('meeting:armDismiss', () => { autoArm.cancel('dismissed'); return { ok: true }; });
+
 // Pick an Obsidian vault folder for filing meeting notes.
 ipcMain.handle('meeting:pickVault', async (evt) => {
   const win = BrowserWindow.fromWebContents(evt.sender);
