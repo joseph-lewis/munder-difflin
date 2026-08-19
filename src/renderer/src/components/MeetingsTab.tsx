@@ -1,6 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { PixelButton } from './PixelButton';
 import { integrationsClient, type IntegrationRecordView, type IntegrationProvider } from '@/integrations/registryClient';
+import { MeetingAutomationPanel } from './MeetingAutomationPanel';
+
+/** Small live "auto-records in Ns" countdown for the auto-arm banner. */
+function ArmCountdown({ deadline }: { deadline?: number }): JSX.Element | null {
+  const [, tick] = useState(0);
+  useEffect(() => {
+    if (!deadline) return;
+    const t = setInterval(() => tick((n) => n + 1), 500);
+    return () => clearInterval(t);
+  }, [deadline]);
+  if (!deadline) return null;
+  const secs = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+  return <span style={{ opacity: 0.75, fontWeight: 400 }}> · auto-records in {secs}s</span>;
+}
 
 /**
  * MEETINGS — the Meeting Recorder control surface.
@@ -152,6 +166,8 @@ export function MeetingsTab() {
   // Auto-detect suggestions (confirm-first — the user still clicks Record/Stop).
   const [suggestStart, setSuggestStart] = useState<CaptureWindow | null>(null);
   const [suggestEnd, setSuggestEnd] = useState(false);
+  // Phase J: auto-arm prompt (pre-focused Record banner + optional countdown).
+  const [armPrompt, setArmPrompt] = useState<{ title: string; app: string; source: string; deadline?: number; countdownMs?: number } | null>(null);
   // Elapsed clock for the active recording (client-side tick).
   const [nowTick, setNowTick] = useState(Date.now());
   const recordingStartRef = useRef<number | null>(null);
@@ -212,6 +228,13 @@ export function MeetingsTab() {
       } else if (event === 'suggest-end') {
         setSuggestEnd(true);
         text = 'meeting window closed — stop recording?';
+      } else if (event === 'auto-arm') {
+        const w = p as unknown as { title?: string; app?: string; source?: string; deadline?: number; countdownMs?: number };
+        setArmPrompt({ title: w.title ?? '', app: w.app ?? '', source: w.source ?? 'detector', deadline: w.deadline, countdownMs: w.countdownMs });
+        text = `auto-arm: ${w.title || w.app || 'meeting'} — Record?`;
+      } else if (event === 'auto-disarm' || event === 'auto-armed-started') {
+        setArmPrompt(null);
+        text = event === 'auto-armed-started' ? 'auto-arm: recording started' : 'auto-arm dismissed';
       }
       setLive({ event, text });
       // Any lifecycle change is worth a fresh pull of the manifest list.
@@ -333,7 +356,28 @@ export function MeetingsTab() {
       </div>
 
       {/* Auto-detect: "a meeting is starting — record it?" (confirm-first) */}
-      {suggestStart && !status?.recording && (
+      {/* Phase J: auto-arm — a pre-focused Record prompt (never silent). Takes priority
+          over the passive suggest banner. */}
+      {armPrompt && !status?.recording && (
+        <div style={{ ...card, boxShadow: 'inset 0 0 0 2px var(--cth-green, #2f8f4e)', background: 'var(--cth-green-050, rgba(47,143,78,0.12))' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <strong style={{ fontFamily: 'var(--cth-font-ui)', fontSize: 13 }}>
+              ⏺ Auto-arm — record “{armPrompt.title || armPrompt.app || 'this meeting'}”?
+              {armPrompt.source === 'calendar' ? ' (calendar event live)' : ''}
+              <ArmCountdown deadline={armPrompt.deadline} />
+            </strong>
+            <span style={{ marginLeft: 'auto', display: 'flex', gap: 6 }}>
+              <PixelButton size="sm" disabled={busy !== null}
+                onClick={async () => { setArmPrompt(null); const r = await window.cth.meetingArmAccept(); if (!r.ok) setLive({ event: 'error', text: r.reason ?? 'could not start' }); refresh(); }}>
+                ● Record now
+              </PixelButton>
+              <PixelButton size="sm" variant="ghost" onClick={() => { setArmPrompt(null); void window.cth.meetingArmDismiss(); }}>Dismiss</PixelButton>
+            </span>
+          </div>
+        </div>
+      )}
+
+      {suggestStart && !status?.recording && !armPrompt && (
         <div style={{ ...card, boxShadow: 'inset 0 0 0 2px var(--cth-green, #2f8f4e)' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
             <strong style={{ fontFamily: 'var(--cth-font-ui)', fontSize: 13 }}>
@@ -710,6 +754,12 @@ function MeetingSettingsPanel({ onClose }: { onClose: () => void }) {
       {toggle('enabled', 'Meeting Recorder enabled', get('enabled', false), (v) => patch({ enabled: v }))}
       {toggle('autoDetect', 'Auto-detect meetings (suggest recording, still confirm-first)', get('autoDetect', false), (v) => patch({ autoDetect: v }))}
       {toggle('purge', 'Delete raw A/V after filing (keep transcript)', get('purgeAvAfterFiling', true), (v) => patch({ purgeAvAfterFiling: v }))}
+
+      {/* Phase J: connected accounts, calendar, auto-arm. */}
+      <MeetingAutomationPanel
+        settings={s as Record<string, unknown>}
+        onSettingsChanged={() => window.cth.meetingGetSettings().then(setS).catch(() => {})}
+      />
 
       <div style={row}>
         <span style={label}>Whisper model</span>
