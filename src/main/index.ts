@@ -1963,13 +1963,33 @@ function armHeartbeat(m: ScheduledMission): void {
  *  route through here — during quit the window can be destroyed while those
  *  callbacks are still in flight, and `.send()` on a destroyed webContents
  *  throws "Object has been destroyed" (the main-process crash dialog). */
+/** True when `wc` can actually receive a `.send()` RIGHT NOW.
+ *  `!isDestroyed()` is NOT sufficient: during a reload/navigation the webContents
+ *  object survives but its render frame is disposed and swapped. `.send()` then
+ *  throws "Render frame was disposed before WebFrameMain could be accessed" — a
+ *  caught-but-noisy error we were logging hundreds of times per run from the
+ *  breaker beat timer. `mainFrame` is a live getter that throws once the frame is
+ *  gone, so probing it (guarded) is the cheapest reliable liveness check. */
+function canSend(wc: Electron.WebContents | undefined | null): wc is Electron.WebContents {
+  if (!wc || wc.isDestroyed()) return false;
+  try {
+    // Accessing `mainFrame` itself throws once the frame is disposed; when it's
+    // merely mid-swap, the getter returns a frame whose isDestroyed() is true.
+    // Either way we must NOT hand this wc to `.send()`.
+    const frame = wc.mainFrame;
+    return !!frame && !frame.isDestroyed();
+  } catch {
+    return false;
+  }
+}
+
 function liveWebContents(): Electron.WebContents | null {
   const wc = mainWindow?.webContents;
-  if (wc && !wc.isDestroyed()) return wc;
-  // Primary gone (closed/destroyed): fall back to any other live window so a
-  // global event still reaches a renderer instead of being silently dropped.
+  if (canSend(wc)) return wc;
+  // Primary gone (closed/destroyed/frame-disposed): fall back to any other live
+  // window so a global event still reaches a renderer instead of being dropped.
   for (const w of allWindows) {
-    if (!w.isDestroyed() && !w.webContents.isDestroyed()) return w.webContents;
+    if (!w.isDestroyed() && canSend(w.webContents)) return w.webContents;
   }
   return null;
 }
